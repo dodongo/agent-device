@@ -9,6 +9,7 @@ import {
   abandonDeviceClaim,
   acquireTransientDeviceClaim,
   clearDeviceClaim,
+  type DeviceClaim,
   type DeviceClaimReconciler,
   type DeviceClaimSessionOwnership,
 } from '@agent-device/daemon-contracts/device-claims';
@@ -42,25 +43,15 @@ export function createDeviceClaimAdmission(params: {
    * covers a `transient-exclusive` command. Sessions of one daemon are separate
    * device owners (#3345), so the request's routed session address — not the
    * daemon's process identity — is what admission compares a held claim against.
-   * Addresses are copyable, so session equality alone is not ownership: the
-   * covered claim must also record this request's workspace.
+   * Session equality alone is not ownership: {@link ownsSessionClaim} decides it.
    */
   session: string;
   workspace: string;
   /**
-   * The caller's raw cwd when the request carried one, or nothing for a caller without a
-   * workspace of its own (SDK requests). The covered-claim check compares workspaces;
-   * {@link workspace} cannot serve it because its daemon-directory fallback would refuse
-   * exactly the SDK requests whose own session claims should cover them.
+   * Whether this request owns an open-session claim recorded under its session. The claim layer
+   * cannot reach session routing, which owns that rule, so the composition root hands it over.
    */
-  callerCwd: string | undefined;
-  /**
-   * Canonicalizes a workspace to the root session routing hashes into a session address.
-   * The claim layer cannot reach routing itself, so the composition root hands over the same
-   * function routing uses: comparing raw directories would separate a caller that ran `open`
-   * at the checkout root from its own claim recorded against that root.
-   */
-  resolveScopeRoot: (workspace: string | undefined) => string | undefined;
+  ownsSessionClaim: (claim: DeviceClaim) => boolean;
   stateDir: string;
   env: EnvMap;
   reconcileOrphanedDeviceClaim: DeviceClaimReconciler;
@@ -68,7 +59,6 @@ export function createDeviceClaimAdmission(params: {
   // The caller admits once per device binding, so this only has to remember what
   // it took in order to give it back.
   const acquired: DeviceClaimSessionOwnership[] = [];
-  const requestScopeRoot = params.resolveScopeRoot(params.callerCwd);
 
   /**
    * Only `transient-exclusive` writes the claim store here: `observe`/`require-owner` never do,
@@ -81,8 +71,7 @@ export function createDeviceClaimAdmission(params: {
       device,
       command: params.command,
       coveredBySession: params.session,
-      coveredClaimIsOwnedByRequest: (claim) =>
-        !requestScopeRoot || params.resolveScopeRoot(claim.workspace) === requestScopeRoot,
+      coveredClaimIsOwnedByRequest: params.ownsSessionClaim,
       workspace: params.workspace,
       stateDir: params.stateDir,
       env: params.env,

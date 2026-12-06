@@ -107,6 +107,22 @@ export function isImplicitSessionScopeConflict(req: DaemonRequest, session: Sess
   return session.sessionScope.id !== scope.id;
 }
 
+/**
+ * Whether a request from `callerCwd` owns an open-session claim recorded under the session it
+ * runs in. A named session is its own owner identity, so its name decides, wherever the caller
+ * runs. An implicit workspace address is derived from a workspace and can be pasted into
+ * `--session` from another one, so its claim must also record the caller's workspace root. A
+ * request without a cwd (SDK callers) cannot prove a workspace either way and keeps coverage.
+ */
+export function callerOwnsSessionClaim(
+  claim: Readonly<{ session: string; workspace: string }>,
+  callerCwd: string | undefined,
+): boolean {
+  if (!claim.session.startsWith(`${IMPLICIT_SESSION_KEY_PREFIX}:`)) return true;
+  const root = resolveCallerScopeRoot(callerCwd);
+  return !root || resolveCallerScopeRoot(claim.workspace) === root;
+}
+
 function formatScopedSessionName(scopeId: string, sessionName: string): string {
   return `${IMPLICIT_SESSION_KEY_PREFIX}:${scopeId}:${sessionName}`;
 }
@@ -312,7 +328,7 @@ function hashScopeRoot(scopeRoot: string): string {
  * come from the same workspace?" must compare on — comparing raw directories instead would
  * separate `open` run at the checkout root from `install` run in a subdirectory of it.
  */
-export function resolveCallerScopeRoot(rawCwd: string | undefined): string | undefined {
+function resolveCallerScopeRoot(rawCwd: string | undefined): string | undefined {
   if (!rawCwd || rawCwd.trim().length === 0) return undefined;
   const cwd = resolveExistingPath(rawCwd);
   return findGitWorktreeRoot(cwd) ?? cwd;

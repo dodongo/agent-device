@@ -26,7 +26,7 @@ import {
 } from '../core/context.ts';
 import { assertSessionSelectorMatches } from '../core/session-selector.ts';
 import {
-  resolveCallerScopeRoot,
+  callerOwnsSessionClaim,
   resolveEffectiveSessionName,
   resolveSessionScope,
 } from '../sessions/session-routing.ts';
@@ -454,10 +454,8 @@ export async function createRequestExecutionScope(params: {
                 env: params.host.env,
                 observeDeviceBoot: scope.platformServices.deviceBootObservation,
                 claimConflictError: deviceClaimConflictError,
-                coveredClaimIsOwnedByRequest: (claim) => {
-                  const root = resolveCallerScopeRoot(scopedReq.meta?.cwd);
-                  return !root || resolveCallerScopeRoot(claim.workspace) === root;
-                },
+                coveredClaimIsOwnedByRequest: (claim) =>
+                  callerOwnsSessionClaim(claim, scopedReq.meta?.cwd),
               },
             });
           }
@@ -595,8 +593,7 @@ function createRequestDeviceAccess(params: {
     command: params.command,
     session: params.sessionName,
     workspace: params.workspace,
-    callerCwd: params.callerCwd,
-    resolveScopeRoot: resolveCallerScopeRoot,
+    ownsSessionClaim: (claim) => callerOwnsSessionClaim(claim, params.callerCwd),
     stateDir: params.stateDir,
     env: params.env,
     reconcileOrphanedDeviceClaim: createOwnerScopedDeviceClaimReconciler({

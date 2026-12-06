@@ -319,6 +319,33 @@ test('bounded reopen renews its own claim after the caller changes cwd', async (
   expect(response.ok, JSON.stringify(response)).toBe(true);
 });
 
+test('a named session runs a bounded install from another workspace', async () => {
+  const device = { ...makeIosDevice('SIM-NAMED-INSTALL-CWD'), appleOs: 'ios' as const };
+  process.env.AGENT_DEVICE_CLAIMS_DIR = root('bounded-named-install-cwd-');
+  const { handler } = route(device);
+  const opened = await handler(
+    openRequest('agent-session', { platform: 'ios' }, 'named-open', { cwd: '/tmp/ws-a' }, [
+      'com.example.app',
+    ]),
+  );
+  expect(opened.ok, JSON.stringify(opened)).toBe(true);
+  const appPath = path.join(root('bounded-named-install-app-'), 'app.ipa');
+  fs.writeFileSync(appPath, 'test artifact');
+  const request = batchStep('install', {}, 'named-install-other-cwd');
+  const response = await handler({
+    ...request,
+    session: 'agent-session',
+    meta: { ...request.meta, cwd: '/tmp/ws-b' },
+    flags: {
+      batchSteps: [{ command: 'install', positionals: ['com.example.app', appPath], flags: {} }],
+    },
+  });
+  expect(response).toMatchObject({
+    ok: false,
+    error: { details: { reason: 'owner-capability-missing', step: 1, command: 'install' } },
+  });
+});
+
 test('bounded open preserves in-daemon session conflict guidance', async () => {
   const device = { ...makeIosDevice('SIM-IN-DAEMON-CONFLICT'), appleOs: 'ios' as const };
   process.env.AGENT_DEVICE_CLAIMS_DIR = root('bounded-in-daemon-claims-');

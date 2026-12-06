@@ -28,7 +28,7 @@ import {
 } from '@agent-device/daemon-contracts/device-claims';
 import { createRequestExecutionScope } from '../../../server/request-execution-scope.ts';
 import {
-  resolveCallerScopeRoot,
+  callerOwnsSessionClaim,
   resolveEffectiveSessionName,
 } from '../../../sessions/session-routing.ts';
 import { LeaseRegistry } from '../../lease-registry.ts';
@@ -55,8 +55,7 @@ function makeAdmission(
     command,
     session,
     workspace: callerCwd ?? '/worktrees/current',
-    callerCwd: callerCwd ?? undefined,
-    resolveScopeRoot: resolveCallerScopeRoot,
+    ownsSessionClaim: (claim) => callerOwnsSessionClaim(claim, callerCwd ?? undefined),
     stateDir,
     reconcileOrphanedDeviceClaim: retainOrphanedDeviceClaims,
   });
@@ -411,6 +410,33 @@ test('naming another workspace\u2019s session address does not cover a transient
   expect(claimedSessions()).toEqual(['cwd:aaa111:android']);
 });
 
+test('a named session covers its own transient command issued from another workspace', async () => {
+  const { root, stateDir } = setup();
+  const openWorkspace = path.join(root, 'worktree-a');
+  const commandWorkspace = path.join(root, 'worktree-b');
+  fs.mkdirSync(openWorkspace, { recursive: true });
+  fs.mkdirSync(commandWorkspace, { recursive: true });
+  await acquireDeviceClaim({
+    env: process.env,
+    device: ANDROID_EMULATOR,
+    session: 'agent-session',
+    workspace: openWorkspace,
+    stateDir,
+    reconcileOrphanedDeviceClaim: retainOrphanedDeviceClaims,
+  });
+
+  const admission = makeAdmission(
+    'transient-exclusive',
+    stateDir,
+    'install',
+    'agent-session',
+    commandWorkspace,
+  );
+  await admission.admit(ANDROID_EMULATOR, localAndroid);
+  await admission[Symbol.asyncDispose]();
+  expect(claimedSessions()).toEqual(['agent-session']);
+});
+
 // A request without a cwd (SDK callers) cannot prove a workspace either way, so the
 // workspace check stays out rather than refusing against the daemon's own directory.
 test('a request that carries no cwd keeps coverage of its session\u2019s claim', async () => {
@@ -418,16 +444,22 @@ test('a request that carries no cwd keeps coverage of its session\u2019s claim',
   await acquireDeviceClaim({
     env: process.env,
     device: ANDROID_EMULATOR,
-    session: 'sdk-session',
+    session: 'cwd:aaa111:android',
     workspace: '/somewhere/else',
     stateDir,
     reconcileOrphanedDeviceClaim: retainOrphanedDeviceClaims,
   });
 
-  const admission = makeAdmission('transient-exclusive', stateDir, 'install', 'sdk-session', null);
+  const admission = makeAdmission(
+    'transient-exclusive',
+    stateDir,
+    'install',
+    'cwd:aaa111:android',
+    null,
+  );
   await admission.admit(ANDROID_EMULATOR, localAndroid);
   await admission[Symbol.asyncDispose]();
-  expect(claimedSessions()).toEqual(['sdk-session']);
+  expect(claimedSessions()).toEqual(['cwd:aaa111:android']);
 });
 
 // A transient claim outlives its request when the release unlink fails, and a live survivor now
@@ -479,8 +511,7 @@ test("a failed release abandons the claim in the host's claims directory, not th
     command: 'install',
     session: 'own-session',
     workspace: '/worktrees/current',
-    callerCwd: '/worktrees/current',
-    resolveScopeRoot: resolveCallerScopeRoot,
+    ownsSessionClaim: (claim) => callerOwnsSessionClaim(claim, '/worktrees/current'),
     stateDir,
     reconcileOrphanedDeviceClaim: retainOrphanedDeviceClaims,
   });
