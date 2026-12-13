@@ -1,7 +1,10 @@
 import type { CliFlags } from '@agent-device/contracts/command';
 import { PUBLIC_COMMANDS } from '@agent-device/command-registry/catalog';
 import type { WaitCommandOptions } from '@agent-device/contracts/client';
-import { parseWaitPositionals } from '@agent-device/command-registry/wait-positionals';
+import {
+  parseWaitAllInput,
+  parseWaitPositionals,
+} from '@agent-device/command-registry/wait-positionals';
 import type { WaitParsed } from '@agent-device/command-registry/wait-positionals';
 import { SELECTOR_SNAPSHOT_FLAGS } from '@agent-device/command-registry/flag-groups';
 import type { CommandResultMap } from '@agent-device/command-registry/command-result';
@@ -14,6 +17,7 @@ import {
   integerField,
   numberSchema,
   objectSchema,
+  stringArrayField,
   stringField,
   stringSchema,
 } from '../command-input.ts';
@@ -59,7 +63,7 @@ export const WAIT_COMMAND_OUTPUT_SCHEMAS = {
 } satisfies Pick<Record<keyof CommandResultMap, JsonSchema>, 'wait'>;
 
 const waitCommandDescription =
-  'Wait for a duration, text, snapshot ref, selector to appear, selector to be strictly absent, or stable UI. Text matches a label, identifier, or value; an editable field never matches by its current value or by a label that only repeats it, so text you typed does not satisfy it. The strict absence target requires zero selector matches; stable waits until the UI stays quiet for the requested window. Use it to verify an expected result, such as text that appears after a network call, instead of polling with snapshot.';
+  'Wait for a duration, text, snapshot ref, selector to appear, all selectors to match in the same snapshot, selector to be strictly absent, or stable UI. Text matches a label, identifier, or value; an editable field never matches by its current value or by a label that only repeats it, so text you typed does not satisfy it. Wait all uses one shared timeout. The strict absence target requires zero selector matches; stable waits until the UI stays quiet for the requested window. Use it to verify an expected result, such as text that appears after a network call, instead of polling with snapshot.';
 
 const waitCommandMetadata = defineFieldCommandMetadata(WAIT_COMMAND_NAME, waitCommandDescription, {
   kind: enumField(WAIT_KIND_VALUES),
@@ -67,6 +71,7 @@ const waitCommandMetadata = defineFieldCommandMetadata(WAIT_COMMAND_NAME, waitCo
   text: stringField(),
   ref: stringField(),
   selector: stringField(),
+  all: stringArrayField('Two to 32 selector expressions that must all match in the same snapshot.'),
   absent: stringField(),
   stable: booleanField(),
   quietMs: integerField(),
@@ -78,7 +83,7 @@ const waitCommandMetadata = defineFieldCommandMetadata(WAIT_COMMAND_NAME, waitCo
 
 const waitCliSchema = {
   usageOverride:
-    'wait <ms>|text <text>|@ref|<selector>|absent <selector> [timeoutMs]|stable [quietMs] [timeoutMs]',
+    'wait <ms>|text <text>|@ref|<selector>|all <selector> <selector> [<selector>...] [timeoutMs]|absent <selector> [timeoutMs]|stable [quietMs] [timeoutMs]',
   usageFlags: [],
   positionalArgs: ['durationOrSelector', 'timeoutMs?'],
   allowsExtraPositionals: true,
@@ -96,13 +101,13 @@ export const waitCommandFacet = defineCommandFacet({
   name: WAIT_COMMAND_NAME,
   effect: 'write',
   text: {
-    summary: 'Wait for a duration, text, selector, strict absence, or stable UI',
+    summary: 'Wait for a duration, text, selectors, strict absence, or stable UI',
     searchHint: 'disappear sleep assert visible',
     refusedFlagHints: {
       timeoutMs:
         'Put the timeout in milliseconds after the wait target, as in wait text OTP 20000.',
     },
-    cliDetail: `Use wait text 0042 to match the text "0042". Add a timeout after the text, for example wait text 0042 2500. The text wait matches a substring. To wait for exact text to disappear, use a selector such as wait absent 'text="Refreshing content"'. The wait stable durations are nonnegative milliseconds: in wait stable 500 2000, the quiet window is 500 ms and the timeout is 2000 ms.`,
+    cliDetail: `Use wait text 0042 to match the text "0042". Add a timeout after the text, for example wait text 0042 2500. The text wait matches a substring. To wait for exact text to disappear, use a selector such as wait absent 'text="Refreshing content"'. Use wait all 'role=button label="Save"' 'label="Ready"' 1500 to wait for 2 to 32 separate selector expressions to match in the same snapshot with one shared timeout. Use wait text for literal text starting with all if it looks like a selector group. The wait stable durations are nonnegative milliseconds: in wait stable 500 2000, the quiet window is 500 ms and the timeout is 2000 ms.`,
   },
   metadata: waitCommandMetadata,
   run: (client, input) => client.command.wait(waitInputToOptions(input)),
@@ -112,7 +117,10 @@ export const waitCommandFacet = defineCommandFacet({
 });
 
 function waitInputToOptions(input: Record<string, unknown>): WaitCommandOptions {
-  optionalEnum(input, 'kind', WAIT_KIND_VALUES);
+  const kind = optionalEnum(input, 'kind', WAIT_KIND_VALUES);
+  if (kind !== undefined && (kind === 'all') !== (input.all !== undefined)) {
+    throw new AppError('INVALID_ARGS', 'Wait kind and target must agree for wait all.');
+  }
   const options = { ...input };
   delete options.kind;
   return options as WaitCommandOptions & { kind?: never };
@@ -126,7 +134,7 @@ function readWaitOptionsFromPositionals(
   if (!parsed) {
     throw new AppError(
       'INVALID_ARGS',
-      'wait requires <ms>, text <text>, @ref, <selector> [timeoutMs], absent <selector> [timeoutMs], or stable [quietMs] [timeoutMs].',
+      'wait requires <ms>, text <text>, @ref, <selector> [timeoutMs], all <selector> <selector> [<selector>...] [timeoutMs], absent <selector> [timeoutMs], or stable [quietMs] [timeoutMs].',
     );
   }
   const base = {
@@ -134,6 +142,8 @@ function readWaitOptionsFromPositionals(
     ...selectorSnapshotOptionsFromFlags(flags),
   };
   switch (parsed.kind) {
+    case 'all':
+      return { ...base, all: parsed.selectors, ...readTimeoutOption(parsed.timeoutMs) };
     case 'absent':
       return readAbsentWaitOptions(base, parsed);
     case 'sleep':
@@ -186,21 +196,29 @@ function readTextWaitOptions(
   return { ...base, text: parsed.text, ...readTimeoutOption(parsed.timeoutMs) };
 }
 
+const WAIT_TARGET_KEYS = [
+  'durationMs',
+  'text',
+  'ref',
+  'selector',
+  'all',
+  'absent',
+  'stable',
+] as const;
+
 // fallow-ignore-next-line complexity
 function waitPositionals(options: WaitCommandOptions): string[] {
-  const targets = [
-    options.durationMs !== undefined ? 'durationMs' : undefined,
-    options.text !== undefined ? 'text' : undefined,
-    options.ref !== undefined ? 'ref' : undefined,
-    options.selector !== undefined ? 'selector' : undefined,
-    options.absent !== undefined ? 'absent' : undefined,
-    options.stable !== undefined ? 'stable' : undefined,
-  ].filter(Boolean);
+  const targets = WAIT_TARGET_KEYS.filter((key) => options[key] !== undefined);
   if (targets.length !== 1) {
     throw new AppError(
       'INVALID_ARGS',
-      'wait command requires exactly one of durationMs, text, ref, selector, absent, or stable.',
+      'wait command requires exactly one of durationMs, text, ref, selector, all, absent, or stable.',
     );
+  }
+  if (options.all !== undefined) {
+    const parsed = parseWaitAllInput(options.all, options.timeoutMs);
+    if (parsed.kind === 'invalid') throw new AppError('INVALID_ARGS', parsed.message);
+    return ['all', ...parsed.selectors, ...optionalNumber(parsed.timeoutMs ?? undefined)];
   }
   if (options.durationMs !== undefined) return [String(options.durationMs)];
   const timeout = optionalNumber(options.timeoutMs);

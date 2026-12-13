@@ -14,6 +14,23 @@ test('parseArgs accepts clipboard subcommands', () => {
   assert.deepEqual(write.positionals, ['write', 'otp', '123456']);
 });
 
+test('parseArgs keeps wait all expressions separate from the timeout and flags', () => {
+  const all = ['role=button label="Save"', 'id="loaded" || label="Ready"'];
+  const positionals = ['all', ...all, '1500'];
+  const parsed = parseArgs(['wait', ...positionals, '--scope', 'Main'], { strictFlags: true });
+
+  assert.equal(parsed.command, 'wait');
+  assert.deepEqual(parsed.positionals, positionals);
+  const {
+    all: selectors,
+    timeoutMs,
+    scope,
+  } = readInputFromCli('wait', parsed.positionals, parsed.flags);
+  assert.deepEqual(selectors, all);
+  assert.equal(timeoutMs, 1500);
+  assert.equal(scope, 'Main');
+});
+
 test('parseArgs accepts keyboard subcommands', () => {
   const status = parseArgs(['keyboard', 'status'], { strictFlags: true });
   assert.equal(status.command, 'keyboard');

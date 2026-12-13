@@ -146,6 +146,51 @@ describe('capture command interface', () => {
     expectInvalidArgs(() => waitDaemonWriter({ text: 'Ready', ref: '@e1' }), 'exactly one');
   });
 
+  test('round-trips wait all through the CLI reader and daemon writer', () => {
+    const all = ['role=button label="Save"', 'id="loaded" || label="Ready"'];
+    const positionals = ['all', ...all, '1500'];
+    const input = waitCliReader(positionals, flags({ snapshotScope: 'Main' }));
+    expect(input).toMatchObject({ all, timeoutMs: 1500, scope: 'Main' });
+    expect(waitDaemonWriter(input)).toMatchObject({ command: 'wait', positionals });
+    expect(waitDaemonWriter({ all }).positionals).toEqual(['all', ...all]);
+  });
+
+  test('rejects a wait all group that mixes selector and text targets on the CLI', () => {
+    expectInvalidArgs(() => waitCliReader(['all', 'label=Ready', 'text'], flags()), 'wait all');
+  });
+
+  test.each([
+    { all: [] },
+    { all: ['label=Ready'] },
+    { all: ['label=Ready', 'label=Save', '1500'] },
+    { all: ['label=Ready', ''] },
+    { all: ['label=Ready', 1500] },
+    { all: ['label=Ready', 'unknown=Save'] },
+    { all: ['label=Ready', 'label=Save'], timeoutMs: -1 },
+    { all: ['label=Ready', 'label=Save'], timeoutMs: 1.5 },
+    { all: ['label=Ready', 'label=Save'], timeoutMs: '1500' },
+    { all: ['label=Ready', 'label=Save'], timeoutMs: null },
+    { all: ['label=Ready', 'label=Save'], timeoutMs: Object.create(null) },
+    { all: null },
+    { all: 'label=Ready' },
+  ])('rejects invalid structured wait all input %j', (input) => {
+    expectInvalidArgs(() => waitDaemonWriter(input), 'wait all');
+  });
+
+  test.each([
+    { durationMs: 500 },
+    { text: 'Ready' },
+    { ref: '@e1' },
+    { selector: 'label=Ready' },
+    { absent: 'label=Loading' },
+    { stable: true },
+  ])('rejects structured wait all combined with another target %j', (target) => {
+    expectInvalidArgs(
+      () => waitDaemonWriter({ all: ['label=Ready', 'label=Save'], ...target }),
+      'exactly one',
+    );
+  });
+
   test('reads and writes strict wait absent targets', () => {
     expect(waitCliReader(['absent', 'label="Removed"', '5000'], flags())).toMatchObject({
       absent: 'label="Removed"',

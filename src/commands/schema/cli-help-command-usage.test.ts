@@ -19,6 +19,14 @@ test('usageForCommand documents strict wait absent', async () => {
   assert.match(help, /strictly absent|zero selector matches/);
 });
 
+test('usageForCommand documents same-observation wait all', async () => {
+  const help = await usageForCommand('wait');
+  if (help === null) throw new Error('Expected wait help text');
+  assert.match(help, /all <selector> <selector> \[<selector>\.\.\.\] \[timeoutMs\]/);
+  assert.match(help, /same snapshot/);
+  assert.match(help, /shared timeout/);
+});
+
 test('usageForCommand documents screenshot web aliases and stabilization flags', async () => {
   const help = await usageForCommand('screenshot');
   if (help === null) throw new Error('Expected screenshot help text');

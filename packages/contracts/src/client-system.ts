@@ -20,6 +20,7 @@ export type WaitCommandTarget =
       text?: never;
       ref?: never;
       selector?: never;
+      all?: never;
       absent?: never;
       stable?: never;
       quietMs?: never;
@@ -30,6 +31,7 @@ export type WaitCommandTarget =
       durationMs?: never;
       ref?: never;
       selector?: never;
+      all?: never;
       absent?: never;
       stable?: never;
       quietMs?: never;
@@ -40,6 +42,7 @@ export type WaitCommandTarget =
       durationMs?: never;
       text?: never;
       selector?: never;
+      all?: never;
       absent?: never;
       stable?: never;
       quietMs?: never;
@@ -50,6 +53,18 @@ export type WaitCommandTarget =
       durationMs?: never;
       text?: never;
       ref?: never;
+      all?: never;
+      absent?: never;
+      stable?: never;
+      quietMs?: never;
+      timeoutMs?: number;
+    })
+  | (SelectorSnapshotCommandOptions & {
+      all: string[];
+      durationMs?: never;
+      text?: never;
+      ref?: never;
+      selector?: never;
       absent?: never;
       stable?: never;
       quietMs?: never;
@@ -57,6 +72,7 @@ export type WaitCommandTarget =
     })
   | (SelectorSnapshotCommandOptions & {
       absent: string;
+      all?: never;
       durationMs?: never;
       text?: never;
       ref?: never;
@@ -71,6 +87,7 @@ export type WaitCommandTarget =
       text?: never;
       ref?: never;
       selector?: never;
+      all?: never;
       absent?: never;
       quietMs?: number;
       timeoutMs?: number;

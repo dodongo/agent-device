@@ -12,12 +12,14 @@ export type WaitInvalidReason =
   | 'unknown-selector-key'
   | 'selector-shaped-text'
   | 'absent-selector-required'
+  | 'invalid-all-arguments'
   | 'invalid-stable-arguments';
 
 export type WaitParsed =
   | { kind: 'sleep'; durationMs: number }
   | { kind: 'ref'; rawRef: string; timeoutMs: number | null }
   | { kind: 'selector'; selectorExpression: string; timeoutMs: number | null }
+  | { kind: 'all'; selectors: string[]; timeoutMs: number | null }
   | { kind: 'absent'; selectorExpression: string; timeoutMs: number | null }
   | { kind: 'text'; text: string; timeoutMs: number | null }
   | { kind: 'stable'; quietMs: number | null; timeoutMs: number | null }
@@ -35,10 +37,55 @@ export function parseWaitPositionals(args: string[]): WaitParsed | null {
   if (sleepMs !== null) return { kind: 'sleep', durationMs: sleepMs };
   if (firstArg === 'text') return parseTextKeyword(args);
   if (firstArg === 'stable') return parseStableKeyword(args);
+  if (firstArg === 'all') {
+    const all = parseWaitAllPositionals(args);
+    if (all) return all;
+  }
   const timeoutMs = parseTimeout(args.at(-1));
   if (firstArg === 'absent') return parseAbsentKeyword(args, timeoutMs);
   if (firstArg.startsWith('@')) return { kind: 'ref', rawRef: firstArg, timeoutMs };
   return parseSelectorOrText(args, timeoutMs);
+}
+
+function parseWaitAllPositionals(args: string[]): WaitParsed | null {
+  const timeoutMs = parseTimeout(args.at(-1)?.trim());
+  const selectors = args.slice(1, timeoutMs === null ? undefined : -1);
+  if (
+    !selectors.some(
+      (arg) =>
+        isSelectorToken(arg) ||
+        detectUnknownSelectorKeyToken(arg) ||
+        isValidSelectorExpression(arg),
+    )
+  ) {
+    return null;
+  }
+  return parseWaitAllInput(selectors, timeoutMs ?? undefined);
+}
+
+export function parseWaitAllInput(
+  selectors: unknown,
+  timeoutMs?: unknown,
+): Extract<WaitParsed, { kind: 'all' | 'invalid' }> {
+  const invalid: Extract<WaitParsed, { kind: 'invalid' }> = {
+    kind: 'invalid',
+    reason: 'invalid-all-arguments',
+    message:
+      'wait all requires 2 to 32 separate selector expressions and an optional nonnegative integer timeout in milliseconds. Use wait text to match literal text.',
+  };
+  if (!Array.isArray(selectors) || selectors.length < 2 || selectors.length > 32) return invalid;
+  if (
+    timeoutMs !== undefined &&
+    (typeof timeoutMs !== 'number' || !Number.isInteger(timeoutMs) || timeoutMs < 0)
+  ) {
+    return invalid;
+  }
+  const expressions: string[] = [];
+  for (const selector of selectors) {
+    if (typeof selector !== 'string' || !isValidSelectorExpression(selector)) return invalid;
+    expressions.push(selector);
+  }
+  return { kind: 'all', selectors: expressions, timeoutMs: timeoutMs ?? null };
 }
 
 function parseTextKeyword(args: string[]): WaitParsed {

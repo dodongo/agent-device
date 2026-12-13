@@ -127,6 +127,43 @@ test('MCP advertises and round-trips the strict wait absent field', async () => 
   assert.deepEqual(observedInput, { absent: 'label="Removed"', timeoutMs: 5000 });
 });
 
+test('MCP advertises and sends same-snapshot wait all with one timeout', async () => {
+  const calls: Array<Parameters<AgentDeviceDaemonTransport>[0]> = [];
+  const transport: AgentDeviceDaemonTransport = async (request) => {
+    calls.push(request);
+    return { ok: true, data: { waitedMs: 0 } };
+  };
+  const executor = createCommandToolExecutor({
+    createClient: (config) => createAgentDeviceClient(config, { transport }),
+  });
+  const waitTool = listCommandTools({ outputSchemas: true }).find((tool) => tool.name === 'wait');
+  assert.match(waitTool?.description ?? '', /same snapshot/);
+  assert.deepEqual(waitTool?.inputSchema.properties?.all, {
+    type: 'array',
+    items: { type: 'string' },
+    description: 'Two to 32 selector expressions that must all match in the same snapshot.',
+  });
+  const all = ['role=button label="Save"', 'id="loaded" || label="Ready"'];
+  const result = await executor.execute('wait', { kind: 'all', all, timeoutMs: 1500 });
+
+  assert.equal(result.isError, false);
+  assert.deepEqual(
+    calls.map(({ positionals }) => positionals),
+    [['all', ...all, '1500']],
+  );
+
+  for (const input of [
+    { all: [...all, '1500'] },
+    { all: [all[0], 1] },
+    { all, text: 'Ready' },
+    { kind: 'all', selector: all[0] },
+  ]) {
+    const rejected = await executor.execute('wait', input);
+    assert.equal(rejected.isError, true);
+  }
+  assert.equal(calls.length, 1);
+});
+
 test('MCP fill projects target-bound unconfirmed verification through its advertised schema', async () => {
   const fillResult = {
     targetKind: 'point',

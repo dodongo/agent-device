@@ -3,6 +3,7 @@ export const WAIT_KIND_VALUES = [
   'text',
   'ref',
   'selector',
+  'all',
   'absent',
   'stable',
 ] as const;

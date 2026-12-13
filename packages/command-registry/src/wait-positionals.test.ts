@@ -222,3 +222,54 @@ test('property: any positional list containing a key=value-shaped token never pa
     { numRuns: PROPERTY_RUNS },
   );
 });
+
+test('parseWaitPositionals keeps each wait all expression and uses one optional budget', () => {
+  const selectors = ['role=button label="Save"', 'id="loaded" || label="Ready"'];
+  for (const timeoutMs of [null, 0, 1500]) {
+    const args = ['all', ...selectors, ...(timeoutMs === null ? [] : [String(timeoutMs)])];
+    assert.deepEqual(parseWaitPositionals(args), { kind: 'all', selectors, timeoutMs });
+    assert.equal(resolveWaitBudgetMs(args), timeoutMs);
+  }
+  const maxSelectors = Array.from({ length: 32 }, (_, i) => `label=Target${i}`);
+  assert.equal(parseWaitPositionals(['all', ...maxSelectors])?.kind, 'all');
+});
+
+test('parseWaitPositionals accepts expressions made only of boolean terms', () => {
+  const selectors = ['visible enabled', 'checked || selected'];
+  assert.deepEqual(parseWaitPositionals(['all', ...selectors]), {
+    kind: 'all',
+    selectors,
+    timeoutMs: null,
+  });
+});
+
+test.each([
+  { args: ['label=Ready'] },
+  { args: ['label=Ready', ''] },
+  { args: ['label=Ready', ' '] },
+  { args: ['label=Ready', 'plain text'] },
+  { args: ['label=Ready', '@e1'] },
+  { args: ['label=Ready', 'unknown=Other'] },
+  { args: ['label=Ready', 'label='] },
+  { args: ['label=Ready', 'label=Save', '-1'] },
+  { args: ['label=Ready', 'label=Save', '1.5'] },
+  { args: ['label=Ready', 'label=Save', 'Infinity'] },
+  { args: Array.from({ length: 33 }, (_, i) => `label=Target${i}`) },
+])('parseWaitPositionals rejects malformed wait all arguments $args', ({ args }) => {
+  assertInvalid(['all', ...args], 'wait all');
+  assert.equal(resolveWaitBudgetMs(['all', ...args]), null);
+});
+
+test('parseWaitPositionals preserves plain all text and supports an explicit text escape', () => {
+  assert.deepEqual(parseWaitPositionals(['all']), { kind: 'text', text: 'all', timeoutMs: null });
+  assert.deepEqual(parseWaitPositionals(['all', 'systems', 'ready', '2000']), {
+    kind: 'text',
+    text: 'all systems ready',
+    timeoutMs: 2000,
+  });
+  assert.deepEqual(parseWaitPositionals(['text', 'all label=Ready', '2000']), {
+    kind: 'text',
+    text: 'all label=Ready',
+    timeoutMs: 2000,
+  });
+});
