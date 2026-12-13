@@ -370,6 +370,7 @@ function summarizeProviderScenarioFlagExclusions() {
         'reporter',
         'reportJunit',
         'replayMaestro',
+        'replayEnvStdin',
         'recordVideo',
         'shardAll',
         'shardSplit',
