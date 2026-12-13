@@ -1,11 +1,9 @@
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
 import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
 import path from 'node:path';
 import { isRequestCanceledError } from '@agent-device/kernel/errors';
 import { mkdtempForTestSync } from '@agent-device/test-kit';
-import { afterEach, test, vi } from 'vitest';
+import { test, vi } from 'vitest';
 
 import { createSdb, parseAppList, parseDebugPort, parseDevices, sdbSerial } from './sdb.ts';
 
@@ -36,11 +34,6 @@ esac
 );
 chmodSync(SDB, 0o755);
 
-const cleanups: (() => void)[] = [];
-afterEach(() => {
-  for (const cleanup of cleanups.splice(0)) cleanup();
-});
-
 function fakeTv(env: Record<string, string> = {}) {
   const log = path.join(mkdtempForTestSync('sdb-calls-'), 'calls');
   writeFileSync(log, '');
@@ -55,38 +48,19 @@ const forwardedPort = (calls: readonly string[]) =>
     .map((call) => call.match(new RegExp(`forward tcp:(\\d+) tcp:${DEBUG_PORT}$`))?.[1])
     .find(Boolean);
 
-// Serves the page list the TV's inspector exposes, on the local port sdb was asked to forward.
-async function servePageOnForward(calls: () => string[]) {
-  const port = await vi.waitFor(
-    () => {
-      const forwarded = forwardedPort(calls());
-      assert.ok(forwarded);
-      return Number(forwarded);
-    },
-    { timeout: 3000 },
-  );
-  const server = createServer((_request, response) => {
-    response.end(
-      JSON.stringify([
-        {
-          title: 'Example TV',
-          url: `file:///opt/usr/apps/${APP_ID}/index.html`,
-          webSocketDebuggerUrl: 'ws://localhost/devtools/page/1',
-        },
-      ]),
-    );
-  });
-  server.listen(port);
-  await once(server, 'listening');
-  cleanups.push(() => void server.close());
-}
-
 test('close retries failed forward removal and joins concurrent calls', async () => {
   const { tv, calls, hostEnv } = fakeTv({ SDB_DEBUG: 'port', SDB_REMOVE_FAIL: 'remove failed' });
 
-  const launching = tv.launch(APP_ID, { settleMs: 0 });
-  await servePageOnForward(calls);
-  const tunnel = await launching;
+  const inspector = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+    Response.json([
+      {
+        title: 'Example TV',
+        url: `file:///opt/usr/apps/${APP_ID}/index.html`,
+        webSocketDebuggerUrl: 'ws://localhost/devtools/page/1',
+      },
+    ]),
+  );
+  const tunnel = await tv.launch(APP_ID, { settleMs: 0 }).finally(() => inspector.mockRestore());
   let notifications = 0;
   tunnel.onClose(() => {
     notifications++;
