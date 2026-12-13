@@ -90,9 +90,9 @@ function collectNeighbourhoodIndex(nodes: readonly RawSnapshotNode[]): Neighbour
   for (const node of nodes) {
     byIndex.set(node.index, node);
     if (typeof node.parentIndex !== 'number') continue;
-    const siblings = childrenByParent.get(node.parentIndex);
-    if (siblings) siblings.push(node);
-    else childrenByParent.set(node.parentIndex, [node]);
+    const siblings = childrenByParent.get(node.parentIndex) ?? [];
+    siblings.push(node);
+    childrenByParent.set(node.parentIndex, siblings);
   }
   const floatingTabHosts = new Set<number>();
   const hosts = new Map<RawSnapshotNode, RawSnapshotNode>();
@@ -100,7 +100,7 @@ function collectNeighbourhoodIndex(nodes: readonly RawSnapshotNode[]): Neighbour
     const floating =
       node.role === FLOATING_BAR_CONTAINER_ROLE &&
       nodeKindIncludesAny(node, TOOLBAR_HOST_KIND_FRAGMENTS);
-    if (!floating && !nodeKindIncludesAny(node, TAB_BAR_KIND_FRAGMENTS)) continue;
+    if (!(floating || nodeKindIncludesAny(node, TAB_BAR_KIND_FRAGMENTS))) continue;
     const root = snapshotViewportAncestor(node, byIndex);
     if (!root) continue;
     if (floating) {
@@ -108,7 +108,7 @@ function collectNeighbourhoodIndex(nodes: readonly RawSnapshotNode[]): Neighbour
       continue;
     }
     const host = hosts.get(root);
-    if (host && isViewportFloatingTabBarHost(host, node, root)) floatingTabHosts.add(host.index);
+    if (isViewportFloatingTabBarHost(host, node, root)) floatingTabHosts.add(host.index);
   }
   return { byIndex, childrenByParent, floatingTabHosts, toolbarHostReach: new Map() };
 }
@@ -678,10 +678,11 @@ function snapshotViewportAncestor(
 }
 
 function isViewportFloatingTabBarHost(
-  host: RawSnapshotNode,
+  host: RawSnapshotNode | undefined,
   tab: RawSnapshotNode,
   root: RawSnapshotNode,
-): boolean {
+): host is RawSnapshotNode {
+  if (!host) return false;
   const rect = positiveRect(host.rect);
   const viewport = positiveRect(root.rect);
   const bar = positiveRect(tab.rect);
