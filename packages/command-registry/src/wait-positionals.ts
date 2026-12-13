@@ -4,6 +4,7 @@ import {
   isRoleHintWord,
   isSelectorToken,
   isValidSelectorExpression,
+  readSelectorGroup,
   SELECTOR_KEY_NAMES,
   splitSelectorFromArgs,
 } from '@agent-device/selectors';
@@ -73,17 +74,13 @@ export function parseWaitAllInput(
     message:
       'wait all requires 2 to 32 separate selector expressions and an optional nonnegative integer timeout in milliseconds. Use wait text to match literal text.',
   };
-  if (!Array.isArray(selectors) || selectors.length < 2 || selectors.length > 32) return invalid;
+  const expressions = readSelectorGroup(selectors);
+  if (!expressions) return invalid;
   if (
     timeoutMs !== undefined &&
     (typeof timeoutMs !== 'number' || !Number.isInteger(timeoutMs) || timeoutMs < 0)
   ) {
     return invalid;
-  }
-  const expressions: string[] = [];
-  for (const selector of selectors) {
-    if (typeof selector !== 'string' || !isValidSelectorExpression(selector)) return invalid;
-    expressions.push(selector);
   }
   return { kind: 'all', selectors: expressions, timeoutMs: timeoutMs ?? null };
 }

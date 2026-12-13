@@ -60,7 +60,7 @@ const testCreateCommandSurface = commandSurfaceWithMembers((config) => ({
         ...(target.kind === 'selector' || target.kind === 'absent'
           ? { selector: target.selector }
           : {}),
-        ...(target.kind === 'stable' ? { captures: 1 } : {}),
+        ...(target.kind === 'stable' || target.kind === 'all' ? { captures: 1 } : {}),
       };
     },
   },
@@ -559,4 +559,15 @@ test('a timed-out wait decorates its failure through the same single binding', a
   } finally {
     vi.useRealTimers();
   }
+});
+
+test('wait all binds once and records separate selector arguments without a single landmark', async () => {
+  const harness = waitRuntimeHarness();
+  const positionals = ['all', 'label=Ready', 'role=button label=Next', '1500'];
+  const { response, session } = await runWait(positionals, harness);
+  expect(response).toMatchObject({ ok: true, data: { captures: 1, waitedMs: 0 } });
+  expect(harness.captureSnapshot).toHaveBeenCalledTimes(1);
+  expect(harness.bindDevice).toHaveBeenCalledTimes(1);
+  expect(session.actions.at(-1)?.positionals).toEqual(positionals);
+  expect(session.actions.at(-1)?.targetEvidence).toBeUndefined();
 });

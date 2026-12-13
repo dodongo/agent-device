@@ -13,10 +13,7 @@ import {
   type WaitLandmarkMismatchEvidence,
 } from '@agent-device/contracts/replay';
 import type { SelectorChainMatchList } from '@agent-device/selectors';
-import {
-  resolveSelectorPipeline,
-  type SelectorPipelineOutcome,
-} from '@agent-device/selectors/selector-pipeline';
+import { resolveSelectorPipeline } from '@agent-device/selectors/selector-pipeline';
 import { SELECTOR_PIPELINE_POLICIES } from '@agent-device/selectors/selector-pipeline-policy';
 import { deriveSelectorCapturePolicy } from './selector-capture-policy.ts';
 import type {
@@ -27,42 +24,20 @@ import type {
 } from './selector-wait.ts';
 import { createWaitPolling, type WaitPollDeadline, waitTimeoutError } from './wait-polling.ts';
 
-/**
- * The landmark check (#1349) needs the full candidate set, which the pipeline
- * outcome carries in either shape. Wait's row never refuses, so this only ever
- * adapts — it does not re-decide anything.
- */
-function policyMatchList(outcome: SelectorPipelineOutcome): SelectorChainMatchList | undefined {
-  if (outcome.kind === 'ambiguous') {
-    return {
-      selector: outcome.selector,
-      selectorIndex: outcome.selectorIndex,
-      matchedNodes: outcome.matchedNodes,
-    };
-  }
-  if (outcome.kind === 'target') {
-    return {
-      selector: outcome.selector,
-      selectorIndex: outcome.selectorIndex,
-      // Every candidate, not just the winner: the landmark check is satisfied
-      // when SOME match carries the recorded identity, so a first impostor
-      // must not hide a later genuine landmark (#1349).
-      matchedNodes: outcome.matchedNodes,
-    };
-  }
-  return undefined;
-}
-
 export async function waitForSelector<Runtime extends SelectorWaitRuntime>(
   operations: SelectorWaitOperations<Runtime>,
   runtime: Runtime,
   options: WaitCommandOptions,
-  selectorExpression: string,
-  timeoutMs: number | null | undefined,
-  recordedLandmark: TargetAnnotationV1 | undefined,
-): Promise<Extract<WaitCommandResult, { kind: 'selector' }>> {
-  const polling = createWaitPolling(runtime, options, timeoutMs, SELECTOR_PIPELINE_POLICIES.wait);
+  target: Extract<WaitCommandOptions['target'], { kind: 'selector' | 'all' }>,
+): Promise<Extract<WaitCommandResult, { kind: 'selector' | 'all' }>> {
+  const polling = createWaitPolling(
+    runtime,
+    options,
+    target.timeoutMs,
+    SELECTOR_PIPELINE_POLICIES.wait,
+  );
   const capturePolicy = deriveSelectorCapturePolicy();
+  let groupFailure = 'wait all timed out';
   // ADR 0012 / #1349: the LAST poll whose capture matched the recorded
   // selector without any match carrying the recorded landmark identity. A
   // transient same-selector impostor (the previous screen mid-transition)
@@ -70,64 +45,74 @@ export async function waitForSelector<Runtime extends SelectorWaitRuntime>(
   // polling; only the deadline turns this into the fail-closed refusal.
   let landmarkMismatch: WaitLandmarkMismatchEvidence | undefined;
   let deadline: WaitPollDeadline | undefined;
-  while (polling.hasTimeRemaining()) {
+  for (; polling.hasTimeRemaining(); await polling.sleepUntilNextPoll()) {
     // Presence-only poll: skip scroll-hint derivation (#1270), same as waitForFindMatch.
-    const poll = await polling.capture(
-      async (signal) =>
-        await operations.captureSnapshot(
-          runtime,
-          { ...options, signal },
-          {
-            updateSession: true,
-            includeHiddenContentHints: false,
-            ...capturePolicy,
-          },
-        ),
-    );
+    const poll = await polling.capture(async (signal) => {
+      const {
+        snapshot: { nodes },
+      } = await operations.captureSnapshot(
+        runtime,
+        { ...options, signal },
+        { updateSession: true, includeHiddenContentHints: false, ...capturePolicy },
+      );
+      if (target.kind === 'all') {
+        for (const selector of target.selectors) {
+          const outcome = await resolveSelectorPipeline(
+            SELECTOR_PIPELINE_POLICIES.wait,
+            nodes,
+            selector,
+            { platform: runtime.backend.platform },
+          );
+          if (!('matchedNodes' in outcome))
+            return { failure: `wait all timed out, missing selector: ${selector}` };
+        }
+      }
+      return { nodes };
+    });
     if (poll.timedOut) {
       deadline = poll.deadline;
       break;
     }
-    const capture = poll.value;
-    if (capture) {
-      const nodes = capture.snapshot.nodes;
-      // The wait row ignores occlusion and off-screen: a covered or scrolled-out
-      // element is present, and presence is the question this loop asks.
-      const outcome = await resolveSelectorPipeline(
-        SELECTOR_PIPELINE_POLICIES.wait,
-        nodes,
-        selectorExpression,
-        { platform: runtime.backend.platform },
-      );
-      // The wait row is `first-match`, so a multi-match screen resolves rather
-      // than refusing; the landmark check below is what decides satisfaction.
-      const matchList = policyMatchList(outcome);
-      if (matchList) {
-        const landmark = resolveLandmarkMatch(nodes, matchList, recordedLandmark);
-        if (landmark.kind === 'satisfied') {
-          return {
-            kind: 'selector',
-            selector: matchList.selector,
-            waitedMs: polling.waitedMs(),
-            node: landmark.node,
-            preActionNodes: nodes,
-          };
-        }
-        landmarkMismatch = landmark.evidence;
-      }
+    groupFailure = poll.value?.failure ?? groupFailure;
+    if (!poll.value?.nodes) continue;
+    const { nodes } = poll.value;
+    if (target.kind === 'all') {
+      return { kind: 'all', waitedMs: polling.waitedMs(), captures: polling.captureCount() };
     }
-    await polling.sleepUntilNextPoll();
+    const matchList = await resolveSelectorPipeline(
+      SELECTOR_PIPELINE_POLICIES.wait,
+      nodes,
+      target.selector,
+      { platform: runtime.backend.platform },
+    );
+    if (!('matchedNodes' in matchList)) continue;
+    const landmark = resolveLandmarkMatch(nodes, matchList, target.recordedLandmark);
+    if (landmark.kind === 'satisfied') {
+      return {
+        kind: 'selector',
+        selector: matchList.selector,
+        waitedMs: polling.waitedMs(),
+        node: landmark.node,
+        preActionNodes: nodes,
+      };
+    }
+    landmarkMismatch = landmark.evidence;
   }
+  if (target.kind === 'all') throw waitTimeoutError(groupFailure, polling, deadline);
   if (deadline !== 'capture-stalled' && landmarkMismatch) {
     // The refusal keeps the poll evidence a plain timeout would carry, including a runner
     // restart on the final poll: the mismatch is the verdict, not the whole story of the wait.
     throw new AppError(
       'COMMAND_FAILED',
-      `wait matched selector ${selectorExpression} but no candidate carried the recorded landmark identity`,
-      { reason: WAIT_LANDMARK_MISMATCH_REASON, ...polling.failureEvidence(), ...landmarkMismatch },
+      `wait matched selector ${target.selector} but no candidate carried the recorded landmark identity`,
+      {
+        reason: WAIT_LANDMARK_MISMATCH_REASON,
+        ...polling.failureEvidence(),
+        ...landmarkMismatch,
+      },
     );
   }
-  throw waitTimeoutError(`wait timed out for selector: ${selectorExpression}`, polling, deadline);
+  throw waitTimeoutError(`wait timed out for selector: ${target.selector}`, polling, deadline);
 }
 
 type LandmarkMatchOutcome =

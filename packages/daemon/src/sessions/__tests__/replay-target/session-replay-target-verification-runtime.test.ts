@@ -807,3 +807,31 @@ test('an annotated is step whose recorded identity vanished diverges before disp
   const divergence = response.error.details?.divergence as Record<string, unknown>;
   expect(divergence.kind).toBe('identity-mismatch');
 });
+
+test('a missing grouped selector stops replay before the next click', async () => {
+  const scene = replayScriptScene('agent-device-replay-wait-all-', [
+    `wait all 'label="Screen X"' 'role=button label=Next' 900`,
+    `find 'role=button label=Next' click`,
+  ]);
+  mockDispatchCommand.mockResolvedValue(emptyCapture());
+  const response = await scene.replay({
+    invoke: async () => ({
+      ok: false,
+      error: {
+        code: 'COMMAND_FAILED',
+        message: 'wait all timed out',
+        details: { reason: 'wait_target_absent' },
+      },
+    }),
+  });
+  expect(response.ok).toBe(false);
+  if (response.ok) return;
+  expect(response.error.details?.divergence).toMatchObject({ kind: 'action-failure' });
+  expect(scene.invoked.map((req) => req.command)).toEqual(['wait']);
+  expect(scene.invoked[0]?.positionals).toEqual([
+    'all',
+    'label="Screen X"',
+    'role=button label=Next',
+    '900',
+  ]);
+});

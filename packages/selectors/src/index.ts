@@ -80,6 +80,7 @@ export {
   isRoleHintWord,
   isSelectorToken,
   isValidSelectorExpression,
+  readSelectorGroup,
   matchesWaitText,
   normalizeIsPositionals,
   normalizeSelectorText,
@@ -251,6 +252,17 @@ function readSelectorAlternatives(expression: string): string[] {
 /** Validate an expression without returning the private parser representation. */
 function isValidSelectorExpression(expression: string): boolean {
   return tryParseSelectorChain(expression) !== null;
+}
+
+/** Validate separate selector expressions for one observation and retain their order. */
+function readSelectorGroup(input: unknown): string[] | undefined {
+  if (!Array.isArray(input) || input.length < 2 || input.length > 32) return undefined;
+  const selectors: string[] = [];
+  for (const selector of input) {
+    if (typeof selector !== 'string' || !isValidSelectorExpression(selector)) return undefined;
+    selectors.push(selector);
+  }
+  return selectors;
 }
 
 /** Throw the same INVALID_ARGS parser failure while keeping the AST private. */

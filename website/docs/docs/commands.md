@@ -970,6 +970,7 @@ agent-device wait text "Welcome back" 20000  # Wait up to 20 seconds for this su
 agent-device wait text 0042        # Wait for the text "0042" using the default timeout
 agent-device wait @e12
 agent-device wait 'role="button" label="Continue"' 5000
+agent-device wait all 'label="Order placed"' 'role=button label="Done"' 5000
 agent-device wait absent 'label="Loading..."' 5000
 agent-device wait absent 'text="Refreshing content"'  # Wait for this exact text to disappear
 agent-device alert
@@ -980,6 +981,7 @@ agent-device alert dismiss
 ```
 
 - Prefer `wait text` or a selector wait over a fixed `wait <ms>`. Selector waits resolve selectors the same way as `click` and `is`.
+- `wait all` checks 2 to 32 selectors on the same snapshot. Quote each selector separately. All selectors share one timeout. Each poll starts over with a fresh snapshot. Use separate waits for events that happen in sequence. In the SDK, use `client.command.wait({ all: ['label="Order placed"', 'role=button label="Done"'], timeoutMs: 5000 })`.
 - `wait absent <selector>` is strict absence: it passes only when a complete, readable capture has zero matches, so hidden or off-screen matches keep it pending. It refuses `--scope` and `--depth`.
 - `wait text <value>` never matches an editable field by its current value. So `wait text` after `fill` waits until the app shows that text elsewhere, for example after Save. To check the field itself, use `is text <selector> <value>` or `get text`.
 - `wait @ref` waits for the ref's label text, so a duplicate label can match another element. To wait for one field, use a selector such as `wait 'id="email"'`.

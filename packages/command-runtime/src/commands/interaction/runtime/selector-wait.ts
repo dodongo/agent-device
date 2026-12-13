@@ -3,7 +3,7 @@ import { findNodeByRef, normalizeRef, type SnapshotNode } from '@agent-device/ke
 import type { DaemonWaitTarget } from '@agent-device/contracts/daemon-command-surface';
 import type { PublicPlatform } from '@agent-device/kernel/device';
 import type { CapturedSnapshot } from './selector-read-shared.ts';
-import { checkWaitText, STALE_REF_HINT } from '@agent-device/selectors';
+import { readSelectorGroup, checkWaitText, STALE_REF_HINT } from '@agent-device/selectors';
 import { INTERACTION_ERROR_REASONS } from '@agent-device/selectors/interaction-error';
 import { resolveRefLabel } from './selector-read-utils.ts';
 import { sleepWithWaitCancellation } from './wait-polling.ts';
@@ -31,6 +31,7 @@ export type WaitCommandOptions = WaitCommandContext &
   };
 
 export type WaitCommandResult =
+  | { kind: 'all'; waitedMs: number; captures: number }
   | { kind: 'sleep'; waitedMs: number }
   | { kind: 'text'; waitedMs: number; text: string }
   | {
@@ -125,15 +126,16 @@ export function createSelectorWaitCommands<Runtime extends SelectorWaitRuntime>(
           options.target.ref,
           options.target.timeoutMs,
         );
+      case 'all': {
+        const selectors = readSelectorGroup(options.target.selectors);
+        if (!selectors) throw new AppError('INVALID_ARGS', 'wait all requires 2 to 32 selectors.');
+        return await waitForSelector(operations, runtime, options, {
+          ...options.target,
+          selectors,
+        });
+      }
       case 'selector':
-        return await waitForSelector(
-          operations,
-          runtime,
-          options,
-          options.target.selector,
-          options.target.timeoutMs,
-          options.target.recordedLandmark,
-        );
+        return await waitForSelector(operations, runtime, options, options.target);
       case 'absent':
         return await waitForAbsent(
           operations,

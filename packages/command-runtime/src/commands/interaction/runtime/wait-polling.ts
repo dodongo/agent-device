@@ -164,6 +164,7 @@ export function createWaitPolling(
       // Count only captures that completed before runWithinWaitDeadline returned a timeout.
       return { timedOut: true as const, deadline: cancelled.deadline };
     },
+    captureCount: () => polls.length,
     hasTimeRemaining: () => remainingMs() > 0,
     failureEvidence: (): WaitFailureEvidence => ({
       timeoutMs,

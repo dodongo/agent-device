@@ -213,6 +213,8 @@ function toWaitTarget(
   recordedLandmark?: TargetAnnotationV1,
 ) {
   switch (parsed.kind) {
+    case 'all':
+      return parsed;
     case 'selector':
       return {
         kind: 'selector' as const,

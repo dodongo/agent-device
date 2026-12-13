@@ -172,6 +172,7 @@ export type DaemonIsResult = Readonly<{
 }>;
 
 export type DaemonWaitTarget =
+  | { kind: 'all'; selectors: string[]; timeoutMs?: number | null }
   | { kind: 'sleep'; durationMs: number }
   | { kind: 'text'; text: string; timeoutMs?: number | null }
   | { kind: 'ref'; ref: string; timeoutMs?: number | null }
@@ -195,7 +196,7 @@ export type DaemonWaitOptions = CommandContext &
   Readonly<{ target: DaemonWaitTarget }>;
 
 export type DaemonWaitResult = Readonly<{
-  kind: 'sleep' | 'text' | 'selector' | 'absent' | 'stable';
+  kind: 'sleep' | 'text' | 'selector' | 'all' | 'absent' | 'stable';
   waitedMs: number;
   text?: string;
   selector?: string;

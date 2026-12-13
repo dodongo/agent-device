@@ -83,7 +83,10 @@ function recordedLandmarkFor(snapshot: ReturnType<typeof landmarkScreen>) {
   return evidence;
 }
 
-function landmarkWaitDevice(captures: Array<ReturnType<typeof landmarkScreen>>) {
+function landmarkWaitDevice(
+  captures: Array<ReturnType<typeof landmarkScreen>>,
+  onCapture?: () => void,
+) {
   let call = 0;
   const initial = captures[0]!;
   const device = createAgentDevice({
@@ -91,6 +94,7 @@ function landmarkWaitDevice(captures: Array<ReturnType<typeof landmarkScreen>>) 
       platform: 'ios',
       captureSnapshot: async () => {
         const snapshot = captures[Math.min(call, captures.length - 1)]!;
+        onCapture?.();
         call += 1;
         return { snapshot };
       },
@@ -355,4 +359,71 @@ test('runtime wait without a recorded landmark returns the satisfying match for 
   if (result.kind !== 'selector') throw new Error('unreachable');
   assert.equal(result.node?.label, 'Screen X');
   assert.equal(result.preActionNodes?.length, 2);
+});
+
+test('wait all resolves fallback chains and multiple matches on one fresh capture', async () => {
+  let captures = 0;
+  const device = landmarkWaitDevice([twoCandidateScreen()], () => captures++);
+  const result = await device.selectors.wait({
+    target: {
+      kind: 'all',
+      selectors: ['label=Missing || label="Detail Screen"', 'label="Screen X"'],
+    },
+  });
+  assert.deepEqual(result, { kind: 'all', waitedMs: 0, captures: 1 });
+  assert.equal(captures, 1);
+});
+
+test('wait all starts each poll from scratch until all selectors coexist', async () => {
+  let captures = 0;
+  const device = landmarkWaitDevice(
+    [landmarkScreen('List Screen'), landmarkScreen('Detail Screen'), twoCandidateScreen()],
+    () => captures++,
+  );
+  const result = await device.selectors.wait({
+    target: { kind: 'all', selectors: ['label="List Screen"', 'label="Detail Screen"'] },
+  });
+  assert.equal(result.kind, 'all');
+  assert.equal(captures, 3);
+});
+
+test('wait all has one deadline and reports the missing selector from the last poll', async () => {
+  const device = landmarkWaitDevice([
+    landmarkScreen('List Screen'),
+    landmarkScreen('Detail Screen'),
+  ]);
+  await assert.rejects(
+    device.selectors.wait({
+      target: {
+        kind: 'all',
+        selectors: ['label="List Screen"', 'label="Detail Screen"'],
+        timeoutMs: 900,
+      },
+    }),
+    (error) => {
+      assert.ok(error instanceof AppError);
+      assert.equal(error.details?.reason, 'wait_target_absent');
+      assert.equal(error.details?.waitedMs, 900);
+      assert.match(error.message, /List Screen/);
+      return true;
+    },
+  );
+});
+
+test('the next selector wait cannot reuse a prior hit after its target disappears', async () => {
+  const device = landmarkWaitDevice([twoCandidateScreen(), landmarkScreen('List Screen')]);
+  await device.selectors.wait({ target: { kind: 'selector', selector: 'label="List Screen"' } });
+  await assert.rejects(
+    device.selectors.wait({
+      target: { kind: 'selector', selector: 'label="Detail Screen"', timeoutMs: 450 },
+    }),
+    (error) => error instanceof AppError && error.details?.reason === 'wait_target_absent',
+  );
+});
+
+test('a malformed group cannot pass without observing anything', async () => {
+  const device = landmarkWaitDevice([twoCandidateScreen()]);
+  await assert.rejects(device.selectors.wait({ target: { kind: 'all', selectors: [] } }), {
+    code: 'INVALID_ARGS',
+  });
 });
