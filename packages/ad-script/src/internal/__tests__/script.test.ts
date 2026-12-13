@@ -50,6 +50,37 @@ test('formatPortableActionLine preserves inline open runtime hints', () => {
   );
 });
 
+test('open replay script round-trips an explicit Android activity and other open options', () => {
+  const activity = 'com.example.app/com.example.app.Launcher$Inner';
+  const action: SessionAction = {
+    ts: 0,
+    command: 'open',
+    positionals: ['com.example.app'],
+    flags: { activity, relaunch: true, surface: 'app', testIme: false },
+    runtime: { platform: 'android', metroHost: '10.0.0.10', metroPort: 8081 },
+  };
+
+  const script = formatReplayScriptForTest([action]);
+  assert.ok(script.includes(`--activity "${activity}"`));
+  const [parsed] = parseReplayScriptDetailed(script).actions;
+  assert.deepEqual(parsed?.positionals, action.positionals);
+  assert.deepEqual(parsed?.flags, action.flags);
+  assert.deepEqual(parsed?.runtime, action.runtime);
+});
+
+test.each(['', '""', '"   "', '--relaunch'])(
+  'open replay rejects a missing activity value (%s)',
+  (value) => {
+    assert.throws(
+      () => parseReplayScriptDetailed(`open com.example.app --activity ${value}`),
+      (error: unknown) =>
+        error instanceof AppError &&
+        error.code === 'INVALID_ARGS' &&
+        error.message.includes('--activity'),
+    );
+  },
+);
+
 test('open replay script round-trips explicit Android test IME selection', () => {
   const actions: SessionAction[] = [
     {

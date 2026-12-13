@@ -47,6 +47,9 @@ export function appendOpenActionScriptArgs(
   if (action.flags?.relaunch) {
     parts.push('--relaunch');
   }
+  if (action.flags?.activity !== undefined) {
+    parts.push('--activity', formatScriptArg(action.flags.activity));
+  }
   if (action.flags?.surface !== undefined) {
     parts.push('--surface', action.flags.surface);
   }
@@ -63,30 +66,39 @@ export function parseReplayOpenFlags(args: string[]): {
   flags: SessionAction['flags'];
   runtime?: SessionAction['runtime'];
 } {
-  const argsWithoutRelaunch: string[] = [];
+  const runtimeArgs: string[] = [];
   const flags: SessionAction['flags'] = {};
   for (let index = 0; index < args.length; index += 1) {
     const token = args[index]!;
-    if (token === '--surface') {
-      flags.surface = parseReplaySurface(args[index + 1]);
-      index += 1;
-      continue;
+    switch (token) {
+      case '--activity': {
+        const activity = args[index + 1];
+        if (!activity?.trim() || activity.trimStart().startsWith('-')) {
+          throw new AppError(
+            'INVALID_ARGS',
+            '--activity requires an activity component or ability name.',
+          );
+        }
+        flags.activity = activity;
+        index += 1;
+        break;
+      }
+      case '--surface':
+        flags.surface = parseReplaySurface(args[index + 1]);
+        index += 1;
+        break;
+      case '--relaunch':
+        flags.relaunch = true;
+        break;
+      case '--test-ime':
+      case '--no-test-ime':
+        flags.testIme = token === '--test-ime';
+        break;
+      default:
+        runtimeArgs.push(token);
     }
-    if (token === '--relaunch') {
-      flags.relaunch = true;
-      continue;
-    }
-    if (token === '--test-ime') {
-      flags.testIme = true;
-      continue;
-    }
-    if (token === '--no-test-ime') {
-      flags.testIme = false;
-      continue;
-    }
-    argsWithoutRelaunch.push(token);
   }
-  const parsedRuntime = parseReplayRuntimeFlags(argsWithoutRelaunch);
+  const parsedRuntime = parseReplayRuntimeFlags(runtimeArgs);
   return {
     positionals: parsedRuntime.positionals,
     flags,
