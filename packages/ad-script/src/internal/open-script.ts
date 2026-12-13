@@ -75,6 +75,11 @@ const OPEN_SCRIPT_REFUSAL_REASONS = {
   foregroundRemoved: { reason: 'open_foreground_removed' },
 } as const satisfies ReasonTable<'replay'>;
 
+const LAUNCH_ARGS_FLAG = '--launch-args';
+const LAUNCH_ARGS_PREFIX = `${LAUNCH_ARGS_FLAG}=`;
+const REPLAY_OPEN_FLAG_PATTERN =
+  /^--(?:activity|surface|relaunch|(?:no-)?test-ime|no-snapshot|foreground|platform|metro-host|metro-port|bundle-url|launch-url|launch-args)(?:=|$)/;
+
 export function parseReplayOpenFlags(args: string[]): {
   positionals: string[];
   flags: SessionAction['flags'];
@@ -84,7 +89,20 @@ export function parseReplayOpenFlags(args: string[]): {
   const flags: SessionAction['flags'] = {};
   for (let index = 0; index < args.length; index += 1) {
     const token = args[index]!;
+    if (token.startsWith(LAUNCH_ARGS_PREFIX)) {
+      (flags.launchArgs ??= []).push(token.slice(LAUNCH_ARGS_PREFIX.length));
+      continue;
+    }
     switch (token) {
+      case LAUNCH_ARGS_FLAG: {
+        const value = args[index + 1];
+        if (value === undefined || REPLAY_OPEN_FLAG_PATTERN.test(value)) {
+          throw new AppError('INVALID_ARGS', `Flag ${LAUNCH_ARGS_FLAG} requires a value.`);
+        }
+        (flags.launchArgs ??= []).push(value);
+        index += 1;
+        break;
+      }
       case '--activity': {
         const activity = args[index + 1];
         if (!activity?.trim() || activity.trimStart().startsWith('-')) {
