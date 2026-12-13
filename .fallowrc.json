@@ -4,13 +4,34 @@
     "tsdown.config.ts",
     "tools/depgraph-view/app.js",
     "scripts/check-provider-plugin.mjs",
+    "scripts/check-unsigned-android-helper.mjs",
     "scripts/check-affected/command.ts",
+    // scripts/release-workspace.mjs runs it as a `node --experimental-strip-types` subprocess,
+    // which dependency analysis cannot follow from the exec's path string.
+    "scripts/release-install-hints.ts",
+    "packages/provider-aws-device-farm/test/package-smoke.mjs",
+    "packages/provider-adc/src/adb-server.mjs",
+    "packages/provider-adc/tsdown.config.ts",
+    "packages/provider-limrun/test/package-smoke.mjs",
+    "packages/provider-browserstack/test/package-smoke.mjs",
+    "packages/provider-browserstack/tsdown.config.ts",
     "packages/provider-testmu/test/package-smoke.mjs",
+    "packages/maestro/test/package-artifact.test.mjs",
+    "packages/maestro/test/packed-clickability.mjs",
+    "packages/maestro/test/packed-screen-origin.mjs",
+    "packages/maestro/test/package-test-support.mjs",
+    "packages/maestro/test/package-smoke.mjs",
+    "packages/replay/test/package-smoke.mjs",
+    "packages/replay/test/packed-runtime.mjs",
+    "packages/maestro/test/packed-runtime.mjs",
+    "build/maestro/tsdown.config.ts",
+    "bundler/limrun/build.mjs",
+    "packages/maestro/src/plugin.ts",
+    "packages/replay/src/plugin.ts",
+    "packages/replay/tsdown.config.ts",
     "packages/provider-testmu/tsdown.config.ts",
-    "packages/provider-testmu/src/plugin.ts",
     "packages/provider-revyl/test/package-smoke.mjs",
     "packages/provider-revyl/tsdown.config.ts",
-    "packages/provider-revyl/src/plugin.ts",
     "packages/provider-webos/test/package-smoke.mjs",
     "packages/provider-webos/tsdown.config.ts",
     "packages/provider-tizen/test/package-smoke.mjs",
@@ -24,6 +45,7 @@
     "src/sdk/install-source.ts",
     "src/sdk/plugins.ts",
     "src/sdk/plugin-webdriver.ts",
+    "src/sdk/plugin-device-host.ts",
     "src/sdk/android-adb.ts",
     "src/sdk/contracts.ts",
     "src/sdk/selectors.ts",
@@ -97,12 +119,9 @@
     // @agent-device/maestro owns the source import, while the published root
     // build externalizes yaml and retains runtime imports in packed chunks.
     "yaml",
-    // @agent-device/provider-limrun owns the source import, while the published
-    // root build externalizes @limrun/api and retains runtime imports in packed chunks.
-    "@limrun/api",
-    // @agent-device/testmu imports agent-device type-only, and its tsconfig maps those specifiers
-    // through this workspace link to core source so typecheck needs no build; Fallow then credits
-    // the source files rather than the package.
+    // @agent-device/browserstack and @agent-device/testmu import agent-device type-only, and their
+    // tsconfigs map those specifiers through this workspace link to core source so typecheck needs
+    // no build; Fallow then credits the source files rather than the package.
     "agent-device",
     // Nothing in the root imports the TV plugins or the tv-cdp package they bundle, but layering
     // requires the root manifest to declare every workspace package.
@@ -152,19 +171,14 @@
       "exports": ["*"]
     },
     {
-      // A published provider package's default export is its plugin contract; packages/plugins/src/load.ts imports the package by name at runtime and reads `default`.
-      "file": "packages/provider-*/src/index.ts",
+      // A published plugin's default export is its contract; the plugin loader imports the installed package's resolved entry at runtime and reads `default`.
+      "file": "packages/{provider-*/src/index,maestro/src/plugin,replay/src/plugin}.ts",
       "exports": ["default"]
     },
     {
-      // The version 1 entry a provider package's `agentDevicePlugin.entry` names; hosts without the version 2 contract import the built file and read `default`.
-      "file": "packages/provider-*/src/plugin.ts",
-      "exports": ["default"]
-    },
-    {
-      // packages/platform-apple/src/lifecycle.ts loads this module on demand and reads the member off the memoized import() promise, which Fallow cannot follow.
-      "file": "packages/platform-apple/src/expo-dev-client-launch.ts",
-      "exports": ["resolveExpoDevClientLaunchUrl"]
+      // Test runners that drive Revyl's own API beside the plugin (e2e's video recording) find a lease's session by this id; the repository has no consumer of it.
+      "file": "packages/provider-revyl/src/index.ts",
+      "exports": ["revylSessionIdForLease"]
     },
     {
       // Apple app-resolution helpers are reached through the named lazy façade in packages/platform-apple/src/app-resolution-facade.ts. Fallow cannot connect dynamic import member reads to these source exports; keep this list limited to the facade's re-exports.
@@ -174,21 +188,7 @@
     {
       // The app-resolution package facade is consumed through workspace package exports. Fallow does not follow that package boundary, so keep only its externally consumed helper that has no visible production edge here.
       "file": "packages/platform-apple/src/app-resolution-facade.ts",
-      "exports": ["buildAppNotInstalledError", "detectSoleRunningIosSimulatorApp"]
-    },
-    {
-      // Runner operations reach the daemon only through the memoized loader in src/platform-runtime-apple-application-tools.ts (one dynamic import per specifier, #2314). Fallow cannot connect a member read off that loader's promise to these re-exports; keep the list to the facade members no static import consumes.
-      "file": "packages/platform-apple/src/runner-operations-facade.ts",
-      "exports": [
-        "notifyIosRunnerAppRelaunched",
-        "prepareIosRunner",
-        "prewarmIosRunnerSession",
-        "detachIosRunnerSessionsForShutdown",
-        "hasLiveIosRunnerSession",
-        "releaseIosRunnerOnClose",
-        "releaseSpeculativeIosRunnerSessionFor",
-        "stopAllIosRunnerSessions"
-      ]
+      "exports": ["buildAppNotInstalledError"]
     },
     {
       // Apple install mechanics are reached through the named install-artifact façade. Fallow cannot connect workspace package exports to these source exports; keep this list limited to the actual facade re-exports.
@@ -199,63 +199,6 @@
       // Apple perf façade types put values from the lazy perf seam in a public signature without a static in-repo importer; Fallow cannot connect dynamic import member reads through the façade to these source types; keep the list limited to the façade types that actually report.
       "file": "packages/platform-apple/src/perf-facade.ts",
       "exports": ["AppleXctraceCpuProfileReport", "AppleXctracePerfMode", "AppleXctracePerfResult"]
-    },
-    {
-      // Apple tool-provider mechanics are reached through the named lazy tool-provider façade. Fallow cannot connect dynamic import member reads to these source exports; keep this list limited to the facade's re-exports.
-      "file": "packages/platform-apple/src/tool-provider-facade.ts",
-      "exports": [
-        "hasScopedAppleToolProvider",
-        "resolveAppleToolProvider",
-        "createLocalAppleToolProvider",
-        "readApplePlistJson",
-        "runAppleToolCommand"
-      ]
-    },
-    {
-      // The legacy Maestro fallback wording remains contracts vocabulary for wire/fixture compatibility, but has no in-repo production consumer. The Apple migration changes this file's documentation path, so keep the existing declaration explicit without treating it as a new W4 export leak.
-      "file": "packages/contracts/src/interactor-types.ts",
-      "exports": ["MAESTRO_NON_HITTABLE_FALLBACK_MESSAGE"]
-    },
-    {
-      // Daemon route handlers are reached only through the dynamic `import()` table in request-handler-chain.ts, which --production analysis cannot follow to a consumer.
-      "file": "packages/daemon/src/sessions/handlers/{human-control,lease,session,snapshot,record-trace}.ts",
-      "exports": [
-        "handleHumanControlCommand",
-        "handleLeaseCommands",
-        "handleSessionCommands",
-        "handleSnapshotCommands",
-        "handleRecordTraceCommands"
-      ]
-    },
-    {
-      // The react-native route handler lives in the execution layer with its mechanics; same dynamic-loader exemption as the sessions-side route handlers above.
-      "file": "packages/daemon/src/execution/handlers/react-native.ts",
-      "exports": ["handleReactNativeCommands"]
-    },
-    {
-      // The interaction facade exposes #2178's deferred route handlers plus the existing ref mutation response consumed by help conformance. Fallow's production graph cannot follow the request-handler-chain dynamic imports, so this exact list is the facade contract.
-      "file": "packages/daemon/src/execution/interaction/index.ts",
-      "exports": ["refMutationAdmissionResponse", "handleFindCommands", "handleInteractionCommands"]
-    },
-    {
-      // The macOS façade members are read off the memoized loadMacOs() loader in src/platform-runtime-apple-application-tools.ts. Fallow cannot connect that dynamic member read to the re-exports.
-      "file": "packages/platform-apple/src/macos-facade.ts",
-      "exports": ["resolveFrontmostMacOsApp", "runMacOsAlertAction"]
-    },
-    {
-      // answerSimulatorLaunchConfirmation is called from packages/platform-apple/src/lifecycle.ts through the lazy loadLaunchConfirmation() import; Fallow cannot connect the dynamic member read.
-      "file": "packages/platform-apple/src/launch-confirmation.ts",
-      "exports": ["answerSimulatorLaunchConfirmation"]
-    },
-    {
-      // The CLI and MCP process entrypoints are loaded lazily by the module table in src/cli/entry.ts; Fallow cannot connect those dynamic member reads.
-      "file": "{src/cli/process-entry.ts,src/mcp/server.ts}",
-      "exports": ["runCliProcess", "runAgentDeviceMcpServer"]
-    },
-    {
-      // Runtime hint application is reached from the Android and Apple application tools through the lazy loadRuntimeHints() import; Fallow cannot connect the dynamic member read.
-      "file": "src/platform-runtime-runtime-hints.ts",
-      "exports": ["applyRuntimeHintValues", "clearRuntimeHintValues"]
     },
     {
       // The contracts snapshot façade must re-export every symbol of ../snapshot-scope.ts (scripts/layering/package-boundaries.test.ts, façade exhaustiveness); callers import it from @agent-device/contracts/snapshot-scope, so the façade copy has no consumer.
@@ -288,7 +231,7 @@
     },
     {
       // Tool config default exports, loaded by the tool rather than imported.
-      "file": "{oxlint.config.ts,tsdown.config.ts,packages/provider-*/tsdown.config.ts,packages/proxy/tsdown.config.ts,vitest.mutation.config.ts}",
+      "file": "{oxlint.config.ts,tsdown.config.ts,packages/provider-*/tsdown.config.ts,build/maestro/tsdown.config.ts,packages/replay/tsdown.config.ts,packages/proxy/tsdown.config.ts,vitest.mutation.config.ts}",
       "exports": ["default"]
     },
     {
@@ -352,16 +295,6 @@
       "exports": ["SUPPORTED_MAESTRO_COMMAND_NAMES"]
     },
     {
-      // HarmonyOS archive metadata parsing is exercised by package-owned tests but has no production caller; keep the direct test seam explicit while the implementation remains colocated with app lifecycle mechanics.
-      "file": "packages/platform-harmonyos/src/app-lifecycle.ts",
-      "exports": ["resolveHarmonyArchiveBundleName"]
-    },
-    {
-      // Linux package façade loader is a named external seam. Its dynamic property read is not visible to --production analysis.
-      "file": "packages/platform-linux/src/index.ts",
-      "exports": ["createLocalLinuxToolProvider"]
-    },
-    {
       // Web package façade loaders are named external seams. Their dynamic property reads are not visible to --production analysis, and the timeout is pinned by the daemon teardown test.
       "file": "packages/platform-web/src/index.ts",
       "exports": [
@@ -373,12 +306,7 @@
     {
       // Web process matching helpers are retained for package-owned lifecycle tests; production export analysis does not traverse those test consumers.
       "file": "packages/platform-web/src/agent-browser-lifecycle.ts",
-      "exports": [
-        "agentBrowserChromeLaunchMarker",
-        "matchAgentBrowserChromeProcess",
-        "summarizeAgentBrowserProcesses",
-        "summarizeManagedAgentBrowserProcesses"
-      ]
+      "exports": ["agentBrowserChromeLaunchMarker", "summarizeAgentBrowserProcesses"]
     }
   ],
   "usedClassMembers": [

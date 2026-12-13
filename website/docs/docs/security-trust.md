@@ -21,7 +21,7 @@ CLI commands run through a per-user background daemon:
 - Artifact uploads are size-capped, filenames are sanitized, and archive extraction rejects path-traversal entries. Artifact downloads resolve through server-side IDs, never client-supplied paths.
 - `install-from-source` protects the daemon host while it downloads and extracts the artifact; it does not vouch for the app inside. An app installed and launched on an iOS simulator runs as a process on the host Mac, so treat permission to send install requests as permission to run code on that Mac.
 
-For remote or cloud deployments, you can add a custom auth hook for remotely consumable HTTP routes: set `AGENT_DEVICE_HTTP_AUTH_HOOK` to a module path that the daemon imports, and `AGENT_DEVICE_HTTP_AUTH_EXPORT` to select the export. Relative hook paths resolve from the daemon host's working directory. The host-local `/admin/human-control/*` route uses the daemon token instead. The hook runs with the daemon's full privileges, so treat it as trusted code: point it only at a read-only path you control, never at a location that less-trusted users or processes can write to. Whoever controls the daemon's environment controls the hook.
+For remote or cloud deployments, you can add a custom auth hook for remotely consumable HTTP routes: set `AGENT_DEVICE_HTTP_AUTH_HOOK` to a module path that the daemon imports, and `AGENT_DEVICE_HTTP_AUTH_EXPORT` to select the export. Relative hook paths resolve from the daemon host's working directory. The host-local `/admin/human-control/*` route uses the daemon token instead. The hook runs with the daemon's full privileges, so treat it as trusted code: point it only at a read-only path you control, never at a location that less-trusted users or processes can write to. Whoever controls the daemon's environment controls the hook. On the upload routes, the hook context carries a `signal` that aborts when the upload request times out or its client disconnects. The daemon stops waiting for the hook at that point, so a hook that calls a slow identity service can use the signal to stop that call.
 
 Lease-owner human-control RPCs pass normal authentication and tenant/lease admission. They can
 target only the admitted lease's device and cannot alter a host administrator's hold. Host
@@ -30,6 +30,26 @@ loopback listener with the local daemon token, and `agent-device proxy` does not
 Holds and leases live in memory; neither survives a daemon restart.
 
 When a hook is configured, it must attest a `tenantId` on every request it wants admitted. If the hook's result has no `tenantId`, the daemon rejects the request with 401. It never falls back to a tenant the client declares (RPC body `meta.tenantId` or `flags.tenant`, or the `x-agent-device-tenant` header on the upload, artifact-download, and diagnostics routes), and it never admits the request unscoped. This keeps a caller with a shared token from claiming another tenant's identity, or from reading a tenant-owned session or artifact by declaring no tenant. Deployments without a hook are unaffected.
+
+## Remote access
+
+The supported remote setup keeps the daemon and proxy HTTP listeners on `127.0.0.1` and reaches them through an encrypted channel:
+
+- Run `agent-device proxy` on the device host. It binds to `127.0.0.1` by default.
+- Expose it through a TLS tunnel such as cloudflared, ngrok, or Tailscale Serve, and start the proxy with `--public-origin` set to the tunnel's HTTPS origin. Or forward it over SSH with `ssh -L`.
+- Connect from the agent machine with the `https://` tunnel URL, or with the forwarded `http://127.0.0.1` URL, and the daemon auth token.
+
+In this setup the token and your device traffic travel between the two machines only inside TLS or SSH. See [Remote proxy setup](./remote-proxy.md) for the commands.
+
+Starting in 0.22, agent-device refuses to send credentials over plain HTTP to hosts outside loopback (`localhost`, `127.0.0.0/8`, `::1`, or an IPv4-mapped loopback address such as `::ffff:127.0.0.1`). It fails before opening a connection with `INVALID_ARGS` and reason `insecure_credential_transport`. This applies to the remote daemon URL, the cloud URL, the Metro bridge URL, and the upstream URL of [`@agent-device/proxy`](https://www.npmjs.com/package/@agent-device/proxy) with its default transport. By default, if a direct-upload ticket points to a non-loopback HTTP URL, the client discards the ticket and uploads through the daemon URL.
+
+If your network already encrypts the route, for example a WireGuard or Tailscale address, you can allow plain HTTP for one process with `AGENT_DEVICE_ALLOW_INSECURE_TRANSPORT=1`. With this setting, anyone who can read the network path can read your token. Prefer Tailscale Serve or `ssh -L`, which need no override. `@agent-device/proxy` does not read this setting: give its default transport an https or loopback upstream, or supply your own `upstreamFetch`.
+
+You stay responsible for these points:
+
+- Keep the daemon auth token secret. Anyone who has it can control the devices behind the proxy. To replace a leaked token, restart the proxy without `--daemon-auth-token`. It prints a new random token.
+- If you run a TLS terminator on another machine, protect the hop from it to the proxy.
+- If you set `HTTP_PROXY` and your runtime uses it (Bun by default, Node with `NODE_USE_ENV_PROXY=1`), bypass it for every loopback host you use (for example `NO_PROXY=localhost,127.0.0.1,::1`).
 
 ## Apple runner
 

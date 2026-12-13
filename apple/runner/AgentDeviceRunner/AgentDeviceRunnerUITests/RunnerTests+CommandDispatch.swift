@@ -1,5 +1,4 @@
 import XCTest
-import AgentDeviceSnapshotPresentation
 
 extension RunnerTests {
   // MARK: - Main Thread Dispatch
@@ -32,7 +31,7 @@ extension RunnerTests {
       return Response(
         ok: false,
         error: ErrorPayload(
-          code: "INVALID_ARGS",
+          code: RunnerWireErrorCode.invalidArgs,
           message: "status requires statusCommandId",
           hint: "Set statusCommandId to the commandId of the runner command to inspect."
         )
@@ -58,13 +57,13 @@ extension RunnerTests {
       return Response(
         ok: false,
         error: ErrorPayload(
-          code: "INVALID_ARGS",
+          code: RunnerWireErrorCode.invalidArgs,
           message: "appState requires appBundleId",
           hint: "Set appBundleId to the session app's bundle identifier."
         )
       )
     }
-    let state = XCUIApplication(bundleIdentifier: bundleId).state
+    let state = sessionApplication(bundleId: bundleId).state
     return Response(ok: true, data: DataPayload(applicationState: Self.applicationStateName(state)))
   }
 
@@ -77,7 +76,7 @@ extension RunnerTests {
       return Response(
         ok: false,
         error: ErrorPayload(
-          code: "INVALID_ARGS",
+          code: RunnerWireErrorCode.invalidArgs,
           message: "pasteboardWrite requires text",
           hint: "Set text to the string the pasteboard should hold."
         )
@@ -117,6 +116,8 @@ extension RunnerTests {
     /// Set when `app` is a system surface served in place over the still-bound session app (#2438).
     var systemSurface: SystemSurfaceHost? = nil
     var observation: SnapshotObservationPayload? = nil
+    /// Set when `app` is SpringBoard serving a coordinate tap in place (iOS only).
+    var servesSpringboard = false
   }
 
   enum ActiveCommandPreparation {
@@ -134,7 +135,7 @@ extension RunnerTests {
     return Response(
       ok: false,
       error: ErrorPayload(
-        code: "RUNNER_BUSY",
+        code: RunnerWireErrorCode.runnerBusy,
         message:
           "The iOS runner is still finishing a previous command that exceeded its execution watchdog (usually an accessibility capture on a heavy or animating screen).",
         hint:
@@ -153,7 +154,7 @@ extension RunnerTests {
     return Response(
       ok: false,
       error: ErrorPayload(
-        code: "RUNNER_WEDGED",
+        code: RunnerWireErrorCode.runnerWedged,
         message:
           "The iOS runner main thread has been stuck in abandoned work for \(Int(abandonedForSeconds)) seconds and cannot recover on its own.",
         hint:
@@ -187,9 +188,16 @@ extension RunnerTests {
     // Resolve this before the command's outer main-thread block. If the bounded probe abandons
     // slow XCTest enumeration, return the established recoverable response instead of queueing
     // command preparation behind work that may outlive the 30-second command watchdog.
-    let routeToSpringboard = shouldRouteToSpringboardBlockingSystemModal(command)
+    let springboardRoute = springboardBlockingSystemModalRoute(command)
     if let unavailable = runnerUnavailableResponse(command: command) {
       return unavailable
+    }
+    guard let routeToSpringboard = springboardRoute else {
+      return Response(ok: false, error: ErrorPayload(
+        code: RunnerWireErrorCode.alertUnresolved,
+        message: "Tap was not sent because the runner could not read the system prompt state.",
+        hint: "Inspect the screen before retrying the tap."
+      ))
     }
     // Past the last fast refusal, this command's work is going to the device, so its `commandId` is
     // spent for a non-read command. Finished reads can run again after a lost reply. Only the
@@ -389,7 +397,7 @@ extension RunnerTests {
       return response
     case .context(let context):
       activeApp = context.app
-      activeAppBundleId = routeToSpringboard
+      activeAppBundleId = context.servesSpringboard
         ? Self.springboardBundleId
         : context.systemSurface?.bundleId ?? mainOwned.bundleId
     }
@@ -487,7 +495,7 @@ extension RunnerTests {
       else {
         return Response(ok: false, error: ErrorPayload(message: "terminate requires appBundleId"))
       }
-      XCUIApplication(bundleIdentifier: bundleId).terminate()
+      sessionApplication(bundleId: bundleId).terminate()
       if mainOwned.bundleId == bundleId {
         invalidateCachedTarget(reason: "target_terminated")
       }
@@ -532,7 +540,7 @@ extension RunnerTests {
 #endif
     }
     if routeToSpringboard {
-      return .context(ActiveCommandContext(app: springboard))
+      return .context(ActiveCommandContext(app: springboard, servesSpringboard: true))
     }
     switch command.traits.launchPolicy {
     case .noApp:
@@ -565,7 +573,7 @@ extension RunnerTests {
       if let bundleId = command.appBundleId?.trimmedNonEmpty,
         macReadMayBeServedInBackground(
           command: command,
-          targetState: XCUIApplication(bundleIdentifier: bundleId).state
+          targetState: sessionApplication(bundleId: bundleId).state
         )
       {
         // Identity first, through the shared rule: a served read must answer the process a bound
@@ -580,6 +588,9 @@ extension RunnerTests {
         // The one request-dependent bypass: a coordinate-only synthesized tap whose cached target is
         // already foreground needs nothing brought forward.
         return .context(ActiveCommandContext(app: resolveAppWithoutActivation(command: command)))
+      }
+      if coordinateTapLandsOnSpringboard(command) {
+        return .context(ActiveCommandContext(app: springboard, servesSpringboard: true))
       }
       return prepareActivatedTarget(command: command)
     }
@@ -701,7 +712,7 @@ extension RunnerTests {
     hint: String = "XCUIApplication must report runningForeground before and after capture. This state report does not prove screen ownership (#2696)."
   ) -> Response {
     Response(ok: false, error: ErrorPayload(
-      code: "OBSERVATION_UNAVAILABLE",
+      code: RunnerWireErrorCode.observationUnavailable,
       message: "The session app cannot be observed without activation.",
       hint: hint
     ))
@@ -726,7 +737,7 @@ extension RunnerTests {
     return Response(
       ok: false,
       error: ErrorPayload(
-        code: "XCTEST_RECORDED_FAILURE",
+        code: RunnerPassThroughErrorCode.xctestRecordedFailure,
         message: "XCTest recorded a failure while executing \(command.command.rawValue); the action may not have been performed.",
         hint: "The iOS runner session was invalidated. Re-observe with a fresh snapshot before retrying; if the accessibility tree is unavailable, use screenshot plus coordinate commands instead of retrying the tap blindly."
       )
@@ -751,9 +762,10 @@ extension RunnerTests {
 #endif
   }
 
-  func shouldRouteToSpringboardBlockingSystemModal(
+  /// Nil means the probe could not establish a safe route for the tap.
+  func springboardBlockingSystemModalRoute(
     _ command: Command
-  ) -> Bool {
+  ) -> Bool? {
 #if os(iOS)
     guard isCoordinateOnlyTap(command) else {
       return false
@@ -768,11 +780,43 @@ extension RunnerTests {
     // read across the main boundary: the penalty an abandoned probe arms carries the identity main
     // holds once the probe starts, not one whose write was still queued behind the block that
     // occupied main (#2781).
-    return boundedBlockingSystemAlertSnapshot(
+    return boundedSystemModalProbe(
       deadline: probeDeadline,
-      penaltyTarget: .mainOwnedTarget,
-      options: PresentationOptions(interactiveOnly: false, depth: nil, scope: nil, raw: false)
-    ) != nil
+      penaltyTarget: .mainOwnedTarget
+    ) { deadline in
+      switch self.resolveBlockingSystemModal(deadline: deadline) {
+      case .resolved: return true
+      case .absent: return false
+      case .unresolved: return nil
+      }
+    }
+#else
+    return false
+#endif
+  }
+
+  /// A coordinate tap targets the screen. When the session app runs in the background and SpringBoard
+  /// owns the point (a notification banner, the Home Screen, Control Center), the tap is dispatched
+  /// there: activating the session app first would change what is under the point (#4655). The owner
+  /// is the pid of the accessibility hit test at the point, so a point over another app, a point off
+  /// the screen, or a point the hit test does not answer keeps the activation. A session app that is
+  /// not running keeps the launch.
+  @MainActor
+  private func coordinateTapLandsOnSpringboard(_ command: Command) -> Bool {
+#if os(iOS)
+    guard isCoordinateOnlyTap(command), let x = command.x, let y = command.y else { return false }
+    let targetState = resolveAppWithoutActivation(command: command).state
+    guard targetState == .runningBackground || targetState == .runningBackgroundSuspended else {
+      return false
+    }
+    // The hit test waits on the main thread, so a point it cannot answer is not sent to it.
+    guard let screen = soleDisplayPortraitSize() else { return false }
+    let point = CGPoint(x: x, y: y)
+    guard CGRect(origin: .zero, size: screen).contains(point)
+      || CGRect(x: 0, y: 0, width: screen.height, height: screen.width).contains(point)
+    else { return false }
+    guard let springboardPid = Self.processIdentifier(of: springboard) else { return false }
+    return RunnerAXSnapshotBridge.processIdentifierOfElement(at: point) == springboardPid
 #else
     return false
 #endif
@@ -808,7 +852,7 @@ extension RunnerTests {
     if mainOwned.bundleId == bundleId, let boundApp = mainOwned.app {
       return boundApp
     }
-    return XCUIApplication(bundleIdentifier: bundleId)
+    return sessionApplication(bundleId: bundleId)
   }
 
   /// A macOS `.existingApp` read is served in place only for `.runningBackground`: the one state

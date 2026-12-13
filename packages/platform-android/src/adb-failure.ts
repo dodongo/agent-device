@@ -42,6 +42,8 @@ const ANDROID_ADB_DEVICE_OFFLINE_FAILURE = {
   retriable: true,
 } as const satisfies AndroidAdbFailureClassification;
 
+const INSTALL_UPDATE_INCOMPATIBLE = /install_failed_update_incompatible/i;
+
 const ANDROID_ADB_FAILURE_MATCHERS: readonly AndroidAdbFailureMatcher[] = [
   [
     /device unauthorized|device still authorizing/,
@@ -110,7 +112,7 @@ const ANDROID_ADB_FAILURE_MATCHERS: readonly AndroidAdbFailureMatcher[] = [
     { matchStdout: true },
   ],
   [
-    /install_failed_update_incompatible/,
+    INSTALL_UPDATE_INCOMPATIBLE,
     {
       reason: 'install_update_incompatible',
       hint: 'The installed app has an incompatible signature — uninstall the existing app first, then retry the install.',
@@ -165,6 +167,17 @@ function classifyHostRefusal(
   return row && { ...row[1], hostRefusal: true };
 }
 
+/** An install can report a package failure alongside an earlier-matching transport diagnostic. */
+export function hasAndroidAdbInstallSignatureMismatch(result: {
+  stdout: string;
+  stderr: string;
+}): boolean {
+  return (
+    INSTALL_UPDATE_INCOMPATIBLE.test(result.stdout) ||
+    INSTALL_UPDATE_INCOMPATIBLE.test(result.stderr)
+  );
+}
+
 export function classifyAndroidAdbFailure(
   stderr: string,
   stdout = '',
@@ -195,9 +208,13 @@ import type { AndroidAdbExecutorResult } from './adb-transport.ts';
  * are not adb command failures or that carry no recognized failure signal; an
  * existing hint or retriable verdict is never overwritten.
  */
-export function attachAdbFailureHint<T>(error: T): T {
+export function attachAdbFailureHint<T>(
+  error: T,
+  resultFailure?: AndroidAdbFailureClassification | null,
+): T {
   if (!(error instanceof AppError) || error.code !== 'COMMAND_FAILED') return error;
-  const classification = classifyAdbCommandError(error);
+  const classification =
+    resultFailure === undefined ? classifyAdbCommandError(error) : resultFailure;
   if (!classification) return error;
   error.details = {
     ...error.details,
@@ -258,7 +275,7 @@ function classifyAdbCommandError(error: AppError): AndroidAdbFailureClassificati
  */
 export function androidAdbResultError(
   message: string,
-  result: Pick<AndroidAdbExecutorResult, 'exitCode' | 'stdout' | 'stderr'>,
+  result: Pick<AndroidAdbExecutorResult, 'exitCode' | 'stdout' | 'stderr' | 'failure'>,
   details?: Record<string, unknown>,
 ): AppError {
   const failureDetails =
@@ -271,7 +288,10 @@ export function androidAdbResultError(
           processExitError: true,
           ...details,
         };
-  return attachAdbFailureHint(new AppError('COMMAND_FAILED', message, failureDetails));
+  return attachAdbFailureHint(
+    new AppError('COMMAND_FAILED', message, failureDetails),
+    result.failure,
+  );
 }
 
 export function withAdbFailureHints<Args extends unknown[], Result>(

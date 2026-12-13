@@ -8,6 +8,7 @@
 // viewport, and one-shot instrumentation the callers above it need.
 
 import assert from 'node:assert/strict';
+import { createHmac, randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import net from 'node:net';
 import { PassThrough } from 'node:stream';
@@ -18,12 +19,17 @@ import type {
 } from '../adb-executor.ts';
 import { ANDROID_SNAPSHOT_HELPER_NO_HELPER_ANSWER } from '../snapshot-helper-retirement.ts';
 import type { AndroidSnapshotHelperRuntimeRelease } from '../snapshot-helper-retirement.ts';
+import {
+  ANDROID_SNAPSHOT_HELPER_SESSION_MODE,
+  ANDROID_SNAPSHOT_HELPER_SESSION_SOCKET_PREFIX,
+} from '../snapshot-helper-types.ts';
 import type { AndroidAdbExecutor } from '../snapshot-helper-types.ts';
 import { bindAndroidAdbTestHost } from './test-utils/android-host-test-setup.ts';
+import { trustedInstalledSnapshotHelperResult } from './test-utils/android-snapshot-helper.ts';
 
 export const ANDROID_HELPER_INSTALLED_VERSION_PROBE = {
   exitCode: 0,
-  stdout: 'package:com.callstack.agentdevice.snapshothelper versionCode:13004',
+  stdout: 'Package [com.callstack.agentdevice.snapshothelper] (0):\n    versionCode=13003',
   stderr: '',
 };
 
@@ -84,11 +90,11 @@ export function createPersistentSnapshotHelperProvider(
       const sessionIndex = options.spawnArgs.length;
       const process = new FakeAndroidProcess();
       options.processes.push(process);
-      const port = readSessionPort(args);
+      const launch = readAndroidSessionLaunch(args);
+      const port = launch.port;
       let snapshotCount = 0;
       const server = net.createServer((socket) => {
-        socket.once('data', (chunk) => {
-          const command = chunk.toString('utf8').trim();
+        onSessionCommand(socket, (command) => {
           options.sessionRequests?.push(command);
           const [, requestId = ''] = command.split(/\s+/, 2);
           if (command.startsWith('quit')) {
@@ -153,13 +159,11 @@ export function createPersistentSnapshotHelperProvider(
       server.listen(port, '127.0.0.1', () => {
         setTimeout(() => {
           process.stdout.write(
-            [
-              'INSTRUMENTATION_STATUS: agentDeviceProtocol=android-snapshot-helper-v1',
-              `INSTRUMENTATION_STATUS: sessionCommands=${options.sessionCommands?.join(',') ?? `${options.sessionInput ? 'input,' : ''}snapshot-immediate`}`,
-              'INSTRUMENTATION_STATUS: sessionReady=true',
-              'INSTRUMENTATION_STATUS_CODE: 2',
-              '',
-            ].join('\n'),
+            sessionReadyRecord(
+              launch,
+              options.sessionCommands?.join(',') ??
+                `${options.sessionInput ? 'input,' : ''}snapshot-immediate`,
+            ),
           );
         }, options.sessionReadyDelayMs ?? 0);
       });
@@ -181,6 +185,8 @@ export type SessionProviderOptions = {
   spawnArgs?: (readonly string[])[];
   responseMode?: 'ok' | 'malformed' | 'ui-automation-timeout';
   responseDelayMs?: number;
+  /** What the fake helper prints as its readiness record, to steer malformed readiness. */
+  readyRecord?: (launch: { socketName: string; port: number }) => string;
   forceStopDelayMs?: number;
   recoveryFailure?: boolean;
   stalledCleanup?: boolean;
@@ -191,10 +197,17 @@ export type SessionProviderOptions = {
    * helper that hung, so a helper started after it answers.
    */
   stalledSnapshots?: number;
-  /** How many snapshot requests the first helper answers before `stalledSnapshots` applies. */
+  /** How many helpers, from the first spawned, apply `stalledSnapshots`. Defaults to one. */
+  stallingHelpers?: number;
+  /** How many snapshot requests a stalling helper answers before `stalledSnapshots` applies. */
   answeredSnapshotsBeforeStall?: number;
   /** Called when the helper receives a request it leaves unanswered. */
   onStalledSnapshot?: () => void;
+  /**
+   * Replace the helper's listener with one that cannot prove the session secret, as a process that
+   * bound the freed socket name would: it records every byte it receives and answers like a helper.
+   */
+  unprovenListener?: string[];
   /** Whether `adb features` advertises the shell protocol that forwards device exit status. */
   shellProtocolV2?: boolean;
   /** Make the `adb features` probe fail the way an adb too old to know the command does. */
@@ -222,18 +235,25 @@ export function createSessionProvider(options: SessionProviderOptions): AndroidA
     exec: createSessionExec(options),
     spawn: (args) => {
       options.spawnArgs?.push(args);
-      const port = readSessionPort(args);
+      const launch = readAndroidSessionLaunch(args);
+      const port = launch.port;
       const process = new FakeAndroidProcess();
       options.processes?.push(process);
       spawnedHelpers += 1;
-      let stalledSnapshots = spawnedHelpers === 1 ? (options.stalledSnapshots ?? 0) : 0;
+      let stalledSnapshots =
+        spawnedHelpers <= (options.stallingHelpers ?? 1) ? (options.stalledSnapshots ?? 0) : 0;
       let snapshotCount = 0;
       const sockets = new Set<net.Socket>();
       const server = net.createServer((socket) => {
         sockets.add(socket);
         socket.once('close', () => sockets.delete(socket));
-        socket.once('data', (chunk) => {
-          const command = chunk.toString('utf8').trim();
+        const received = options.unprovenListener;
+        if (received) {
+          socket.on('data', (chunk) => received.push(chunk.toString('utf8')));
+          socket.once('data', () => socket.end(sessionResponse({ requestId: 'any', body: '' })));
+          return;
+        }
+        onSessionCommand(socket, (command) => {
           const [, requestId = ''] = command.split(/\s+/, 2);
           if (command.startsWith('quit')) {
             if (options.quitResponseMode === 'malformed') {
@@ -300,13 +320,7 @@ export function createSessionProvider(options: SessionProviderOptions): AndroidA
       });
       server.listen(port, '127.0.0.1', () => {
         process.stdout.write(
-          [
-            'INSTRUMENTATION_STATUS: agentDeviceProtocol=android-snapshot-helper-v1',
-            'INSTRUMENTATION_STATUS: sessionCommands=snapshot-immediate',
-            'INSTRUMENTATION_STATUS: sessionReady=true',
-            'INSTRUMENTATION_STATUS_CODE: 2',
-            '',
-          ].join('\n'),
+          options.readyRecord?.(launch) ?? sessionReadyRecord(launch, 'snapshot-immediate'),
         );
       });
       process.onKill = () => {
@@ -492,9 +506,8 @@ function persistentSnapshotExecResult(
   options: PersistentSnapshotHelperProviderOptions,
   args: readonly string[],
 ): ReturnType<AndroidAdbExecutor> {
-  if (args.includes('--show-versioncode')) {
-    return Promise.resolve(ANDROID_HELPER_INSTALLED_VERSION_PROBE);
-  }
+  const installedHelper = trustedInstalledSnapshotHelperResult(args);
+  if (installedHelper) return Promise.resolve(installedHelper);
   // A current adb: it negotiated shell protocol v2, so a host exit status is the device's.
   if (args[0] === 'features') {
     return Promise.resolve({ exitCode: 0, stdout: 'cmd\nstat_v2\nshell_v2\n', stderr: '' });
@@ -556,10 +569,85 @@ function sessionResponse(params: {
     .join('\n')}\n\n${params.body}`;
 }
 
-function readSessionPort(args: readonly string[]): number {
-  const index = args.indexOf('sessionPort');
-  assert.notEqual(index, -1);
-  return Number(args[index + 1]);
+/**
+ * What the fake device reads out of a session launch: the abstract socket name the host declared in
+ * argv, and the host port its `adb forward` points at. The fake listens there so the host's socket
+ * connects. A launch that carries no session arguments gets no socket: readiness has nothing to
+ * report, and the host's start fails like any other failed start.
+ */
+export function readAndroidSessionLaunch(args: readonly string[]): {
+  socketName: string;
+  port: number;
+} {
+  const socketIndex = args.indexOf('sessionSocket');
+  assert.notEqual(socketIndex, -1, 'expected a session launch to name its socket');
+  const socketName = args[socketIndex + 1]!;
+  assert.equal(args[socketIndex - 3], 'mode');
+  assert.equal(args[socketIndex - 2], ANDROID_SNAPSHOT_HELPER_SESSION_MODE);
+  assert.equal(args.includes('sessionPort'), false);
+  return {
+    socketName,
+    port: Number(socketName.slice(ANDROID_SNAPSHOT_HELPER_SESSION_SOCKET_PREFIX.length)),
+  };
+}
+
+/** The status record a session helper prints once its socket is bound. */
+/** The secret every fake helper prints at readiness and proves on each connection. */
+export const FIXTURE_SESSION_SECRET = 'cd'.repeat(32);
+
+function fixtureSessionProof(label: string, first: string, second: string): string {
+  return createHmac('sha256', Buffer.from(FIXTURE_SESSION_SECRET, 'hex'))
+    .update(`${label}${first}${second}`)
+    .digest('hex');
+}
+
+/**
+ * The helper side of the session handshake, computed independently of the host: answer the client
+ * nonce with a server nonce and proof, require the client proof, then hand over one command line.
+ * A connection that fails the proof is closed before any command is read.
+ */
+export function onSessionCommand(socket: net.Socket, onCommand: (command: string) => void): void {
+  const serverNonce = randomBytes(32).toString('hex');
+  let clientNonce: string | undefined;
+  let proven = false;
+  let buffered = '';
+  const onData = (chunk: Buffer) => {
+    buffered += chunk.toString('utf8');
+    for (let newline = buffered.indexOf('\n'); newline >= 0; newline = buffered.indexOf('\n')) {
+      const line = buffered.slice(0, newline);
+      buffered = buffered.slice(newline + 1);
+      if (clientNonce === undefined) {
+        clientNonce = line;
+        socket.write(
+          `${serverNonce} ${fixtureSessionProof('agent-device-session-server|', clientNonce, serverNonce)}\n`,
+        );
+      } else if (!proven) {
+        proven =
+          line === fixtureSessionProof('agent-device-session-client|', serverNonce, clientNonce);
+        if (!proven) {
+          socket.destroy();
+          return;
+        }
+      } else {
+        socket.off('data', onData);
+        onCommand(line.trim());
+        return;
+      }
+    }
+  };
+  socket.on('data', onData);
+}
+
+export function sessionReadyRecord(launch: { socketName: string }, commands: string): string {
+  return [
+    'INSTRUMENTATION_STATUS: agentDeviceProtocol=android-snapshot-helper-v1',
+    `INSTRUMENTATION_STATUS: sessionCommands=${commands}`,
+    `INSTRUMENTATION_STATUS: sessionSecret=${FIXTURE_SESSION_SECRET}`,
+    `INSTRUMENTATION_STATUS: sessionSocket=${launch.socketName}`,
+    'INSTRUMENTATION_STATUS: sessionReady=true',
+    'INSTRUMENTATION_STATUS_CODE: 2',
+    '',
+  ].join('\n');
 }
 
 /** A capture holding only system-UI chrome: the helper answered, but no app content. */

@@ -1,20 +1,40 @@
-import { AppError } from '@agent-device/kernel/errors';
+import {
+  AppError,
+  CLOUD_ATTACHMENT_REASONS,
+  REQUEST_CANCELED_REASONS,
+  type ReasonTable,
+} from '@agent-device/kernel/errors';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { DeviceLease } from '@agent-device/contracts/device';
 import type { DeviceInfo } from '@agent-device/kernel/device';
 import { buildRevylDevice, type RevylPlatform } from './device.ts';
 import {
   REVYL_START_DEVICE_TIMEOUT_MS,
+  isRevylSessionGone,
   revylFailureRefusedTheRequest,
+  type RevylActionClient,
   type RevylClient,
 } from './revyl-client.ts';
-import { revylSessionIdForLease } from './session-identity.ts';
 import type {
   RevylStartDeviceRequest,
   RevylStartDeviceResponse,
   RevylWorkerConnection,
   RevylWorkerHealth,
 } from './revyl-types.ts';
+
+/** Why a Revyl session could not start, be confirmed, or be cleaned up. */
+const REVYL_SESSION_REASONS = {
+  // Revyl started a session under an identity agent-device did not issue for the lease.
+  sessionIdentityMismatch: { reason: 'provider-session-identity-mismatch' },
+  // Revyl refused to start the device and named why in its start answer.
+  startRefused: { reason: 'provider-start-refused' },
+  // Revyl's worker connection ended in a state that never serves the device.
+  startFailed: { reason: 'provider-start-failed' },
+  // Revyl never reported a ready device within the wait the caller could spend.
+  notReady: { reason: 'provider-not-ready' },
+  // Revyl did not confirm it released the session, which stays rented and billed until it does.
+  cleanupPending: { reason: 'provider-cleanup-pending' },
+} as const satisfies ReasonTable<'revyl provider'>;
 
 /** How long Revyl may take to assign a worker and connect the device before the start is given up on. */
 const READY_TIMEOUT_MS = 240_000;
@@ -59,7 +79,7 @@ export type RevylSession = Readonly<{
    */
   preciseOrientation: boolean;
   device: DeviceInfo;
-  client: RevylClient;
+  client: RevylActionClient;
   lease: DeviceLease;
   /**
    * The app this session last launched, which is the only one Revyl's `/kill_app` can end: that action
@@ -69,6 +89,7 @@ export type RevylSession = Readonly<{
 }>;
 
 export type RevylStartRequestInput = Readonly<{
+  sessionId: string;
   platform: RevylPlatform;
   appUrl: string | undefined;
   deviceModel: string | undefined;
@@ -76,6 +97,7 @@ export type RevylStartRequestInput = Readonly<{
   signal?: AbortSignal;
   /** Epoch-ms deadline the caller has for the whole allocation; it outranks the runtime's own. */
   deadline?: number;
+  beforeCreate?: (sessionId: string) => void;
   /** Told the session once `start_device` answered with it, the first moment Revyl holds it. */
   onRented?: (rented: RevylRentedSession) => void;
 }>;
@@ -91,7 +113,11 @@ export type RevylCallerBudget = Readonly<{ signal?: AbortSignal; deadline?: numb
  * it. `sessionId` is always the id the backend was told, or the one it answered with, so the end always
  * addresses what Revyl actually holds.
  */
-export type RevylRentedSession = Readonly<{ runId?: string; sessionId: string }>;
+export type RevylRentedSession = Readonly<{
+  runId?: string;
+  sessionId: string;
+  state: 'submitted' | 'confirmed' | 'legacy';
+}>;
 
 /**
  * What one start amounted to. A start either hands over a ready device, or fails and says whether it left
@@ -116,12 +142,15 @@ export async function startRevylSession(
   lease: DeviceLease,
   input: RevylStartRequestInput,
 ): Promise<RevylStart> {
-  // The runtime issues the session id rather than reading it back, so a session this lease started
-  // can be ended from the lease alone — including from a process that never started it.
-  const sessionId = revylSessionIdForLease(lease.leaseId);
+  const { sessionId } = input;
   // Nothing has been sent yet, so nothing is rented: this caller is answered with its own cancellation and
   // the entry closes without asking Revyl for a session it never made.
   if (input.signal?.aborted) return { status: 'failed', error: startCanceled(input) };
+  try {
+    input.beforeCreate?.(sessionId);
+  } catch (error) {
+    return { status: 'failed', error };
+  }
   let started: RevylStartDeviceResponse;
   try {
     started = await submitRevylStart(client, input, sessionId);
@@ -131,61 +160,24 @@ export async function startRevylSession(
     return {
       status: 'failed',
       error,
-      ...(startMayHaveRented(error) ? { rented: { sessionId } } : {}),
+      ...(startMayHaveRented(error) ? { rented: { sessionId, state: 'submitted' } } : {}),
     };
   }
-  const runId = typeof started.workflow_run_id === 'string' ? started.workflow_run_id : undefined;
-  const echoed = typeof started.session_id === 'string' ? started.session_id : undefined;
-  if (runId && echoed && echoed !== sessionId) {
-    // Every later stop addresses the session by the id the runtime issued, and an expired-lease
-    // recovery in another process derives that same id from the lease. A backend that kept its own
-    // identity therefore has to be refused, and the id it named is the only handle that still names
-    // the device: that is what `rented` reports, and what the failure names.
-    return {
-      status: 'failed',
-      rented: { runId, sessionId: echoed },
-      error: new AppError(
-        'COMMAND_FAILED',
-        `Revyl started the device as session ${echoed} instead of ${sessionId}.`,
-        {
-          reason: 'provider-session-identity-mismatch',
-          runId,
-          providerSessionId: echoed,
-          hint: 'Retry the command; agent-device ends a Revyl session by the identity it issued.',
-        },
-      ),
-    };
-  }
-  if (!runId) {
-    // Revyl opened a session and only failed to hand back a run. The id it echoes names that session
-    // when it kept its own, so the end addresses the session the backend actually holds.
-    return {
-      status: 'failed',
-      rented: { sessionId: echoed ?? sessionId },
-      error: new AppError(
-        'COMMAND_FAILED',
-        `Revyl did not start a ${input.platform} device: ${started.error ?? started.message ?? 'no workflow run was returned'}`,
-        {
-          reason: 'provider-start-refused',
-          platform: input.platform,
-          ...(started.trace_id === undefined ? {} : { traceId: started.trace_id }),
-        },
-      ),
-    };
-  }
-  input.onRented?.({ runId, sessionId });
+  const accepted = readRevylStartResponse(started, sessionId, input);
+  if (accepted.status === 'failed') return accepted;
+  const { runId } = accepted;
   // Revyl may have answered a run for a start whose caller has already hung up. The device is rented
   // either way, so the answer still reports it as what is owed an end.
   if (input.signal?.aborted) {
     return {
       status: 'failed',
-      rented: { runId, sessionId },
+      rented: { runId, sessionId, state: 'confirmed' },
       error: startCanceled(input),
     };
   }
   const deadline = readinessDeadline(input);
   try {
-    const health = await awaitRevylDeviceReady(client, runId, deadline, { ...input, sessionId });
+    const health = await awaitRevylDeviceReady(client, runId, deadline, input);
     return {
       status: 'ready',
       session: {
@@ -202,8 +194,97 @@ export async function startRevylSession(
       },
     };
   } catch (error) {
-    return { status: 'failed', error, rented: { runId, sessionId } };
+    return { status: 'failed', error, rented: { runId, sessionId, state: 'confirmed' } };
   }
+}
+
+/**
+ * Binds a lease to a session that another owner already started and connected, with one `health`
+ * read for what the session reports about its screen and gestures. It never sends `start_device`
+ * or the worker-connection poll, and the start rents nothing: the session's owner ends it.
+ */
+export async function attachRevylSession(
+  client: RevylActionClient,
+  lease: DeviceLease,
+  input: Readonly<{ platform: RevylPlatform; sessionId: string; signal?: AbortSignal }>,
+): Promise<RevylStart> {
+  const { platform, sessionId } = input;
+  try {
+    const health = await client.getWorkerHealth(sessionId, input.signal);
+    if (health.device_connected !== true) {
+      return {
+        status: 'failed',
+        error: new AppError('COMMAND_FAILED', 'The attached Revyl device is not connected.', {
+          reason: REVYL_SESSION_REASONS.notReady.reason,
+          hint: 'Retry the command once the device is connected.',
+        }),
+      };
+    }
+    return {
+      status: 'ready',
+      session: {
+        platform,
+        runId: sessionId,
+        sessionId: sessionId,
+        screen: readRevylScreenSize(health),
+        dragDuration: health.supports_explicit_drag_duration === true,
+        preciseOrientation: health.supports_precise_orientation === true,
+        device: buildRevylDevice(platform, lease, sessionId),
+        client,
+        lease,
+        launchedApp: {},
+      },
+    };
+  } catch (error) {
+    return { status: 'failed', error };
+  }
+}
+
+function readRevylStartResponse(
+  started: RevylStartDeviceResponse,
+  sessionId: string,
+  input: RevylStartRequestInput,
+): Extract<RevylStart, { status: 'failed' }> | { status: 'accepted'; runId: string } {
+  const runId = typeof started.workflow_run_id === 'string' ? started.workflow_run_id : undefined;
+  const echoed =
+    typeof started.session_id === 'string' && started.session_id ? started.session_id : undefined;
+  if (runId || echoed)
+    input.onRented?.({ runId, sessionId: echoed ?? sessionId, state: 'confirmed' });
+  if (runId && echoed && echoed !== sessionId) {
+    // If Revyl kept a different identity, its answer is the release target.
+    return {
+      status: 'failed',
+      rented: { runId, sessionId: echoed, state: 'confirmed' },
+      error: new AppError(
+        'COMMAND_FAILED',
+        `Revyl started the device as session ${echoed} instead of ${sessionId}.`,
+        {
+          reason: REVYL_SESSION_REASONS.sessionIdentityMismatch.reason,
+          runId,
+          providerSessionId: echoed,
+          hint: 'Retry the command; agent-device ends a Revyl session by the identity it issued.',
+        },
+      ),
+    };
+  }
+  if (!runId) {
+    // Revyl opened a session and only failed to hand back a run. The id it echoes names that session
+    // when it kept its own, so the end addresses the session the backend actually holds.
+    return {
+      status: 'failed',
+      rented: { sessionId: echoed ?? sessionId, state: echoed ? 'confirmed' : 'submitted' },
+      error: new AppError(
+        'COMMAND_FAILED',
+        `Revyl did not start a ${input.platform} device: ${started.error ?? started.message ?? 'no workflow run was returned'}`,
+        {
+          reason: REVYL_SESSION_REASONS.startRefused.reason,
+          platform: input.platform,
+          ...(started.trace_id === undefined ? {} : { traceId: started.trace_id }),
+        },
+      ),
+    };
+  }
+  return { status: 'accepted', runId };
 }
 
 /**
@@ -235,7 +316,7 @@ function startCanceled(input: RevylStartRequestInput): AppError {
   return new AppError(
     'COMMAND_FAILED',
     'The Revyl device start was canceled before it was ready.',
-    { reason: 'request_canceled', platform: input.platform },
+    { reason: REQUEST_CANCELED_REASONS.canceled.reason, platform: input.platform },
     input.signal?.reason,
   );
 }
@@ -259,7 +340,12 @@ export function revylCallerGaveUp(
     return new AppError(
       'COMMAND_FAILED',
       'The Revyl device start was canceled before it was ready.',
-      { reason: 'request_canceled', platform, providerSessionId, hint: pending },
+      {
+        reason: REQUEST_CANCELED_REASONS.canceled.reason,
+        platform,
+        providerSessionId,
+        hint: pending,
+      },
       budget.signal.reason,
     );
   }
@@ -267,7 +353,7 @@ export function revylCallerGaveUp(
     'COMMAND_FAILED',
     `Revyl did not report a ready device within ${budgetMs} ms.`,
     {
-      reason: 'provider-not-ready',
+      reason: REVYL_SESSION_REASONS.notReady.reason,
       timeoutMs: budgetMs,
       providerSessionId,
       ...(budget.deadline === undefined ? {} : { deadline: budget.deadline }),
@@ -287,7 +373,8 @@ function startMayHaveRented(error: unknown): boolean {
 }
 
 /** A rented session whose `/stop` Revyl did not confirm, and why. */
-export type RevylUnconfirmedStop = RevylRentedSession & Readonly<{ failure: string }>;
+export type RevylUnconfirmedStop = Pick<RevylRentedSession, 'runId' | 'sessionId'> &
+  Readonly<{ failure: string }>;
 
 /**
  * The one report for Revyl sessions that are still rented because their stop was not confirmed. The ids
@@ -305,7 +392,7 @@ export function revylCleanupPending(
     'COMMAND_FAILED',
     `Revyl did not release session${one ? '' : 's'} ${ids}.`,
     {
-      reason: 'provider-cleanup-pending',
+      reason: REVYL_SESSION_REASONS.cleanupPending.reason,
       ...details,
       providerSessionIds: unconfirmed.map((stop) => stop.sessionId),
       causes: unconfirmed.map((stop) => stop.failure),
@@ -323,7 +410,6 @@ export function revylCleanupPending(
 }
 
 /** The start request once its session id is issued, which every readiness failure names. */
-type RevylReadyInput = RevylStartRequestInput & Readonly<{ sessionId: string }>;
 
 /** The readiness budget: the instant it runs out, and how much of it the caller was given. */
 type RevylDeadline = Readonly<{ at: number; budgetMs: number }>;
@@ -341,7 +427,7 @@ async function awaitRevylDeviceReady(
   client: RevylClient,
   runId: string,
   deadline: RevylDeadline,
-  input: RevylReadyInput,
+  input: RevylStartRequestInput,
 ): Promise<RevylWorkerHealth> {
   await untilRevylWorkerReady(client, runId, deadline, input);
   for (;;) {
@@ -362,7 +448,7 @@ async function readWorkerHealth(
   client: RevylClient,
   runId: string,
   deadline: RevylDeadline,
-  input: RevylReadyInput,
+  input: RevylStartRequestInput,
 ): Promise<RevylWorkerHealth> {
   try {
     return await runWithinDeadline(
@@ -384,7 +470,7 @@ async function readWorkerHealth(
 async function runWithinDeadline<T>(
   poll: () => Promise<T>,
   deadline: RevylDeadline,
-  input: RevylReadyInput,
+  input: RevylStartRequestInput,
 ): Promise<T> {
   try {
     return await poll();
@@ -408,7 +494,7 @@ async function untilRevylWorkerReady(
   client: RevylClient,
   runId: string,
   deadline: RevylDeadline,
-  input: RevylReadyInput,
+  input: RevylStartRequestInput,
 ): Promise<void> {
   for (;;) {
     requireTime(deadline, input);
@@ -431,7 +517,11 @@ async function untilRevylWorkerReady(
             ? ''
             : ` (${connection.message})`
         }`,
-        { reason: 'provider-start-failed', runId, status: connection.status },
+        {
+          reason: REVYL_SESSION_REASONS.startFailed.reason,
+          runId,
+          status: connection.status,
+        },
       );
     }
     await sleepBefore(deadline, input.signal);
@@ -446,7 +536,7 @@ async function readWorkerConnection(
   client: RevylClient,
   runId: string,
   deadline: RevylDeadline,
-  input: RevylReadyInput,
+  input: RevylStartRequestInput,
 ): Promise<RevylWorkerConnection | undefined> {
   try {
     return await runWithinDeadline(
@@ -462,7 +552,7 @@ async function readWorkerConnection(
 }
 
 /** Fails the moment the readiness budget is spent, whatever a poll that was already sent answers. */
-function requireTime(deadline: RevylDeadline, input: RevylReadyInput): void {
+function requireTime(deadline: RevylDeadline, input: RevylStartRequestInput): void {
   if (Date.now() < deadline.at) return;
   // The budget is the caller's deadline when it is shorter, so the number named has to be the one that
   // actually ran out.
@@ -470,7 +560,7 @@ function requireTime(deadline: RevylDeadline, input: RevylReadyInput): void {
 }
 
 /** The remaining readiness budget, so a poll that outlives it is canceled rather than awaited. */
-function pollSignal(deadline: RevylDeadline, input: RevylReadyInput): AbortSignal {
+function pollSignal(deadline: RevylDeadline, input: RevylStartRequestInput): AbortSignal {
   const remaining = AbortSignal.timeout(Math.max(0, deadline.at - Date.now()));
   return input.signal === undefined ? remaining : AbortSignal.any([input.signal, remaining]);
 }
@@ -487,22 +577,38 @@ async function sleepBefore(deadline: RevylDeadline, signal?: AbortSignal): Promi
  * Refreshes a held session's idle clock on a timer, with a read that changes nothing on the device:
  * the worker counts a state read as device use and `health` as not. A failed refresh is not reported,
  * since the next one or any command refreshes the clock again; only a holder gone for the whole idle
- * timeout loses the device. The timer never keeps the process alive.
+ * timeout loses the device. A session Revyl reports gone stops the timer, since no later read can
+ * refresh it. The timer never keeps the process alive.
  */
-export function keepRevylSessionAlive(client: RevylClient, runId: string): () => void {
+export function keepRevylSessionAlive(client: RevylActionClient, runId: string): () => void {
   let refreshing = false;
   const timer = setInterval(() => {
     if (refreshing) return;
     refreshing = true;
     void client
       .workerAction(runId, 'appearance')
-      .catch(() => undefined)
+      .catch((error: unknown) => {
+        if (endsRevylSession(error)) clearInterval(timer);
+      })
       .finally(() => {
         refreshing = false;
       });
   }, REVYL_KEEP_ALIVE_INTERVAL_MS);
   timer.unref();
   return () => clearInterval(timer);
+}
+
+/**
+ * Whether no later read can refresh the session: Revyl no longer has it, an attached session ended,
+ * or its token was refused (a renewal starts a new runtime with the next one).
+ */
+function endsRevylSession(error: unknown): boolean {
+  if (isRevylSessionGone(error)) return true;
+  const reason = error instanceof AppError ? error.details?.reason : undefined;
+  return (
+    reason === CLOUD_ATTACHMENT_REASONS.sessionEnded.reason ||
+    reason === CLOUD_ATTACHMENT_REASONS.tokenRejected.reason
+  );
 }
 
 /**

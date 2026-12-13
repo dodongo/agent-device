@@ -119,13 +119,17 @@ test('a repaired capture renders the disclosure and keeps the structured fact', 
     priorState: 'runningBackground',
     otherActiveApplicationPid: 4562,
   } as const;
-  const output = await snapshotCliOutput({
+  const output = (await dispatchCliOutput({
+    env: process.env,
+    stderrIsTTY: false,
+    name: 'snapshot',
+    input: {},
     result: {
       ...buildResult(REPEATED_CHAIN),
       warnings: [iosTargetActivationDisclosure(fact)],
       targetActivation: fact,
-    } as CaptureSnapshotResult,
-  });
+    },
+  }))!;
 
   assert.match(String(output.text), /prior state runningBackground/);
   assert.match(String(output.text), /drive the other app in its own session/);
@@ -233,7 +237,7 @@ test('--scope output prints refs a caller can paste back as the same ref and gen
     (node) => node.ref,
   );
   assert.deepEqual(jsonRefs, ['e1', 'e2', 'e3']);
-  assert.deepEqual(printed, ['@e1~s752890', '@e2~s752890', '@e3~s752890']);
+  assert.deepEqual(printed, ['@e1-s752890', '@e2-s752890', '@e3-s752890']);
   for (const [i, pin] of printed.entries()) {
     assert.deepEqual(splitRefGenerationSuffix(pin), {
       base: `@${jsonRefs[i]}`,
@@ -254,6 +258,7 @@ test('output without --scope keeps plain refs even when a refs generation is pre
 
   for (const output of [withoutScope, blankScope]) {
     assert.match(output.text!, /@e1 \[/);
-    assert.doesNotMatch(output.text!, /~s\d/);
+    // Both separators: a leaked retired pin must fail here too.
+    assert.doesNotMatch(output.text!, /@e\d+(?:-s|~s)\d/);
   }
 });

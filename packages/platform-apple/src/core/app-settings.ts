@@ -10,19 +10,28 @@ import {
   type ReadableSetting,
   type SettingName,
 } from '@agent-device/contracts/settings-catalog';
-import { isIosFamily, isMacOs, type DeviceInfo } from '@agent-device/kernel/device';
+import type { AppleRunnerCommandOptions } from '@agent-device/apple-runner';
+import {
+  isIosFamily,
+  isMacOs,
+  resolveDeviceAppleOs,
+  type DeviceInfo,
+} from '@agent-device/kernel/device';
 import type { EnvMap } from '@agent-device/kernel/source-value';
 import {
   AppError,
   sessionAppRequiredDetails,
   summarizeCommandAttemptFailures,
   type CommandAttemptFailure,
+  type ReasonTable,
 } from '@agent-device/kernel/errors';
-import { setMacOsAppearance } from '../os/macos/apps.ts';
-import { runMacOsPermissionAction, type MacOsPermissionTarget } from '../os/macos/helper.ts';
+import type { MacOsPermissionTarget } from '@agent-device/contracts/macos-platform-leaf';
+import { macOsDesktop } from './macos-desktop.ts';
 import { closeIosApp } from './app-launch.ts';
 import { applySimctlSetting } from './simctl-settings.ts';
 import { readIosTextSize, setIosTextSize } from './settings-text-size.ts';
+import { setIosTimeZone } from './settings-timezone.ts';
+import { setIosLocale } from './settings-locale.ts';
 import { resolveIosApp } from './app-resolution.ts';
 import { buildSimctlArgsForDevice } from './simctl.ts';
 import { runSimctlForDevice } from './simctl-execution.ts';
@@ -48,11 +57,22 @@ const APPLE_SIMULATOR_SETTINGS = [
   'reset-keychain',
   'permission',
   'text-size',
+  'timezone',
+  'locale',
   'faceid',
   'touchid',
 ] as const satisfies readonly SettingName[];
 
 export type AppleSimulatorSetting = (typeof APPLE_SIMULATOR_SETTINGS)[number];
+
+/** `simctl` has no network switch, so these settings only redraw the status bar. */
+function statusBarOnlyWarnings(setting: 'wifi' | 'airplane'): { warnings: string[] } {
+  return {
+    warnings: [
+      `settings ${setting} changes only the simulator status bar; the simulator keeps using the host Mac's network.`,
+    ],
+  };
+}
 
 // fallow-ignore-next-line complexity
 export async function setIosSetting(
@@ -62,8 +82,23 @@ export async function setIosSetting(
   appBundleId: string | undefined,
   options: SettingOptions | undefined,
   env: Readonly<EnvMap>,
-  signal?: AbortSignal,
+  runnerOptions: AppleRunnerCommandOptions = {},
 ): Promise<Record<string, unknown> | void> {
+  const { signal } = runnerOptions;
+  if (
+    device.kind === 'device' &&
+    resolveDeviceAppleOs(device) === 'ios' &&
+    (setting === 'wifi' || setting === 'airplane')
+  ) {
+    const { setIphoneRadio } = await import('./settings-iphone-radio.ts');
+    return await setIphoneRadio(
+      device,
+      setting,
+      parseSettingState(state),
+      appBundleId,
+      runnerOptions,
+    );
+  }
   if (isMacOs(device)) return await setMacOsHostSetting(setting, state, options, env);
   requireSimulatorDevice(device, 'settings');
   const normalized = APPLE_SIMULATOR_SETTINGS.find((name) => name === setting.toLowerCase());
@@ -117,7 +152,7 @@ export async function setIosSetting(
         },
         signal,
       );
-      return;
+      return statusBarOnlyWarnings('wifi');
     }
     case 'airplane': {
       const enabled = parseSettingState(state);
@@ -160,11 +195,11 @@ export async function setIosSetting(
         },
         signal,
       );
-      return;
+      return statusBarOnlyWarnings('airplane');
     }
     case 'faceid':
     case 'touchid': {
-      const biometricSetting = normalized as IosBiometricSetting;
+      const biometricSetting = normalized;
       const biometric = IOS_BIOMETRIC_SETTINGS[biometricSetting];
       const action = parseBiometricAction(state, biometricSetting);
       await runIosBiometricSimctlCommand(device, action, {
@@ -176,6 +211,10 @@ export async function setIosSetting(
     case 'text-size': {
       return await setIosTextSize(device, state);
     }
+    case 'timezone':
+      return await setIosTimeZone(device, state);
+    case 'locale':
+      return await setIosLocale(device, state);
     case 'appearance':
     case 'permission':
     case 'location':
@@ -203,7 +242,7 @@ async function setMacOsHostSetting(
   const normalized = MACOS_HOST_SETTINGS.find((name) => name === setting.toLowerCase());
   switch (normalized) {
     case 'appearance':
-      await setMacOsAppearance(state);
+      await macOsDesktop().setAppearance(state);
       return;
     case 'permission': {
       const action = parsePermissionAction(state);
@@ -214,7 +253,7 @@ async function setMacOsHostSetting(
         );
       }
       const permissionTarget = parseMacOsPermissionTarget(options?.permissionTarget);
-      return await runMacOsPermissionAction(action, permissionTarget, env);
+      return await macOsDesktop().runPermissionAction(action, permissionTarget, env);
     }
     case undefined:
       throw new AppError('UNSUPPORTED_OPERATION', `Unsupported macOS setting: ${setting}`);
@@ -260,14 +299,15 @@ const FRESH_INSTALL_DATA_DIRECTORIES = [
   'tmp',
 ];
 
-/**
- * `details.reason` of a `clear-app-state` refused because the installed app owns no data container.
- * A driver branches on this rather than the prose: there is nothing to delete, so retrying cannot
- * help. The motivating case ships inside the simulator runtime and cannot be uninstalled, so the
- * hint may only point at recoveries a caller actually has: reset the simulator, or uninstall an
- * app they installed themselves.
- */
-export const IOS_NO_DATA_CONTAINER_REASON = 'app-no-data-container';
+export const APP_SETTINGS_REASONS = {
+  /**
+   * There is nothing to delete, so retrying cannot help. The motivating case ships inside the
+   * simulator runtime and cannot be uninstalled, so the hint may only point at recoveries a caller
+   * actually has: reset the simulator, or uninstall an app they installed themselves.
+   */
+  // `clear-app-state` was refused because the installed app owns no data container.
+  noDataContainer: { reason: 'app-no-data-container' },
+} as const satisfies ReasonTable<'settings'>;
 
 const IOS_NO_DATA_CONTAINER_HINT =
   'Clear the app under test instead. A runtime-shipped app keeps no data container, so this command has no app state to remove; to reset it, erase or recreate the simulator device, or uninstall and reinstall the app if you installed it yourself.';
@@ -308,7 +348,7 @@ async function clearIosSimulatorAppState(
   });
   if (!container) {
     throw new AppError('UNSUPPORTED_OPERATION', iosNoDataContainerMessage(bundleId), {
-      reason: IOS_NO_DATA_CONTAINER_REASON,
+      reason: APP_SETTINGS_REASONS.noDataContainer.reason,
       appBundleId: bundleId,
       deviceId: device.id,
       hint: IOS_NO_DATA_CONTAINER_HINT,

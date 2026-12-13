@@ -91,6 +91,12 @@
   },
   {
     "command": {
+      "command": "lockScreen"
+    },
+    "readOnly": false
+  },
+  {
+    "command": {
       "command": "longPress"
     },
     "readOnly": false
@@ -199,7 +205,19 @@
   },
   {
     "command": {
+      "command": "touchReceiver"
+    },
+    "readOnly": true
+  },
+  {
+    "command": {
       "command": "type"
+    },
+    "readOnly": false
+  },
+  {
+    "command": {
+      "command": "unlockScreen"
     },
     "readOnly": false
   },
@@ -235,5 +253,11 @@
       "action": "dismiss"
     },
     "readOnly": false
+  },
+  {
+    "command": {
+      "command": "accessibilityAudit"
+    },
+    "readOnly": true
   }
 ]

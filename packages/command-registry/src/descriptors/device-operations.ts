@@ -2,6 +2,8 @@ import { resolveWaitBudgetMs } from '../wait-positionals.ts';
 import {
   alertRefFrameEffect,
   alertRecordingEffect,
+  lockScreenRecordingEffect,
+  lockScreenRefFrameEffect,
   settingsRecordingEffect,
   settingsRefFrameEffect,
   NO_PLATFORM_EXECUTION,
@@ -39,6 +41,7 @@ import {
   hardwareButtonRuntimePlanUses,
   homeRuntimeUse,
   hoverRuntimeUses,
+  lockScreenRuntimePlanUses,
   longPressRuntimeUses,
   orientationRuntimePlanUses,
   pressRuntimeUses,
@@ -47,6 +50,7 @@ import {
   selectorCaptureRuntimePlanUses,
   selectorTextCaptureRuntimePlanUses,
   settingsRuntimePlanUses,
+  shakeRuntimeUse,
   swipeRuntimePlanUses,
   tapPointUse,
   tvRemoteRuntimeUse,
@@ -181,6 +185,10 @@ export const DEVICE_OPERATION_COMMAND_DESCRIPTORS = {
         refFrameEffect: 'preserve',
         allowInvalidRecording: true,
         allowSessionlessDefaultDevice: isRecordingStartRequest,
+        sessionlessLeaseAdmissionExemption: (req) =>
+          req.positionals?.[0]?.toLowerCase() === 'stop'
+            ? { kind: 'ended-lease-output' }
+            : undefined,
       },
       platformExecution: { kind: 'device-runtime', uses: screenRecordingRuntimePlanUses },
       // A `record stop` export can outlast the request envelope. Resetting the daemon mid-export
@@ -222,6 +230,7 @@ export const DEVICE_OPERATION_COMMAND_DESCRIPTORS = {
     // stuck Apple runner work.
     {
       name: 'click',
+      carriesScreenGeometry: true,
       deviceClaimPolicy: 'require-owner',
       ...(ownerFilesEnabled
         ? { ownerFiles: ['packages/command-surface/src/interaction/index.ts'] as const }
@@ -246,6 +255,7 @@ export const DEVICE_OPERATION_COMMAND_DESCRIPTORS = {
     },
     {
       name: 'fill',
+      carriesScreenGeometry: true,
       ...(ownerFilesEnabled
         ? { ownerFiles: ['packages/command-surface/src/interaction/index.ts'] as const }
         : {}),
@@ -261,6 +271,7 @@ export const DEVICE_OPERATION_COMMAND_DESCRIPTORS = {
     },
     {
       name: 'longpress',
+      carriesScreenGeometry: true,
       ...(ownerFilesEnabled
         ? { ownerFiles: ['packages/command-surface/src/interaction/index.ts'] as const }
         : {}),
@@ -281,6 +292,7 @@ export const DEVICE_OPERATION_COMMAND_DESCRIPTORS = {
     },
     {
       name: 'hover',
+      carriesScreenGeometry: true,
       deviceClaimPolicy: 'require-owner',
       ...(ownerFilesEnabled
         ? { ownerFiles: ['packages/command-surface/src/interaction/index.ts'] as const }
@@ -302,6 +314,7 @@ export const DEVICE_OPERATION_COMMAND_DESCRIPTORS = {
     },
     {
       name: 'press',
+      carriesScreenGeometry: true,
       ...(ownerFilesEnabled
         ? { ownerFiles: ['packages/command-surface/src/interaction/index.ts'] as const }
         : {}),
@@ -338,6 +351,7 @@ export const DEVICE_OPERATION_COMMAND_DESCRIPTORS = {
     },
     {
       name: 'get',
+      carriesScreenGeometry: true,
       deviceClaimPolicy: 'require-owner',
       ...(ownerFilesEnabled
         ? { ownerFiles: ['packages/command-surface/src/interaction/index.ts'] as const }
@@ -375,7 +389,7 @@ export const DEVICE_OPERATION_COMMAND_DESCRIPTORS = {
     {
       name: 'back',
       ...(ownerFilesEnabled
-        ? { ownerFiles: ['packages/command-surface/src/system/index.ts'] as const }
+        ? { ownerFiles: ['packages/command-surface/src/system/back.ts'] as const }
         : {}),
       catalog: { group: 'public' },
       frameworkTier: 'loop',
@@ -389,6 +403,7 @@ export const DEVICE_OPERATION_COMMAND_DESCRIPTORS = {
     },
     {
       name: 'gesture',
+      carriesScreenGeometry: true,
       deviceClaimPolicy: 'require-owner',
       ...(ownerFilesEnabled
         ? { ownerFiles: ['packages/command-surface/src/interaction/index.ts'] as const }
@@ -406,7 +421,8 @@ export const DEVICE_OPERATION_COMMAND_DESCRIPTORS = {
       // R52 retires this command's capability bucket: admission is the owner's gesture-tier facts,
       // which the retired `requireGestureSupported` used to decide inside the daemon. The declared
       // uses are the four tiers one gesture input can select between (ADR 0019 §9).
-      timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
+      timeoutPolicy: postActionObservationTimeoutPolicy('gesture', DEFAULT_TIMEOUT_POLICY),
+      postActionObservation: postActionObservation('gesture'),
       batchable: true,
       compositeResource: 'none',
       platformExecution: { kind: 'device-runtime', uses: gestureRuntimePlanUses },
@@ -414,7 +430,7 @@ export const DEVICE_OPERATION_COMMAND_DESCRIPTORS = {
     {
       name: 'home',
       ...(ownerFilesEnabled
-        ? { ownerFiles: ['packages/command-surface/src/system/index.ts'] as const }
+        ? { ownerFiles: ['packages/command-surface/src/system/home.ts'] as const }
         : {}),
       catalog: { group: 'public' },
       frameworkTier: 'extended',
@@ -426,7 +442,7 @@ export const DEVICE_OPERATION_COMMAND_DESCRIPTORS = {
     {
       name: 'tv-remote',
       ...(ownerFilesEnabled
-        ? { ownerFiles: ['packages/command-surface/src/system/index.ts'] as const }
+        ? { ownerFiles: ['packages/command-surface/src/system/tv-remote.ts'] as const }
         : {}),
       catalog: { group: 'public', key: 'tvRemote' },
       frameworkTier: 'extended',
@@ -438,7 +454,7 @@ export const DEVICE_OPERATION_COMMAND_DESCRIPTORS = {
     {
       name: 'orientation',
       ...(ownerFilesEnabled
-        ? { ownerFiles: ['packages/command-surface/src/system/index.ts'] as const }
+        ? { ownerFiles: ['packages/command-surface/src/system/orientation.ts'] as const }
         : {}),
       catalog: { group: 'public' },
       frameworkTier: 'extended',
@@ -450,7 +466,7 @@ export const DEVICE_OPERATION_COMMAND_DESCRIPTORS = {
     {
       name: 'fold',
       ...(ownerFilesEnabled
-        ? { ownerFiles: ['packages/command-surface/src/system/index.ts'] as const }
+        ? { ownerFiles: ['packages/command-surface/src/system/fold.ts'] as const }
         : {}),
       catalog: { group: 'public' },
       frameworkTier: 'extended',
@@ -464,7 +480,7 @@ export const DEVICE_OPERATION_COMMAND_DESCRIPTORS = {
     {
       name: 'telephony',
       ...(ownerFilesEnabled
-        ? { ownerFiles: ['packages/command-surface/src/system/index.ts'] as const }
+        ? { ownerFiles: ['packages/command-surface/src/system/telephony.ts'] as const }
         : {}),
       catalog: { group: 'public' },
       frameworkTier: 'extended',
@@ -477,6 +493,7 @@ export const DEVICE_OPERATION_COMMAND_DESCRIPTORS = {
     },
     {
       name: 'scroll',
+      carriesScreenGeometry: true,
       ...(ownerFilesEnabled
         ? { ownerFiles: ['packages/daemon/src/execution/scroll-runtime.ts'] as const }
         : {}),
@@ -493,6 +510,7 @@ export const DEVICE_OPERATION_COMMAND_DESCRIPTORS = {
     },
     {
       name: 'swipe',
+      carriesScreenGeometry: true,
       deviceClaimPolicy: 'require-owner',
       ...(ownerFilesEnabled
         ? { ownerFiles: ['packages/command-surface/src/interaction/index.ts'] as const }
@@ -508,13 +526,15 @@ export const DEVICE_OPERATION_COMMAND_DESCRIPTORS = {
       },
       // R54 retires this command's capability bucket. A swipe always normalizes to a coordinate
       // fling, so it declares only the one-contact plan it can select.
-      timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
+      timeoutPolicy: postActionObservationTimeoutPolicy('swipe', DEFAULT_TIMEOUT_POLICY),
+      postActionObservation: postActionObservation('swipe'),
       batchable: true,
       compositeResource: 'none',
       platformExecution: { kind: 'device-runtime', uses: swipeRuntimePlanUses },
     },
     {
       name: 'focus',
+      carriesScreenGeometry: true,
       ...(ownerFilesEnabled
         ? { ownerFiles: ['packages/command-surface/src/interaction/index.ts'] as const }
         : {}),
@@ -528,6 +548,7 @@ export const DEVICE_OPERATION_COMMAND_DESCRIPTORS = {
     },
     {
       name: 'screenshot',
+      carriesScreenGeometry: true,
       deviceClaimPolicy: 'require-owner',
       ...(ownerFilesEnabled
         ? {
@@ -568,7 +589,7 @@ export const DEVICE_OPERATION_COMMAND_DESCRIPTORS = {
       name: 'app-switcher',
       deviceClaimPolicy: 'require-owner',
       ...(ownerFilesEnabled
-        ? { ownerFiles: ['packages/command-surface/src/system/index.ts'] as const }
+        ? { ownerFiles: ['packages/command-surface/src/system/app-switcher.ts'] as const }
         : {}),
       catalog: { group: 'public', key: 'appSwitcher' },
       frameworkTier: 'extended',
@@ -589,7 +610,7 @@ export const DEVICE_OPERATION_COMMAND_DESCRIPTORS = {
     {
       name: 'action-button',
       ...(ownerFilesEnabled
-        ? { ownerFiles: ['packages/command-surface/src/system/index.ts'] as const }
+        ? { ownerFiles: ['packages/command-surface/src/system/action-button.ts'] as const }
         : {}),
       catalog: { group: 'public', key: 'actionButton' },
       frameworkTier: 'extended',
@@ -602,9 +623,22 @@ export const DEVICE_OPERATION_COMMAND_DESCRIPTORS = {
       platformExecution: { kind: 'device-runtime', uses: [actionButtonRuntimeUse] },
     },
     {
+      name: 'shake',
+      ...(ownerFilesEnabled
+        ? { ownerFiles: ['packages/command-surface/src/system/shake.ts'] as const }
+        : {}),
+      catalog: { group: 'public' },
+      frameworkTier: 'extended',
+      // Admission is the owner's `shake` fact, the same ADR 0019 §9 shape as `action-button`. No
+      // post-action observation is declared: what an app does with a shake is app-defined (a dev
+      // menu, an undo prompt, nothing), so the caller observes the surface it expects.
+      ...GENERIC_MUTATING_COMMAND_TRAITS,
+      platformExecution: { kind: 'device-runtime', uses: [shakeRuntimeUse] },
+    },
+    {
       name: 'hardware-button',
       ...(ownerFilesEnabled
-        ? { ownerFiles: ['packages/command-surface/src/system/index.ts'] as const }
+        ? { ownerFiles: ['packages/command-surface/src/system/hardware-button.ts'] as const }
         : {}),
       catalog: { group: 'public', key: 'hardwareButton' },
       frameworkTier: 'extended',
@@ -614,6 +648,26 @@ export const DEVICE_OPERATION_COMMAND_DESCRIPTORS = {
       // the session app, and settling would re-capture the app the press leaves alone (#3848).
       ...GENERIC_MUTATING_COMMAND_TRAITS,
       platformExecution: { kind: 'device-runtime', uses: hardwareButtonRuntimePlanUses },
+    },
+    {
+      name: 'lock-screen',
+      ...(ownerFilesEnabled
+        ? { ownerFiles: ['packages/command-surface/src/system/lock-screen.ts'] as const }
+        : {}),
+      catalog: { group: 'public', key: 'lockScreen' },
+      frameworkTier: 'extended',
+      // The first positional selects the lockScreen, unlockScreen, or lockScreenStatus cell, the
+      // way hardware-button selects a key; admission binds exactly that one fact. No post-action
+      // observation is declared: settling would re-capture, and so re-foreground, the session app
+      // over the lock screen this command shows. `status` only reads, so it keeps the ref frame
+      // and records as an observation; like `keyboard status`, it keeps the Android dialog guard.
+      ...GENERIC_MUTATING_COMMAND_TRAITS,
+      recordingEffect: lockScreenRecordingEffect,
+      daemon: {
+        ...GENERIC_MUTATING_COMMAND_TRAITS.daemon,
+        refFrameEffect: lockScreenRefFrameEffect,
+      },
+      platformExecution: { kind: 'device-runtime', uses: lockScreenRuntimePlanUses },
     },
     {
       name: 'install-from-source',

@@ -20,7 +20,7 @@ const { isReadOnlyRunnerCommand, RUNNER_COMMAND_TRAITS } = (await import(
 )) as RunnerTraits;
 
 type RegistryRequest = Pick<DispatchedCommand, 'command'> &
-  Partial<Pick<DispatchedCommand, 'positionals'>>;
+  Partial<Pick<DispatchedCommand, 'positionals'>> & { unrecordedRead?: true };
 
 // The runner owns no mapping to the registry, so this is the one declared place that pairs each
 // runner wire command with the registry request that issues it. A runner command with no counterpart
@@ -39,6 +39,7 @@ const REGISTRY_COUNTERPART: Record<RunnerName, RegistryRequest> = {
   querySelector: { command: 'is' },
   readText: { command: 'get' },
   snapshot: { command: 'snapshot' },
+  accessibilityAudit: { command: 'audit', unrecordedRead: true },
   screenshot: { command: 'screenshot' },
   backInApp: { command: 'back' },
   home: { command: 'home' },
@@ -48,6 +49,8 @@ const REGISTRY_COUNTERPART: Record<RunnerName, RegistryRequest> = {
   actionButton: { command: 'action-button' },
   volumeUp: { command: 'hardware-button', positionals: ['volume-up'] },
   volumeDown: { command: 'hardware-button', positionals: ['volume-down'] },
+  lockScreen: { command: 'lock-screen', positionals: ['lock'] },
+  unlockScreen: { command: 'lock-screen', positionals: ['unlock'] },
   keyboardDismiss: { command: 'keyboard', positionals: ['dismiss'] },
   keyboardReturn: { command: 'keyboard', positionals: ['enter'] },
   // The new runner read pairs with the registry's own read leg, so the parity check below compares
@@ -64,6 +67,7 @@ const RUNNER_INTERNAL: Readonly<Record<string, boolean>> = {
   appState: true,
   snapshotBridge: true,
   gestureViewport: true,
+  touchReceiver: true,
   sequence: false,
   shutdown: false,
   activate: false,
@@ -90,9 +94,14 @@ test('every runner command is paired with a registry request, internal, declared
   assert.deepEqual(declared, [...RUNNER_COMMANDS].sort());
 });
 
-test('the runner read-only set equals the runner commands whose registry request observes the app', () => {
+test('runner read-only traits agree with recorded effects and unrecorded reads', () => {
   for (const [name, request] of Object.entries(REGISTRY_COUNTERPART)) {
     const effect = resolveCommandRecordingEffect({ positionals: [], ...request, flags: {} });
+    if (request.unrecordedRead) {
+      assert.equal(effect, undefined, `${name} is not recorded`);
+      assert.equal(isReadOnlyRunnerCommand({ command: name }), true, name);
+      continue;
+    }
     assert.equal(
       isReadOnlyRunnerCommand({ command: name }),
       effect === 'observes-app',

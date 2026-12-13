@@ -2,6 +2,7 @@ import { AppError } from '@agent-device/kernel/errors';
 import { REVYL_PROVIDER, isSupportedRevylRuntimeDevice } from './device.ts';
 import {
   providerRuntimeOwner,
+  PLATFORM_RUNTIME_REASONS,
   sameRuntimeOwner,
   type DeviceBinding,
   type RuntimeFacts,
@@ -15,7 +16,8 @@ import type { Interactor, RunnerContext } from '@agent-device/contracts/interact
 import type { DeviceInfo } from '@agent-device/kernel/device';
 import { createUnavailablePlatformRuntimeFacts } from '@agent-device/contracts/platform-runtime-unavailable';
 import { availableApplicationLifecycleOperations } from '@agent-device/contracts/application-lifecycle-runtime';
-import { bindAdmittedProviderInteractorOperations } from '@agent-device/contracts/interactor-operation-catalog';
+import { bindAdmittedProviderInteractorOperations } from '@agent-device/contracts/interactor-operation-binding';
+import { INTERACTOR_OPERATIONS } from '@agent-device/contracts/interactor-operation-catalog';
 import { bindRevylInteractionOperations } from './interaction-operations.ts';
 import { bindRevylApplicationLifecycle } from './lifecycle.ts';
 import { revylFacts, revylUnavailableCells, revylLifecycleFacts } from './facts-runtime.ts';
@@ -68,7 +70,7 @@ export function createRevylPlatformRuntimeOwner(
         throw new AppError(
           'UNSUPPORTED_OPERATION',
           'Revyl provider session is no longer live for the selected device',
-          { reason: 'provider-session-unavailable' },
+          { reason: PLATFORM_RUNTIME_REASONS.providerSessionUnavailable.reason },
         );
       }
       return bindRevylRuntime(options, owner, request.device, request.scope.signal, live);
@@ -107,6 +109,7 @@ function bindRevylRuntime(
     }),
     ...bindRevylDeployment(options, device, signal),
     ...bindAdmittedProviderInteractorOperations({
+      operations: INTERACTOR_OPERATIONS,
       device,
       signal,
       resolveInteractor: (runner) => options.getInteractor(device, runner),
@@ -150,7 +153,7 @@ function bindRevylDeployment(
     const live = options.getDeploymentSession(device);
     if (live) return live;
     throw new AppError('UNSUPPORTED_OPERATION', 'Revyl provider session is no longer live.', {
-      reason: 'provider-session-unavailable',
+      reason: PLATFORM_RUNTIME_REASONS.providerSessionUnavailable.reason,
     });
   };
   return {
@@ -162,7 +165,7 @@ function bindRevylDeployment(
           'UNSUPPORTED_OPERATION',
           'Revyl cannot reinstall an app: it has no uninstall, and installing over an app keeps its data.',
           {
-            reason: 'unsupported-provider-mode',
+            reason: PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
             hint: 'Run install to update the build in place, or start a new session for a clean app.',
           },
         );

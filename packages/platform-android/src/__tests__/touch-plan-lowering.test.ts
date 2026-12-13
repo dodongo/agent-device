@@ -3,7 +3,7 @@ import { buildScrollGesturePlan } from '@agent-device/contracts/scroll-gesture';
 import { PROPERTY_RUNS_SMALL, scrollInViewportArb } from './touch-plan-lowering.fixtures.ts';
 import assert from 'node:assert/strict';
 import { expectTypeOf, test } from 'vitest';
-import { buildDragGesturePlan, buildGesturePlan } from '@agent-device/contracts/gesture-plan';
+import { buildDragGesturePlan, buildGesturePlan } from '@agent-device/gestures/gesture-plan';
 import type { SinglePointerGesturePlan } from '@agent-device/contracts/gesture-plan-types';
 import { lowerAndroidTouchPlan, type AndroidLoweredTouchPlan } from '../touch-plan-lowering.ts';
 import { longPressPlan } from './touch-helper.fixtures.ts';
@@ -179,4 +179,29 @@ test('Android controlled scroll sampling preserves the inertial path and viewpor
     }),
     { numRuns: PROPERTY_RUNS_SMALL },
   );
+});
+
+test('lowers an authored path through its turn and its hold at their offsets', () => {
+  const plan = buildGesturePlan(
+    {
+      intent: 'path',
+      durationMs: 1000,
+      samples: [
+        { offsetMs: 0, point: { x: 200, y: 300 } },
+        { offsetMs: 400, point: { x: 200, y: 600 } },
+        { offsetMs: 800, point: { x: 200, y: 350 } },
+        { offsetMs: 1000, point: { x: 200, y: 350 } },
+      ],
+    },
+    viewport,
+  );
+  const samples = lowerAndroidTouchPlan(plan).pointers[0].samples;
+
+  assert.deepEqual(samples.find(({ offsetMs }) => offsetMs === 400)?.point, { x: 200, y: 600 });
+  assert.equal(Math.max(...samples.map(({ point }) => point.y)), 600);
+  assert.ok(
+    samples.filter(({ offsetMs }) => offsetMs >= 800).every(({ point }) => point.y === 350),
+    'the contact holds at the last authored point',
+  );
+  assert.equal(samples.at(-1)?.offsetMs, 1000);
 });

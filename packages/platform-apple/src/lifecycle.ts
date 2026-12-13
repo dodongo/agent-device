@@ -8,7 +8,6 @@ import {
   type OpenApplicationOutcome,
   type PrepareAppleRunnerInput,
   type PrepareAppleRunnerResult,
-  hasRuntimeTransportHintValues,
 } from '@agent-device/contracts/application-lifecycle-runtime';
 import type { PlatformRuntimeHost } from '@agent-device/contracts/platform-runtime-operations';
 import {
@@ -27,7 +26,12 @@ import {
 } from './open-policy.ts';
 import type { LaunchObservationPort } from './snapshot-observability.ts';
 import type { LaunchConfirmationAttempt, LaunchConfirmationTarget } from './launch-confirmation.ts';
-import { isApplePlatform, isIosFamily, type DeviceInfo } from '@agent-device/kernel/device';
+import {
+  isApplePlatform,
+  isHandheldAppleSimulator,
+  isIosFamily,
+  type DeviceInfo,
+} from '@agent-device/kernel/device';
 import { AppError } from '@agent-device/kernel/errors';
 
 const POST_CLOSE_SETTLE_MS = 300;
@@ -123,6 +127,9 @@ export function bindAppleApplicationLifecycleWithServices(
                 .catch(() => {});
             }
           : undefined,
+        // #4791: this is the boot step `open` owns, so its answer is what the session records as boot
+        // ownership. Readiness always answers it, whether or not the caller asked.
+        onSimulatorBoot: input.onBootPerformance,
       });
       adoptReadiedDevice(readied);
     },
@@ -257,22 +264,14 @@ async function applyAppleOpenRuntimeHints(
   localIosSimulator: boolean,
   timing: MutableOpenTiming,
 ): Promise<string | undefined> {
-  if (!hasRuntimeTransportHintValues(input.runtimeHints)) return undefined;
+  const runtimeHints = input.runtimeHints;
+  if (!runtimeHints) return undefined;
   const startedAtMs = Date.now();
   const devClientLaunchUrl = localIosSimulator
     ? await host.resolveDevClientLaunchUrl(binding.device, input)
     : undefined;
   if (!devClientLaunchUrl) {
-    if (!input.applyRuntimeHints) {
-      throw new AppError(
-        'COMMAND_FAILED',
-        'Runtime hint operation was not admitted for this open.',
-        {
-          reason: 'runtime-hints-operation-missing',
-        },
-      );
-    }
-    await input.applyRuntimeHints({ appId: input.appBundleId, values: input.runtimeHints });
+    await runtimeHints.apply({ appId: input.appBundleId, values: runtimeHints.values });
   }
   timing.runtimeHintsDurationMs = elapsed(startedAtMs);
   return devClientLaunchUrl;
@@ -626,7 +625,7 @@ function confirmableLaunchUrl(
   appBundleId: string | undefined,
   url: string,
 ): LaunchConfirmationTarget | undefined {
-  if (device.appleOs !== 'ios' || device.kind !== 'simulator') return undefined;
+  if (!isHandheldAppleSimulator(device)) return undefined;
   if (appBundleId === undefined || isWebUrl(url)) return undefined;
   return { url, appBundleId };
 }

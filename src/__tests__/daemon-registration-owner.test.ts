@@ -23,7 +23,11 @@ import {
   readRegisteredDaemonOwnership,
 } from '@agent-device/daemon-contracts/daemon-registration';
 import { readDaemonShutdownReport } from '@agent-device/daemon-contracts/daemon-shutdown-report';
-import { createTestHostEnvironment, mkdtempForTestSync } from '@agent-device/test-kit';
+import {
+  createTestHostEnvironment,
+  mkdtempForTestSync,
+  staleBirthTokenLike,
+} from '@agent-device/test-kit';
 import {
   launchDaemonProcess,
   spawnLegacyDaemonFixture,
@@ -128,11 +132,11 @@ function onWindowsHost<T>(run: () => Promise<T>): Promise<T> {
 }
 
 // Windows refuses ftruncate on a handle opened append-only, and closing an
-// append handle to reopen one drops the inode pin. These tests pin the
+// append handle to reopen one drops the inode pin. This test pins the
 // platform split: an existing log is emptied through one pinned handle, and
 // the Windows host rule (EPERM on an append handle, enforced here at the fs
-// seam) is answered by an `'r+'` handle instead of a create/reopen window
-// on the common path (#3291).
+// seam) is answered by a single `'w'` handle instead of a create/reopen
+// window on the common path (#3291).
 
 // Emulates the Windows host rule at the fs seam: ftruncate through an
 // append-only handle raises EPERM as NTFS would, while every other open and
@@ -164,81 +168,35 @@ function spyWindowsLogHandleRules(logPath: string): string[] {
   return logOpenFlags;
 }
 
-test('a Windows host empties an existing log through one pinned write handle', async () => {
-  const { paths, owner } = await acquire();
-  fs.writeFileSync(paths.logPath, 'previous run\n');
-  const logOpenFlags = spyWindowsLogHandleRules(paths.logPath);
-  await onWindowsHost(async () => {
-    try {
-      owner.publish(fields);
-      assert.equal(fs.readFileSync(paths.logPath, 'utf8'), '');
-      // No append handle and no second open of the path: one r+ handle
-      // carried the inode from the truncation through to its close.
-      assert.deepEqual(logOpenFlags, ['r+']);
-    } finally {
-      vi.restoreAllMocks();
-    }
-  });
-  await owner.finish(report);
-});
+test.for(['existing', 'missing'])(
+  'a Windows host empties a %s log through one pinned write handle',
+  async (start) => {
+    const { paths, owner } = await acquire();
+    if (start === 'existing') fs.writeFileSync(paths.logPath, 'previous run\n');
+    const logOpenFlags = spyWindowsLogHandleRules(paths.logPath);
+    await onWindowsHost(async () => {
+      try {
+        owner.publish(fields);
+        assert.equal(fs.readFileSync(paths.logPath, 'utf8'), '');
+        // No append handle and no second open of the path: one write handle did it all, whether or not the
+        // log existed first. An append handle would raise EPERM here, as NTFS does (#3291).
+        assert.deepEqual(logOpenFlags, ['w']);
+        assert.equal(fs.existsSync(paths.logPath), true);
+      } finally {
+        vi.restoreAllMocks();
+      }
+    });
+    await owner.finish(report);
+  },
+);
 
-test('a missing Windows-host log is created through append and emptied through a write handle', async () => {
-  const { paths, owner } = await acquire();
-  const logOpenFlags = spyWindowsLogHandleRules(paths.logPath);
-  await onWindowsHost(async () => {
-    try {
-      owner.publish(fields);
-      assert.equal(fs.readFileSync(paths.logPath, 'utf8'), '');
-      // The append handle is confined to the file-missing path: the failed
-      // 'r+' probe, the creation through 'a', then one write handle that
-      // carries the truncation.
-      assert.deepEqual(logOpenFlags, ['r+', 'a', 'r+']);
-    } finally {
-      vi.restoreAllMocks();
-    }
-  });
-  await owner.finish(report);
-});
-
-test('a log removed between creation and the write-handle reopen fails startup loudly', async () => {
-  const { paths, owner } = await acquire();
-  const realOpen = fs.openSync;
-  let created = false;
-  vi.spyOn(fs, 'openSync').mockImplementation(((
-    target: fs.PathLike,
-    flags: fs.OpenMode,
-    mode?: fs.Mode,
-  ) => {
-    // A rotation that removes the just-created log before the write handle
-    // reopens it surfaces as this startup failure, never a silent unemptied log.
-    if (String(target) === paths.logPath) {
-      if (String(flags) === 'a') created = true;
-      else if (created && String(flags) === 'r+') fs.rmSync(paths.logPath, { force: true });
-    }
-    return realOpen(target, flags, mode);
-  }) as typeof fs.openSync);
-  await onWindowsHost(async () => {
-    try {
-      assert.throws(
-        () => owner.publish(fields),
-        (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT',
-      );
-    } finally {
-      vi.restoreAllMocks();
-    }
-  });
-  await owner.finish(report);
-});
+// A start time in the same provenanced format as the live owner's but a different value, so the
+// registration proves replacement; a raw legacy rendering would be unknown, not proof.
+const recycledStartTime = staleBirthTokenLike(ownIdentity.startTime);
 
 for (const [pid, startTime, reason] of [
   [999_999_999, 'successor-start', 'replaced'],
-  [
-    process.pid,
-    process.platform === 'linux'
-      ? 'linux:00000000-0000-0000-0000-000000000000:0'
-      : 'recycled-start',
-    'replaced',
-  ],
+  [process.pid, recycledStartTime, 'replaced'],
   [process.pid, undefined, 'unproven'],
   [null, undefined, 'ownerless'],
 ] as const) {
@@ -351,6 +309,12 @@ for (const scenario of [
     retired: false,
   },
   { name: 'live-unverified', observed: ownIdentity, published: ownIdentity, retired: false },
+  {
+    name: 'malformed-token',
+    observed: observedOf({ pid: process.pid, startTime: 'posix:corrupt' }),
+    published: { pid: process.pid, startTime: 'posix:corrupt' },
+    retired: false,
+  },
   { name: 'no-observation', observed: null, published: deadIdentity, retired: false },
   { name: 'replaced', observed: deadIdentity, published: ownIdentity, retired: false },
   { name: 'dead', observed: deadIdentity, published: deadIdentity, retired: true },
@@ -932,9 +896,11 @@ for (const mode of ['graceful', 'forced'] as const) {
         graceTimeoutMs: 30,
         killTimeoutMs: 1_000,
       });
+      // Win32 TerminateProcess executes SIGTERM immediately without graceful handlers.
+      const expectedMode = process.platform === 'win32' ? 'forced' : mode;
       assert.equal(result.stopped, true);
-      assert.equal(result.mode, mode);
-      assert.equal(result.cleanupConfidence, mode === 'forced' ? 'unknown' : 'known');
+      assert.equal(result.mode, expectedMode);
+      assert.equal(result.cleanupConfidence, expectedMode === 'forced' ? 'unknown' : 'known');
       await child.exited;
       assert.equal(fs.existsSync(paths.infoPath), false);
       assert.equal(fs.existsSync(paths.lockPath), false);

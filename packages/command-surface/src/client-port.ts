@@ -1,6 +1,6 @@
 // The client port the command definitions invoke: the typed Node client surface as the command
-// layer calls it. Stated in terms of contracts and command-registry vocabulary only; the published
-// SDK re-exports these two names from `src/client/client-types.ts` (ADR 0008).
+// layer calls it. It uses contracts and command-registry vocabulary.
+// The SDK re-exports `AgentDeviceClient` (ADR 0008).
 import type {
   AgentDeviceCapabilitiesResult,
   AgentDeviceClientConfig,
@@ -80,6 +80,8 @@ import type {
   SessionSaveScriptOptions,
   SessionSaveScriptResult,
   SettingsUpdateOptions,
+  ModeFreePermissionUpdateOptions,
+  ShakeCommandOptions,
   SwipeGestureOptions,
   SwipeOptions,
   TelephonyCommandOptions,
@@ -88,6 +90,7 @@ import type {
   TransformGestureOptions,
   TvRemoteCommandOptions,
   HardwareButtonCommandOptions,
+  LockScreenCommandOptions,
   TypeTextOptions,
   ViewportCommandOptions,
   WaitCommandOptions,
@@ -116,10 +119,12 @@ export type AgentDeviceCommandClient = {
   fold: (options: FoldCommandOptions) => Promise<CommandResult<'fold'>>;
   appSwitcher: (options?: AppSwitcherCommandOptions) => Promise<CommandResult<'app-switcher'>>;
   actionButton: (options?: ActionButtonCommandOptions) => Promise<CommandResult<'action-button'>>;
+  shake: (options?: ShakeCommandOptions) => Promise<CommandResult<'shake'>>;
   tvRemote: (options: TvRemoteCommandOptions) => Promise<CommandResult<'tv-remote'>>;
   hardwareButton: (
     options: HardwareButtonCommandOptions,
   ) => Promise<CommandResult<'hardware-button'>>;
+  lockScreen: (options: LockScreenCommandOptions) => Promise<CommandResult<'lock-screen'>>;
   telephony: (options: TelephonyCommandOptions) => Promise<CommandResult<'telephony'>>;
   wait: (options: WaitCommandOptions) => Promise<CommandResult<'wait'>>;
   alert: (options?: AlertCommandOptions) => Promise<CommandRequestResult>;
@@ -185,7 +190,7 @@ export type AgentDeviceClient = {
     heartbeat: (options: LeaseScopedOptions) => Promise<Lease>;
     release: (
       options: LeaseScopedOptions,
-    ) => Promise<{ released: boolean; provider?: CloudProviderSessionResult }>;
+    ) => Promise<{ released: boolean; absent?: true; provider?: CloudProviderSessionResult }>;
     humanControl: {
       list: (options?: AgentDeviceRequestOverrides) => Promise<HumanControlHold[]>;
       put: (
@@ -251,6 +256,7 @@ export type AgentDeviceClient = {
     trace: (options: TraceOptions) => Promise<CommandResult<'trace'>>;
   };
   settings: {
-    update: (options: SettingsUpdateOptions) => Promise<CommandRequestResult>;
+    update(options: ModeFreePermissionUpdateOptions): Promise<CommandRequestResult>;
+    update(options: SettingsUpdateOptions): Promise<CommandRequestResult>;
   };
 };

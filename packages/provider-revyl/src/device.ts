@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { DeviceLease } from '@agent-device/contracts/device';
 import type { DeviceInfo } from '@agent-device/kernel/device';
 
@@ -68,4 +69,24 @@ export function isSupportedRevylRuntimeDevice(device: DeviceInfo): boolean {
         device.appleOs === undefined &&
         device.kind === 'emulator' &&
         device.iosPhysicalDeviceBackend === undefined;
+}
+
+/** Names this derivation, so a re-issue can change it without colliding with ids already issued. */
+const REVYL_SESSION_ID_NAMESPACE = 'agent-device:revyl:session:v1';
+
+/**
+ * Derives the UUID for an unjournaled Revyl session or its legacy recovery record.
+ */
+export function revylSessionIdForLease(leaseId: string): string {
+  const digest = createHash('sha256')
+    .update(`${REVYL_SESSION_ID_NAMESPACE}:${leaseId}`)
+    .digest('hex');
+  const hex = `${digest.slice(0, 32)}`;
+  return [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    `4${hex.slice(13, 16)}`,
+    `${((Number.parseInt(hex.slice(16, 17), 16) & 0x3) | 0x8).toString(16)}${hex.slice(17, 20)}`,
+    hex.slice(20, 32),
+  ].join('-');
 }

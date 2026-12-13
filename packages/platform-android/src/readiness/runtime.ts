@@ -3,6 +3,7 @@ import {
   type EnsureReadyInput,
 } from '@agent-device/contracts/device-readiness-runtime';
 import type { PlatformRuntimeHost } from '@agent-device/contracts/platform-runtime-operations';
+import type { HostCommandResult } from '@agent-device/contracts/platform-runtime-host';
 
 /** Readiness reads exactly these host ports; the lifecycle binding composes the same subset. */
 export type AndroidReadinessHost = Pick<
@@ -11,10 +12,58 @@ export type AndroidReadinessHost = Pick<
 >;
 import type { DeviceInfo } from '@agent-device/kernel/device';
 import { deviceShellArgv } from '@agent-device/kernel/device-shell';
-import { AppError } from '@agent-device/kernel/errors';
+import { AppError, asAppError, discloseDispatch } from '@agent-device/kernel/errors';
+import { emitDiagnostic } from '@agent-device/host-kit/diagnostics';
+import { bootFailureHint } from '@agent-device/provision-kit/boot-diagnostics';
+import {
+  type AndroidAdbExecutor,
+  androidAdbResultError,
+  attachAdbFailureHint,
+  resolveAndroidAdbExecutor,
+  runAdbShell,
+} from '../adb-executor.ts';
+import {
+  androidBootFailureReason,
+  buildAndroidBootError,
+  isTransientAndroidBootFailure,
+} from '../emulator-lifecycle.ts';
 
 const BOOT_TIMEOUT_MS = 120_000;
 const POLL_MS = 1_000;
+
+export async function confirmAndroidDeviceOnline(
+  host: AndroidReadinessHost,
+  device: DeviceInfo,
+  deadlineAtMs: number | undefined,
+  signal: AbortSignal,
+): Promise<void> {
+  signal.throwIfAborted();
+  const serial = device.id;
+  const observation = await observeBootProbe(
+    host,
+    serial,
+    bootDeadlineAtMs(host, { deadlineAtMs }),
+    signal,
+    resolveAndroidAdbExecutor(device),
+  );
+  signal.throwIfAborted();
+  const failure = observation.failure;
+  if (!failure || failure.details?.bootObservation === 'not_ready') return;
+  switch (failure.details?.adbFailure) {
+    case 'device_not_found':
+    case 'device_offline':
+    case 'no_devices':
+    case 'device_unauthorized':
+      throw new AppError(
+        'DEVICE_NOT_FOUND',
+        `No online Android device with serial ${serial}`,
+        { ...failure.details, serial, dispatched: 'no' },
+        failure,
+      );
+    default:
+      throw discloseDispatch(failure, 'no');
+  }
+}
 
 export async function ensureAndroidReady(
   host: AndroidReadinessHost,
@@ -27,7 +76,11 @@ export async function ensureAndroidReady(
     return await ensureEmulatorReady(host, device, input, signal);
   }
   if (device.booted !== true) {
-    await waitForBoot(host, device.id, bootDeadlineAtMs(host, input), signal);
+    // A device already running at its own address: this request launched nothing, so the boot wait
+    // reports its spent budget to no one.
+    await waitForBoot(host, device.id, bootDeadlineAtMs(host, input), signal, {
+      budgetSpentWithBootRunning: false,
+    });
   }
   return { ...device, booted: true };
 }
@@ -52,21 +105,128 @@ async function ensureEmulatorReady(
         input.headless,
         deadlineAtMs - host.clock.now(),
       );
+  // Where the boot wait got to. Only a boot wait that ran out the startup budget leaves the emulator
+  // coming up; a step that failed on its own does not, even past the deadline.
+  const bootWait: BootWaitProgress = { budgetSpentWithBootRunning: false };
+  // The device this boot last named: the AVD until the launched emulator answers, then its serial.
+  // Only a boot that got a serial can ask who owns the launch; the earlier window stops as base did.
+  let bootDevice: DeviceInfo = selected;
   try {
     const discovered =
       existing ??
-      (await waitForDiscovery(host, selected.name, request, input.serial, deadlineAtMs, signal));
-    await waitForBoot(host, discovered.id, deadlineAtMs, signal);
+      (await waitForDiscovery(
+        host,
+        selected.name,
+        request,
+        input.serial,
+        deadlineAtMs,
+        signal,
+        bootWait,
+      ));
+    bootDevice = discovered;
+    await waitForBoot(host, discovered.id, deadlineAtMs, signal, bootWait);
     const refreshed = (await host.deviceReadiness.androidEmulator.discover(request, signal)).find(
       (candidate) => candidate.id === discovered.id,
     );
-    return { ...(refreshed ?? discovered), name: selected.name, booted: true };
+    const ready = { ...(refreshed ?? discovered), name: selected.name, booted: true };
+    if (launchedPid !== undefined && input.onAndroidEmulatorLaunch) {
+      const identity = await host.deviceReadiness.androidEmulator.bindLaunchedEmulator?.(
+        launchedPid,
+        ready,
+      );
+      signal.throwIfAborted();
+      input.onAndroidEmulatorLaunch(identity);
+    }
+    return ready;
   } catch (error) {
-    if (launchedPid !== undefined && signal.aborted) {
-      await host.deviceReadiness.androidEmulator.terminate(launchedPid);
+    // A canceled request keeps nothing: the abort owner owns that decision.
+    const keepsBootRunning = !signal.aborted && bootWait.budgetSpentWithBootRunning;
+    if (
+      launchedPid !== undefined &&
+      !keepsBootRunning &&
+      !(await launchHeldByOtherOwner(input, bootDevice))
+    ) {
+      // This request's launch has no boot left to wait for and no other owner: it goes with the
+      // failure, so no emulator is left running with no session to own it (#4847).
+      await terminateLaunch(host, launchedPid, error);
     }
     signal.throwIfAborted();
     throw error;
+  }
+}
+
+/**
+ * Whether somebody else already owns the emulator this boot was bringing up, which is the one answer
+ * that keeps this request's launch running whatever its own failure was: a second `open` that bound
+ * to the booting serial is using the emulator this request only started. Absent is the answer for a
+ * caller that reads no session or claim state, and a caller that fails to answer keeps the launch:
+ * ownership is settled by whoever can see it, never assumed away.
+ *
+ * Ownership is recorded under the emulator's serial, so only a boot that resolved one can ask. A boot
+ * that failed earlier stops its launch the way base did: settling that address would take one more
+ * inventory pass, and every inventory probe runs under the request's own signal, which a canceled
+ * request has already aborted — the pass could only ever fail. Issue #4993 tracks giving that window
+ * an answer from state that needs no inventory.
+ */
+async function launchHeldByOtherOwner(
+  input: EnsureReadyInput,
+  device: DeviceInfo,
+): Promise<boolean> {
+  const heldByOther = input.isAndroidEmulatorHeldByOther;
+  if (!heldByOther) return false;
+  if (!isRunningEmulator(device)) return false;
+  return await askHeldByOther(heldByOther, device);
+}
+
+async function askHeldByOther(
+  heldByOther: NonNullable<EnsureReadyInput['isAndroidEmulatorHeldByOther']>,
+  device: DeviceInfo,
+): Promise<boolean> {
+  try {
+    return await heldByOther(device);
+  } catch (error) {
+    emitOwnershipUnanswered(device.id, error);
+    return true;
+  }
+}
+
+/**
+ * Reports the ownership answer this stop could not get, so a kept launch is never silent. `reason` is
+ * the code for why no answer arrived; what the caller threw rides beside it, never inside it.
+ */
+function emitOwnershipUnanswered(deviceId: string, failure: unknown): void {
+  emitDiagnostic({
+    level: 'warn',
+    phase: 'android_emulator_launch_ownership_unanswered',
+    data: {
+      device: deviceId,
+      reason: 'ownership-query-failed',
+      error: failure instanceof Error ? failure.message : String(failure),
+    },
+  });
+}
+
+/**
+ * Stops this request's launch, keeping the failure that caused the stop: a refused stop, such as a
+ * denied `device-shutdown` policy, is recorded beside that failure, never in its place.
+ */
+async function terminateLaunch(
+  host: AndroidReadinessHost,
+  launchedPid: number,
+  bootFailure: unknown,
+): Promise<void> {
+  try {
+    await host.deviceReadiness.androidEmulator.terminate(launchedPid);
+  } catch (error) {
+    emitDiagnostic({
+      level: 'warn',
+      phase: 'android_emulator_launch_terminate_failed',
+      data: {
+        pid: launchedPid,
+        error: error instanceof Error ? error.message : String(error),
+        bootFailure: bootFailure instanceof Error ? bootFailure.message : String(bootFailure),
+      },
+    });
   }
 }
 
@@ -101,6 +261,7 @@ async function waitForDiscovery(
   serial: string | undefined,
   deadline: number,
   signal: AbortSignal,
+  bootWait: BootWaitProgress,
 ): Promise<DeviceInfo> {
   while (host.clock.now() < deadline) {
     const devices = await host.deviceReadiness.androidEmulator.discover(request, signal);
@@ -108,6 +269,8 @@ async function waitForDiscovery(
     if (device && isRunningEmulator(device)) return device;
     await host.clock.sleep(POLL_MS, signal);
   }
+  // The launched emulator may still be coming up: the budget ran out before it answered.
+  bootWait.budgetSpentWithBootRunning = true;
   throw bootTimeoutError('Android emulator did not appear in time', { avdName, serial });
 }
 
@@ -116,21 +279,113 @@ async function waitForBoot(
   serial: string,
   deadline: number,
   signal: AbortSignal,
+  bootWait: BootWaitProgress,
 ): Promise<void> {
+  const startedAtMs = host.clock.now();
   while (host.clock.now() < deadline) {
-    const result = await host.commands.run(
-      {
-        executable: 'adb',
-        args: deviceShellArgv('adb', 'shell', ['getprop', 'sys.boot_completed'], ['-s', serial]),
-        allowFailure: true,
-        timeoutMs: Math.min(10_000, Math.max(1_000, deadline - host.clock.now())),
-      },
-      signal,
-    );
-    if (result.stdout.trim() === '1') return;
+    signal.throwIfAborted();
+    const observation = await observeBootProbe(host, serial, deadline, signal);
+    if (observation.booted) return;
+    // Retry/stop decisions consume the typed probe evidence, never message or stdout wording.
+    if (observation.failure && !isTransientAndroidBootFailure(observation.failure)) {
+      // This probe's own failure ended a boot whose budget ran out: the emulator is still coming up.
+      if (host.clock.now() >= deadline) bootWait.budgetSpentWithBootRunning = true;
+      throwBootProbeFailure(
+        host,
+        observation.failure,
+        serial,
+        startedAtMs,
+        host.clock.now() >= deadline,
+      );
+    }
     await host.clock.sleep(POLL_MS, signal);
   }
+  bootWait.budgetSpentWithBootRunning = true;
   throw bootTimeoutError('Android device failed to finish booting', { serial });
+}
+
+/**
+ * Whether the boot wait itself ran out its startup budget with the emulator still coming up, which
+ * is the one answer that leaves it booting after a failure. The wait owns this: only it can tell its
+ * own spent budget apart from a later step that failed once the clock happened to be past the
+ * deadline.
+ */
+type BootWaitProgress = { budgetSpentWithBootRunning: boolean };
+
+type BootProbeObservation = Readonly<{ booted: boolean; failure?: AppError }>;
+
+async function observeBootProbe(
+  host: AndroidReadinessHost,
+  serial: string,
+  deadline: number,
+  signal: AbortSignal,
+  adb?: AndroidAdbExecutor,
+): Promise<BootProbeObservation> {
+  let result: HostCommandResult;
+  try {
+    const timeoutMs = Math.min(10_000, Math.max(1, deadline - host.clock.now()));
+    const words = ['getprop', 'sys.boot_completed'];
+    result = adb
+      ? await runAdbShell(adb, words, { allowFailure: true, timeoutMs, signal })
+      : await host.commands.run(
+          {
+            executable: 'adb',
+            args: deviceShellArgv('adb', 'shell', words, ['-s', serial]),
+            allowFailure: true,
+            timeoutMs,
+          },
+          signal,
+        );
+  } catch (error) {
+    // Cancellation stays immediate and keeps the abort owner's typed reason.
+    signal.throwIfAborted();
+    // A non-AppError (a spawn failure, say) is a failed boot command, as it was before the typed
+    // evidence: it never reaches the caller as UNKNOWN.
+    return { booted: false, failure: attachAdbFailureHint(asAppError(error, 'COMMAND_FAILED')) };
+  }
+  if (result.stdout.trim() === '1' && (!adb || result.exitCode === 0)) return { booted: true };
+  if (result.exitCode === 0) {
+    return {
+      booted: false,
+      // exec-guard-allow: getprop exits 0 while the device is still booting;
+      // the trio is diagnostic context for the poll miss, not an exec-exit wrap.
+      failure: new AppError('COMMAND_FAILED', 'Android device is still booting', {
+        serial,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        exitCode: result.exitCode,
+        bootObservation: 'not_ready',
+      }),
+    };
+  }
+  // The shared adb construction point stamps the typed failure evidence on the failed result.
+  // A signal kill reports a null exit code; the adb result shape wants a concrete failure code.
+  return {
+    booted: false,
+    failure: androidAdbResultError(
+      'Android boot probe failed',
+      { ...result, exitCode: result.exitCode ?? 1 },
+      { serial },
+    ),
+  };
+}
+
+function throwBootProbeFailure(
+  host: AndroidReadinessHost,
+  failure: AppError,
+  serial: string,
+  startedAtMs: number,
+  budgetSpent: boolean,
+): never {
+  const reason = androidBootFailureReason(failure);
+  const details = {
+    serial,
+    elapsedMs: host.clock.now() - startedAtMs,
+    hint: bootFailureHint(reason),
+    ...(failure.details ?? {}),
+    reason,
+  };
+  throw buildAndroidBootError(failure, reason, budgetSpent, details);
 }
 
 function bootTimeoutError(message: string, details: Record<string, unknown>): AppError {

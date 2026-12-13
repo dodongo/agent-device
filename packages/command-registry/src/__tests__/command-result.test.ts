@@ -15,7 +15,9 @@ import type {
   AppSwitcherCommandResult,
   BackCommandResult,
   HomeCommandResult,
+  LockScreenCommandResult,
   OrientationCommandResult,
+  ShakeCommandResult,
   TvRemoteCommandResult,
 } from '@agent-device/contracts/navigation';
 import type { ClipboardCommandResult } from '@agent-device/contracts/clipboard';
@@ -63,6 +65,8 @@ test('seeded CommandResult entries resolve to their existing contract result typ
   const keyboard: Equal<CommandResult<'keyboard'>, KeyboardCommandResult> = true;
   const tvRemote: Equal<CommandResult<'tv-remote'>, TvRemoteCommandResult> = true;
   const telephony: Equal<CommandResult<'telephony'>, TelephonyCommandResult> = true;
+  const shake: Equal<CommandResult<'shake'>, ShakeCommandResult> = true;
+  const lockScreen: Equal<CommandResult<'lock-screen'>, LockScreenCommandResult> = true;
   const wait: Equal<CommandResult<'wait'>, WaitCommandResult> = true;
   const prepare: Equal<CommandResult<'prepare'>, PrepareCommandResult> = true;
   const push: Equal<CommandResult<'push'>, PushCommandResult> = true;
@@ -95,6 +99,8 @@ test('seeded CommandResult entries resolve to their existing contract result typ
     keyboard,
     tvRemote,
     telephony,
+    shake,
+    lockScreen,
     wait,
     prepare,
     push,
@@ -140,6 +146,8 @@ test('CommandResultMap is seeded only from already-existing contract result type
     | 'keyboard'
     | 'tv-remote'
     | 'telephony'
+    | 'shake'
+    | 'lock-screen'
     | 'wait'
     | 'scroll'
     | 'prepare'

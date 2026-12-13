@@ -92,6 +92,28 @@ describe('capture command interface', () => {
     });
   });
 
+  // `--out` is the flag agents reach for, and a batch step used to lose its
+  // `{"out":...}` value without a trace because the field projection read
+  // `path` alone.
+  test('reads screenshot out as the structured spelling of path', () => {
+    expect(screenshotCommandFacet.metadata.readInput({ out: 'page.png' })).toMatchObject({
+      path: 'page.png',
+    });
+    expect(
+      screenshotCommandFacet.metadata.readInput({ path: 'page.png', out: 'page.png' }),
+    ).toMatchObject({ path: 'page.png' });
+    expectInvalidArgs(
+      () => screenshotCommandFacet.metadata.readInput({ path: 'a.png', out: 'b.png' }),
+      'Expected out to match path when both are set.',
+    );
+    // One key stays advertised: the alias declares itself, and model-facing
+    // schemas hide it by audience.
+    expect(screenshotCommandFacet.metadata.inputAudience.out).toEqual({
+      kind: 'alias',
+      of: 'path',
+    });
+  });
+
   test('reads and writes the screenshot capture backend', () => {
     const input = screenshotCliReader(['page.png'], flags({ screenshotCaptureBackend: 'runner' }));
     expect(input).toMatchObject({ path: 'page.png', captureBackend: 'runner' });
@@ -102,13 +124,13 @@ describe('capture command interface', () => {
   });
 
   test('reads diff snapshot input only', () => {
-    expect(
-      diffCliReader(['snapshot'], flags({ snapshotDepth: 4, out: './diff.json' })),
-    ).toMatchObject({
+    const input = diffCliReader(['snapshot'], flags({ snapshotDepth: 4, out: './diff.json' }));
+    expect(input).toMatchObject({
       kind: 'snapshot',
       depth: 4,
-      out: './diff.json',
     });
+    // `diff snapshot` never writes a file, so the reader carries no out for it.
+    expect(input).not.toHaveProperty('out');
     expectInvalidArgs(() => diffCliReader(['screenshot'], flags()), 'Only diff snapshot');
   });
 
@@ -169,6 +191,25 @@ describe('capture command interface', () => {
       command: 'wait',
       positionals: ['stable', '500', '10000'],
     });
+  });
+
+  test('preserves a quiet window supplied without a timeout', () => {
+    const input = waitCliReader(['stable', '500'], flags());
+    expect(waitDaemonWriter(input).positionals).toEqual(['stable', '500']);
+  });
+
+  test.each([
+    { durations: ['5s'] },
+    { durations: ['500', '2s'] },
+    { durations: ['-500'] },
+    { durations: ['500', '-2000'] },
+    { durations: ['500', '2000', '999'] },
+    { durations: ['   '] },
+  ])('refuses malformed wait stable arguments $durations', ({ durations }) => {
+    expectInvalidArgs(
+      () => waitCliReader(['stable', ...durations], flags()),
+      'wait stable [quietMs] [timeoutMs]',
+    );
   });
 
   test('rejects wait stable combined with another target', () => {

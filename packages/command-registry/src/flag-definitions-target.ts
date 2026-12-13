@@ -101,6 +101,16 @@ export const TARGET_FLAG_DEFINITIONS: readonly FlagDefinition[] = [
     recorded: false,
   },
   {
+    key: 'deviceNeeds',
+    names: ['--device-needs'],
+    type: 'stringList',
+    usageLabel: '--device-needs <feature,...>',
+    usageDescription:
+      'Proxy lease: slim simulator features to keep running, for example push,contacts; refused without such a backend',
+    projectConfig: false,
+    recorded: false,
+  },
+  {
     key: 'physical',
     names: ['--physical'],
     type: 'boolean',
@@ -217,7 +227,8 @@ export const TARGET_FLAG_DEFINITIONS: readonly FlagDefinition[] = [
     type: 'enum',
     enumValues: ['auto', 'react-native', 'expo', 'repack'],
     usageLabel: '--metro-kind auto|react-native|expo|repack',
-    usageDescription: 'metro prepare: detect or force the React Native dev-server launcher kind',
+    usageDescription:
+      'connect: detect or force the React Native dev-server launcher kind for deferred Metro preparation. `metro prepare` reads --kind instead',
     projectConfig: false,
     recorded: false,
   },
@@ -295,7 +306,8 @@ export const TARGET_FLAG_DEFINITIONS: readonly FlagDefinition[] = [
     type: 'int',
     min: 1,
     usageLabel: '--probe-timeout-ms <ms>',
-    usageDescription: 'metro prepare: timeout for /status and proxy bridge calls',
+    usageDescription:
+      'metro prepare: timeout for /status and proxy bridge calls; metro reload: timeout for the reload request',
     projectConfig: false,
     recorded: false,
   },
@@ -446,7 +458,7 @@ export const TARGET_FLAG_DEFINITIONS: readonly FlagDefinition[] = [
     multiple: true,
     usageLabel: '--launch-args <arg>',
     usageDescription:
-      'open: repeatable launch argument forwarded verbatim to the platform launch command (iOS app process args; Android adb shell am start args). Linux and macOS reject the flag.',
+      'open: repeatable launch argument forwarded verbatim to the platform launch command (iOS app process args; Android adb shell am start args; HarmonyOS aa start args, each a plain word of letters, digits, and _@%+=:,./-). Linux and macOS reject the flag.',
     projectConfig: true,
     recorded: false,
   },
@@ -457,23 +469,6 @@ export const TARGET_FLAG_DEFINITIONS: readonly FlagDefinition[] = [
     multiple: true,
     usageLabel: '--header <name:value>',
     usageDescription: 'install-from-source: repeatable HTTP header for URL downloads',
-    projectConfig: false,
-    recorded: false,
-  },
-  {
-    key: 'githubActionsArtifact',
-    names: ['--github-actions-artifact'],
-    type: 'string',
-    usageLabel: '--github-actions-artifact <owner/repo:artifact>',
-    usageDescription: 'install-from-source: GitHub Actions artifact resolved by a remote daemon',
-    projectConfig: false,
-    recorded: false,
-  },
-  {
-    key: 'installSource',
-    // Config-only virtual option; parsed explicitly from JSON before generic string options.
-    names: [],
-    type: 'string',
     projectConfig: false,
     recorded: false,
   },

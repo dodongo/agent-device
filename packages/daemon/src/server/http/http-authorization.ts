@@ -7,9 +7,11 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { AppError, normalizeError, toAppErrorCode } from '@agent-device/kernel/errors';
 import { timingSafeStringEqual } from '@agent-device/host-kit/transport';
+import { awaitWithSignal } from '@agent-device/kernel/await-with-signal';
 import type { DaemonRequest } from '../../core/daemon-request.ts';
 import { restrictRemoteHostInputs } from '../remote-host-input-policy.ts';
 import {
+  DAEMON_HTTP_LEASE_HEADER,
   DAEMON_HTTP_PUBLIC_NETWORK_ACCESS,
   DAEMON_HTTP_TENANT_HEADER,
   normalizeTenantId,
@@ -17,6 +19,7 @@ import {
 import { sendRestJsonError } from '../http-errors.ts';
 import { resolveTrustedTenant, tenantTrustRejectionError } from './tenant-trust.ts';
 import type { TenantSessionNamespace } from '../../core/session-tenant-scope.ts';
+import type { HostedAuxiliaryAdmission } from '../hosted-attachment-admission.ts';
 import type { LeaseRegistry } from '../../resources/lease-registry.ts';
 import { assertMacOsAppLeaseTenantMayReadDiagnostics } from '../../resources/macos-app-lease.ts';
 import { createRpcError } from './http-rpc-envelope.ts';
@@ -26,6 +29,12 @@ export type HttpAuthHookContext = {
   headers: IncomingHttpHeaders;
   rpcRequest: JsonRpcRequest;
   daemonRequest: DaemonRequest;
+  /**
+   * Aborts when the request that the hook authorizes expires or its client disconnects.
+   * The daemon stops waiting for the hook at that moment; a hook that does slow work can
+   * observe it to stop that work too.
+   */
+  signal?: AbortSignal;
 };
 
 export type HttpAuthHookResult =
@@ -60,11 +69,13 @@ function restrictRemoteHttpRequest(
   }
   if (!authHookConfigured && networkAccessMarker === undefined) return request;
   // A developer dir is a host path whose tools the daemon would run, and a credential fingerprint
-  // would let a remote caller probe the daemon's credentials. A daemon with an auth hook serves
-  // remote callers and runs on its operator's credentials, so it treats every caller as remote.
+  // would let a remote caller probe the daemon's credentials. A remote caller's macOS app backend
+  // describes its own shell, not this host. A daemon with an auth hook serves remote callers and
+  // runs on its operator's credentials, so it treats every caller as remote.
   const {
     developerDir: _developerDir,
     providerCredentialFingerprint: _providerCredentialFingerprint,
+    macOsAppBackend: _macOsAppBackend,
     ...meta
   } = request.meta ?? {};
   return restrictRemoteHostInputs({
@@ -79,7 +90,7 @@ async function runHttpAuthHook(
   context: HttpAuthHookContext,
 ): Promise<HttpAuthDecision> {
   if (!authHook) return { ok: true };
-  const result = await authHook(context);
+  const result = await awaitWithSignal(Promise.resolve(authHook(context)), context.signal);
   if (result === undefined || result === true) return { ok: true };
   const reject = (statusCode: number, rpcCode: number, error: AppError): HttpAuthDecision => {
     const normalized = normalizeError(error);
@@ -170,8 +181,16 @@ async function authorizeAuxiliaryHttpRequest(params: {
   authHook: HttpAuthHook | null;
   expectedToken?: string;
   daemonRequest: Pick<DaemonRequest, 'command' | 'positionals'>;
+  /** The request's own cancellation: the hook gets it, and a late result is not applied. */
+  signal?: AbortSignal;
+  /**
+   * The request owner's commit gate: a refusal answered after the hook goes through the
+   * same deadline check as any other answer.
+   */
+  commit?: <T>(work: () => T) => T;
 }): Promise<{ tenantId?: string; sessionNamespace?: TenantSessionNamespace } | null> {
-  const { req, res, authHook, expectedToken, daemonRequest } = params;
+  const { req, res, authHook, expectedToken, daemonRequest, signal } = params;
+  const commit = params.commit ?? (<T>(work: () => T): T => work());
   const token = resolveToken({}, req.headers);
   const tenantId = normalizeTenantId(readHeaderValue(req.headers, DAEMON_HTTP_TENANT_HEADER));
   const tokenError = enforceDaemonToken(token, expectedToken);
@@ -195,9 +214,11 @@ async function authorizeAuxiliaryHttpRequest(params: {
       positionals: daemonRequest.positionals,
       ...(tenantId ? { meta: { tenantId } } : {}),
     },
+    ...(signal ? { signal } : {}),
   });
+  signal?.throwIfAborted();
   if (!authResult.ok) {
-    sendAuxiliaryAuthHookRejection(res, authResult);
+    commit(() => sendAuxiliaryAuthHookRejection(res, authResult));
     return null;
   }
 
@@ -207,7 +228,7 @@ async function authorizeAuxiliaryHttpRequest(params: {
     clientDeclaredTenant: tenantId,
   });
   if (!tenantTrust.trusted) {
-    sendRestJsonError(res, tenantTrustRejectionError());
+    commit(() => sendRestJsonError(res, tenantTrustRejectionError()));
     return null;
   }
 
@@ -233,6 +254,45 @@ async function authorizeDiagnosticsHttpRequest(
     return null;
   }
   return auth;
+}
+
+export function createAuxiliaryHttpAuthorizer(options: {
+  authHook: HttpAuthHook | null;
+  expectedToken?: string;
+  admitAttachment?: HostedAuxiliaryAdmission;
+}) {
+  const { authHook, expectedToken, admitAttachment } = options;
+  return async (
+    request: Omit<
+      Parameters<typeof authorizeAuxiliaryHttpRequest>[0],
+      'authHook' | 'expectedToken'
+    >,
+    leaseRegistry?: LeaseRegistry,
+  ) => {
+    const auth = await authorizeDiagnosticsHttpRequest({
+      ...request,
+      authHook,
+      expectedToken,
+      leaseRegistry,
+    });
+    if (!auth || !admitAttachment) return auth;
+    const { daemonRequest, req, res, commit } = request;
+    try {
+      return admitAttachment({
+        session:
+          daemonRequest.command === 'request_diagnostics'
+            ? daemonRequest.positionals[0]
+            : undefined,
+        tenantId: auth.tenantId,
+        leaseId: req.headers[DAEMON_HTTP_LEASE_HEADER],
+      });
+    } catch (error) {
+      const reply = () => sendRestJsonError(res, normalizeError(error));
+      if (commit) commit(reply);
+      else reply();
+      return null;
+    }
+  };
 }
 
 /**
@@ -271,8 +331,6 @@ function enforceDaemonToken(
 }
 
 export {
-  authorizeAuxiliaryHttpRequest,
-  authorizeDiagnosticsHttpRequest,
   enforceDaemonToken,
   loadHttpAuthHook,
   restrictRemoteHttpRequest,

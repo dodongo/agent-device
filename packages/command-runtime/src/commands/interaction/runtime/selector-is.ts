@@ -22,6 +22,7 @@ import {
   type SelectorSnapshotOptions,
   captureSelectorSnapshot,
   observationReadFailure,
+  refuseClippedText,
 } from './selector-read-shared.ts';
 import { deriveSelectorCapturePolicy } from './selector-capture-policy.ts';
 import { absenceCaptureOptionRefusal } from '@agent-device/selectors/absence-observation';
@@ -156,6 +157,7 @@ async function resolveAssertedPredicate(
       },
     });
   }
+  if (predicate === 'text') refuseClippedText(outcome.node);
   const result = evaluateIsPredicate({
     predicate,
     node: outcome.node,
@@ -169,7 +171,7 @@ async function resolveAssertedPredicate(
       `is ${predicate} failed for selector ${outcome.selector}: ${result.details}`,
       {
         command: 'is',
-        reason: INTERACTION_ERROR_REASONS.predicateFailed,
+        reason: INTERACTION_ERROR_REASONS.predicateFailed.reason,
         predicate: predicate,
         selector: outcome.selector,
         predicateDetails: result.details,

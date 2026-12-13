@@ -10,14 +10,17 @@ import {
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'vitest';
-import { buildGesturePlan } from '@agent-device/contracts/gesture-plan';
+import { buildGesturePlan } from '@agent-device/gestures/gesture-plan';
 import type { GesturePlan } from '@agent-device/contracts/gesture-plan-types';
 import type { Interactor, PressPointOptions } from '@agent-device/contracts/interactor-types';
 import type { DeviceInfo } from '@agent-device/kernel/device';
 import { createAppleInteractor } from '../interactor.ts';
 import { resolveIosPhysicalDeviceControl } from '../core/physical-device-control.ts';
 import { runAppleRunnerCommand } from '../core/runner-client.ts';
-import { queryAppleRunnerSelector } from '../core/runner-selector-query.ts';
+import {
+  queryAppleRunnerSelector,
+  readAppleRunnerTouchReceiver,
+} from '../core/runner-selector-query.ts';
 import { captureScreenshotViaRunner } from '../core/screenshot.ts';
 import { withAppleRunnerProvider, type RunnerCommand } from '@agent-device/apple-runner';
 import {
@@ -101,7 +104,7 @@ const INTERACTOR_SITES: Record<string, InteractorDrive> = {
   'ios-simulator.interactions-gesture-viewport.read': [IOS_SIMULATOR, (i) => i.gestureViewport!()],
   'ios-simulator.interactions-gesture-viewport.include-keyboard': [
     IOS_SIMULATOR,
-    (i) => i.gestureViewport!(true),
+    (i) => i.gestureViewport!('including-keyboard'),
   ],
   'ios-simulator.interactions-press-series.tap': [
     IOS_SIMULATOR,
@@ -115,8 +118,6 @@ const INTERACTOR_SITES: Record<string, InteractorDrive> = {
     IOS_SIMULATOR,
     press({ count: 2, intervalMs: 50, holdMs: 600 }),
   ],
-  'macos.interactions-mouse-click.secondary': [MACOS_DEVICE, press({ button: 'secondary' })],
-  'macos.interactions-mouse-click.middle': [MACOS_DEVICE, press({ button: 'middle' })],
   'ios-simulator.interactions-single-press-double-tap.single': [
     IOS_SIMULATOR,
     press({ doubleTap: true }),
@@ -165,14 +166,6 @@ const INTERACTOR_SITES: Record<string, InteractorDrive> = {
     IOS_SIMULATOR,
     (i) => i.scroll('left', { amount: 0.5, releaseBehavior: 'inertial' }),
   ],
-  'macos.desktop-scroll.amount': [
-    MACOS_DEVICE,
-    (i) => i.scroll('down', { amount: 0.5, durationMs: 300 }),
-  ],
-  'macos.desktop-scroll.pixels': [
-    MACOS_DEVICE,
-    (i) => i.scroll('up', { pixels: 200, durationMs: 300 }),
-  ],
   'ios-simulator.interactor-find-text.text': [
     IOS_SIMULATOR,
     (i) => i.findText!('Ready', { appBundleId: APP }),
@@ -190,6 +183,8 @@ const INTERACTOR_SITES: Record<string, InteractorDrive> = {
   'ios-simulator.interactor-app-switcher.open': [IOS_SIMULATOR, (i) => i.appSwitcher!()],
   'ios-simulator.interactor-action-button.press': [IOS_SIMULATOR, (i) => i.actionButton!()],
   'ios-simulator.interactor-volume-up.press': [IOS_SIMULATOR, (i) => i.volumeUp!()],
+  'ios-simulator.interactor-lock-screen.lock': [IOS_SIMULATOR, (i) => i.lockScreen!()],
+  'ios-simulator.interactor-unlock-screen.unlock': [IOS_SIMULATOR, (i) => i.unlockScreen!()],
   'ios-simulator.interactor-volume-down.press': [IOS_SIMULATOR, (i) => i.volumeDown!()],
   'tvos.interactor-tv-remote.hold': [TVOS_SIMULATOR, (i) => i.tvRemote!('select', 500)],
   'ios-simulator.interactor-keyboard-dismiss.dismiss': [IOS_SIMULATOR, (i) => i.keyboardDismiss!()],
@@ -237,6 +232,17 @@ const SCOPED_SITES: Record<string, ScopedDrive> = {
         APP,
         {},
         'hittability',
+      ),
+  ],
+  'ios-simulator.runner-touch-receiver.point': [
+    IOS_SIMULATOR,
+    () =>
+      readAppleRunnerTouchReceiver(
+        IOS_SIMULATOR,
+        { x: 201, y: 212 },
+        { x: 24, y: 188, width: 354, height: 48 },
+        APP,
+        {},
       ),
   ],
   'macos.screenshot-runner.fullscreen': [

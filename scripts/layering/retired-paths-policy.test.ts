@@ -22,6 +22,8 @@ const EMPTY_RATCHETS: LayeringRatchets = {
   sessionAuthority: { shapeFiles: [], authorityFiles: [] },
   testOnlyExports: [],
   unmatchedTests: [],
+  untypedReasonLiterals: {},
+  promiseRaces: {},
 };
 
 function contextWithFiles(

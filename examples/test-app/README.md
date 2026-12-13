@@ -11,7 +11,7 @@ It is intentionally small, but each surface is dense with durable accessibility 
 
 ## Screens
 
-- `Home`: visible-text checks, dismissible banner, modal open/close, async loading, status badge, switch state
+- `Home`: visible-text checks, dismissible banner, modal open/close, async loading, status badge, switch state, and the Gesture lab card, whose reorder list has a labelled handle per row (`Reorder Alpha`) that drags only after a 600 ms hold and reports the result in `reorder order`
 - `Catalog`: search debounce, filter chips, direction-aware scroll canary, favorite toggles, cart updates, drill-in navigation
 - `Product detail`: back navigation, quantity stepper, multiline notes, save action
 - `Checkout form`: required-field validation, fill vs type, checkbox state, choice groups, keyboard enter (the email field's Done return key hides the keyboard), success summary
@@ -21,6 +21,7 @@ It is intentionally small, but each surface is dense with durable accessibility 
 - `Sign-in sheet lab`: a real `ASWebAuthenticationSession` sheet hosted out of process in `com.apple.SafariViewService`, opened against a loopback fixture identity provider (see [Sign-in sheet lab](#sign-in-sheet-lab))
 - `Perf lab`: seeded JavaScript render problems for `react-devtools profile`, one per scenario (see [Perf lab](#perf-lab))
 - `Settle lab`: timed effects with known final screens for `--settle` regression runs (an in-place counter; results 500 and 800 ms after an immediate `Run N` acknowledgement; a 750 ms fading overlay; two-stage transitions with and without a spinner; a toast that precedes navigation), reached by the `agent-device-test-app://settle-lab` deep link
+- `Refresh lab`: a `RefreshControl` on a `FlatList` for pull-to-refresh runs (`refresh-count` increments per refresh, `refresh-state` shows `refreshing` with a spinner for a 1500 ms refresh, then `idle`), reached by the `agent-device-test-app://refresh-lab` deep link
 - `Heavy feed`: a Bluesky-shaped home feed whose accessibility tree is deeper than 65 levels (see [Heavy feed](#heavy-feed))
 
 Navigation uses Expo Router native bottom tabs, so the tab bar itself is also part of the test surface.
@@ -420,6 +421,11 @@ scale, and rotation values for one simultaneous two-finger gesture.
 It's split out of `gesture-lab.ad` so it can run as an automatic PR-tier check
 (`.github/workflows/apple.yml`) without depending on `gesture-lab.ad`'s multi-touch commands,
 which stay full-tier only.
+
+`press-count.ad` is an iOS PR-tier replay that presses the Settle lab's Increment button in five
+trials: `press --count 3` three times, `--count 2` once, and `--count 3 --interval-ms 300` once.
+It waits for the matching count after each trial and relaunches the app before every trial, so
+each count starts at 0.
 
 To target a specific iOS simulator or an installed Expo development build, run the
 underlying command directly so global flags stay before replay inputs:

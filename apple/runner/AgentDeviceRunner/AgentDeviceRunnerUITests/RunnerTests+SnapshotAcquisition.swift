@@ -71,7 +71,7 @@ extension RunnerTests {
     )
   }
 
-  static let xCTestSnapshotTimeoutCode = "IOS_TREE_CAPTURE_TIMEOUT"
+  static let xCTestSnapshotTimeoutCode = RunnerPassThroughErrorCode.iosTreeCaptureTimeout
 
   /// Runs the blocking tree-snapshot XPC on the main thread bounded by `sliceSeconds`. On
   /// timeout the XPC keeps running on main (it cannot be cancelled); the capture is marked
@@ -145,7 +145,9 @@ extension RunnerTests {
     if requestLitPanel == nil,
       let frame = Self.fullScreenWindowFrame(
         windowFrames: rootSnapshot.children.filter { $0.elementType == .window }.map(\.frame),
-        fullScreenFrame: Self.fullScreenFrame(of: app)
+        fullScreenFrame: Self.fullScreenFrame(of: app) {
+          (try? runOnMainActor { self.commandSoleScreenSize() }.get()) ?? .zero
+        }
       )
     {
       return .reported(box: frame, interfaceOrientation: capturedInterfaceOrientation(app: app))
@@ -154,10 +156,10 @@ extension RunnerTests {
   }
 
   /// The first usable window frame of a snapshot, the window `resolveRunnerWindowElement` resolves,
-  /// when it is exactly the screen AXRuntime reports the app filling, at the origin. Nil keeps the
+  /// when it is exactly the full-screen proof frame, at the origin. Nil keeps the
   /// live read: a placed iPad window (#4399), an offset window, and a landscape window, whose frame
   /// is the portrait screen with width and height swapped.
-  /// `fullScreenFrame` runs its AXRuntime probe only once a usable window is found.
+  /// `fullScreenFrame` runs its probe only once a usable window is found.
   static func fullScreenWindowFrame(windowFrames: [CGRect], fullScreenFrame: @autoclosure () -> CGRect) -> CGRect? {
     guard
       let window = windowFrames.first(where: { !$0.isEmpty }),
@@ -549,7 +551,11 @@ extension RunnerTests {
 
   /// `hasKeyboardFocus` alone: whether the snapshot's element is the one a keyboard types into.
   func snapshotHasKeyboardFocus(_ snapshot: XCUIElementSnapshot) -> Bool {
-    return kvcBool(snapshot as! NSObject, forKey: "hasKeyboardFocus")
+    return keyboardFocus(of: snapshot) == true
+  }
+
+  func keyboardFocus(of snapshot: XCUIElementSnapshot) -> Bool? {
+    kvcBool(snapshot as! NSObject, forKey: "hasKeyboardFocus")
   }
 
   /// Either focus is focus. `hasFocus` is the focus engine's answer (tvOS, keyboard navigation);
@@ -559,11 +565,11 @@ extension RunnerTests {
   /// collapsed tabs); a key the object lacks reads as false. The private-AX bridge reads the same
   /// two keys in `dictionaryForSnapshot:`; `ios-focus-witness.json` pins both.
   func focusBool(_ object: NSObject) -> Bool {
-    return kvcBool(object, forKey: "hasKeyboardFocus") || kvcBool(object, forKey: "hasFocus")
+    return kvcBool(object, forKey: "hasKeyboardFocus") == true || kvcBool(object, forKey: "hasFocus") == true
   }
 
-  private func kvcBool(_ object: NSObject, forKey key: String) -> Bool {
-    var result = false
+  private func kvcBool(_ object: NSObject, forKey key: String) -> Bool? {
+    var result: Bool?
     _ = RunnerObjCExceptionCatcher.catchException({
       if let value = object.value(forKey: key) as? Bool {
         result = value

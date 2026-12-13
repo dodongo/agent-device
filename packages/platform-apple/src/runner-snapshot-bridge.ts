@@ -6,7 +6,7 @@ import {
 } from '@agent-device/apple-runner';
 import { emitDiagnostic, withDiagnosticTimer } from '@agent-device/host-kit/diagnostics';
 import type { DeviceInfo } from '@agent-device/kernel/device';
-import { AppError } from '@agent-device/kernel/errors';
+import { AppError, type ReasonTable } from '@agent-device/kernel/errors';
 import type { SnapshotSourceChannel } from '@agent-device/capture-kit/snapshot-router';
 import { runAppleRunnerCommand } from './core/runner-client.ts';
 import { hasSimulatorBridge } from './snapshot-observability.ts';
@@ -31,8 +31,10 @@ export type RunnerSnapshotBridgeTarget = Readonly<{
   generation: string;
 }>;
 
-/** Why the runner could not name the foreground process of the app: the bridge reader's own code. */
-const TARGET_UNAVAILABLE = 'runner-snapshot-bridge-target-unavailable';
+const SNAPSHOT_BRIDGE_REASONS = {
+  // The runner could not name the app's foreground process; `details.bridgeFailureCode` says why.
+  targetUnavailable: { reason: 'runner-snapshot-bridge-target-unavailable' },
+} as const satisfies ReasonTable<'snapshot capture'>;
 
 /** Bounds the target read, which costs one AXRuntime and two sysctl reads in the runner. */
 const TARGET_READ_TIMEOUT_MS = 5_000;
@@ -59,6 +61,8 @@ export type RunnerSnapshotBridge = SnapshotSourceChannel<RunnerSnapshotBridgeTar
 export function createRunnerSnapshotBridge(
   options: Readonly<{ device: DeviceInfo; provider: AppleRunnerProvider }>,
 ): RunnerSnapshotBridge {
+  const { diagnostics } = options.provider;
+  const scrubText = diagnostics?.scrubText;
   let targets = new Map<string, RunnerSnapshotBridgeTarget>();
   // The runner admits one bridge read at a time and refuses an overlapping one at once, so it alone
   // owns that order: a read a cancelled capture left running costs the next capture its bridge read,
@@ -101,7 +105,8 @@ export function createRunnerSnapshotBridge(
       },
       AbortSignal.any([signal, AbortSignal.timeout(TARGET_READ_TIMEOUT_MS)]),
     );
-    const target = readTarget(envelope, { requestId, appBundleId, targetId });
+    const rawTarget = readTarget(envelope, { requestId, appBundleId, targetId }, scrubText);
+    const target = publishTarget(rawTarget, captureTargets.get(targetId), scrubText);
     captureTargets.set(targetId, target);
     return target;
   };
@@ -123,9 +128,14 @@ export function createRunnerSnapshotBridge(
       name: 'runner',
       validateTarget,
       prepare: async (target) => async (read) => {
+        // The runner serves no full-screen proof, so a read that requires one refuses here.
+        if (read.requireFullScreenWindow) {
+          throw snapshotSourceError('unsupported', 'full-screen-proof-unavailable');
+        }
         const requestId = randomUUID();
         const remainingMs = remainingSnapshotSourceMs(read.deadline, 'bridge-request-deadline');
         const readDeadline = AbortSignal.timeout(remainingMs);
+        const wireGeneration = `${target.pid}:${target.processStartTime}`;
         let envelope: SnapshotBridgeEnvelope;
         try {
           envelope = await send(
@@ -133,7 +143,7 @@ export function createRunnerSnapshotBridge(
             {
               verb: 'describe',
               requestId,
-              generation: target.generation,
+              generation: wireGeneration,
               expectedPid: target.pid,
               expectedProcessStartTime: target.processStartTime,
               maxDepth: read.maxDepth,
@@ -157,11 +167,14 @@ export function createRunnerSnapshotBridge(
         }
         // A read that met a new process fails as a stale target; the route then refreshes the target,
         // which replaces the cached one.
-        return acceptSnapshotBridgeEnvelope(envelope, {
-          requestId,
-          pid: target.pid,
-          generation: target.generation,
-        });
+        const accepted = acceptSnapshotBridgeEnvelope(
+          envelope,
+          { requestId, pid: target.pid, generation: wireGeneration },
+          scrubText,
+        );
+        return target.generation === wireGeneration
+          ? accepted
+          : { ...accepted, generation: target.generation };
       },
       // The runner owns everything this transport reaches; the runner session closes it.
       close: async () => targets.clear(),
@@ -169,6 +182,7 @@ export function createRunnerSnapshotBridge(
   });
   return Object.freeze({
     source,
+    diagnostics,
     servesDevice: hasSimulatorBridge,
     resolveTarget,
     refreshTarget,
@@ -191,8 +205,8 @@ function parseRunnerEnvelope(data: Record<string, unknown>): SnapshotBridgeEnvel
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
-  } catch (error) {
-    throw snapshotSourceError('malformed-tree', 'response-not-json', {}, error);
+  } catch {
+    throw snapshotSourceError('malformed-tree', 'response-not-json');
   }
   if (!isRecord(parsed)) throw snapshotSourceError('malformed-tree', 'response-not-object');
   return parsed;
@@ -201,6 +215,7 @@ function parseRunnerEnvelope(data: Record<string, unknown>): SnapshotBridgeEnvel
 function readTarget(
   envelope: SnapshotBridgeEnvelope,
   expected: Readonly<{ requestId: string; appBundleId: string; targetId: string }>,
+  scrubText?: (text: string) => string,
 ): RunnerSnapshotBridgeTarget {
   const pid = envelope.pid;
   const processStartTime = envelope.processStartTime;
@@ -216,12 +231,13 @@ function readTarget(
     const code = typeof envelope.error_code === 'string' ? envelope.error_code : 'target-invalid';
     if (code === 'bridge-reader-wedged')
       throw snapshotSourceError('timeout', 'bridge-reader-wedged');
+    const publishedCode = scrubText?.(code) ?? code;
     throw new AppError(
       'COMMAND_FAILED',
-      `Unable to resolve the foreground app in the runner (${code}).`,
+      `Unable to resolve the foreground app in the runner (${publishedCode}).`,
       {
-        reason: TARGET_UNAVAILABLE,
-        bridgeFailureCode: code,
+        reason: SNAPSHOT_BRIDGE_REASONS.targetUnavailable.reason,
+        bridgeFailureCode: publishedCode,
         appBundleId: expected.appBundleId,
       },
     );
@@ -233,6 +249,18 @@ function readTarget(
     processStartTime,
     generation: `${pid}:${processStartTime}`,
   });
+}
+
+// Keep wire identity for validation and an opaque generation when the wire value names a credential.
+function publishTarget(
+  target: RunnerSnapshotBridgeTarget,
+  previous: RunnerSnapshotBridgeTarget | undefined,
+  scrubText?: (text: string) => string,
+): RunnerSnapshotBridgeTarget {
+  if (!scrubText || scrubText(target.generation) === target.generation) return target;
+  if (previous?.pid === target.pid && previous.processStartTime === target.processStartTime)
+    return previous;
+  return Object.freeze({ ...target, generation: randomUUID() });
 }
 
 function validateTarget(target: RunnerSnapshotBridgeTarget): void {

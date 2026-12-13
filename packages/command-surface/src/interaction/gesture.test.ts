@@ -25,6 +25,21 @@ describe('gesture command projection', () => {
     });
   });
 
+  test('parses --hold-ms on gesture pan into the daemon input', () => {
+    const input = gestureCliReaders.gesture(['pan', '10', '20', '0', '160', '500'], {
+      ...NO_FLAGS,
+      holdMs: 800,
+    });
+    expect(input).toEqual({
+      kind: 'pan',
+      origin: { x: 10, y: 20 },
+      delta: { x: 0, y: 160 },
+      durationMs: 500,
+      holdMs: 800,
+    });
+    expect(gestureDaemonWriters.gesture(input).input).toEqual(input);
+  });
+
   test('writes only typed daemon input', () => {
     const request = gestureDaemonWriters.gesture({
       kind: 'pan',
@@ -46,13 +61,13 @@ describe('gesture command projection', () => {
 
   test('parses and writes selector/ref drag input without positional reinterpretation', () => {
     const input = gestureCliReaders.gesture(
-      ['drag', 'id="drag-source"', '@e2~s42', '700', '600', '200'],
+      ['drag', 'id="drag-source"', '@e2-s42', '700', '600', '200'],
       NO_FLAGS,
     );
     expect(input).toEqual({
       kind: 'drag',
       source: 'id="drag-source"',
-      destination: '@e2~s42',
+      destination: '@e2-s42',
       sourceHoldMs: 700,
       moveMs: 600,
       destinationHoldMs: 200,

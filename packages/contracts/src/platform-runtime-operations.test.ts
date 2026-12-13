@@ -78,6 +78,7 @@ test.each([
     {
       required: ['captureSnapshot', 'captureSnapshotWithCustomActions'],
       preferred: [],
+      conditional: ['keyboardEnter', 'keyboardDismiss'],
     },
   ],
   [
@@ -88,6 +89,7 @@ test.each([
     {
       required: ['captureSnapshot', 'captureSnapshotWithoutActiveApp'],
       preferred: [],
+      conditional: ['keyboardEnter', 'keyboardDismiss'],
     },
   ],
   [
@@ -102,6 +104,7 @@ test.each([
         'captureSnapshotWithoutActiveApp',
       ],
       preferred: [],
+      conditional: ['keyboardEnter', 'keyboardDismiss'],
     },
   ],
 ] as const)(
@@ -168,5 +171,23 @@ test('a multi-finger tap needs the multi-touch tier; a one-finger pan does not',
   assert.equal(
     resolveGestureRuntimePlan({ intent: 'pan', origin: points[0]!, delta: points[1]! }).tier,
     'plan',
+  );
+});
+
+test('a held pan needs the target-authored-drag tier; an unheld one stays on plan', () => {
+  const pan = { intent: 'pan', origin: { x: 10, y: 20 }, delta: { x: 0, y: 100 } } as const;
+  assert.equal(resolveGestureRuntimePlan({ ...pan, holdMs: 800 }).tier, 'target-authored-drag');
+  assert.equal(resolveGestureRuntimePlan({ ...pan, holdMs: 0 }).tier, 'plan');
+  assert.equal(resolveGestureRuntimePlan(pan).tier, 'plan');
+});
+
+test('a path needs the target-authored-drag tier, which keeps its intermediate samples', () => {
+  const samples = [
+    { offsetMs: 0, point: { x: 10, y: 20 } },
+    { offsetMs: 100, point: { x: 10, y: 120 } },
+  ] as const;
+  assert.equal(
+    resolveGestureRuntimePlan({ intent: 'path', durationMs: 100, samples }).tier,
+    'target-authored-drag',
   );
 });

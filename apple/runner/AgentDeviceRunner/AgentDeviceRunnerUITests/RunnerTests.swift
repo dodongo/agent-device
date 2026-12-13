@@ -29,59 +29,6 @@ final class RunnerTests: XCTestCase {
     static let objcException = 1
   }
 
-  /// String codes the daemon keys behavior on. `RUNNER_BUSY` and `RUNNER_WEDGED` come from the busy
-  /// gate; `MAIN_THREAD_TIMEOUT` is emitted by the transport when a command trips the execution
-  /// watchdog, so the daemon can tell "the main thread is now occupied" from a generic failure.
-  /// `APP_NOT_RUNNING` refuses a read whose session app is not running.
-  /// `NO_TEXT_INPUT_AT_POINT` refuses a coordinate fill whose point identified no text input.
-  /// `TEXT_INPUT_PROBE_UNAVAILABLE` refuses one whose input lookup could not answer on the degraded
-  /// channel, so the runner cannot tell whether an input is there.
-  /// `ALERT_BUTTON_NOT_FOUND` is the alert button choice refusing before any activation, so it
-  /// discloses dispatched: no.
-  /// `ALERT_UNRESOLVED` means required alert acquisition failed or exhausted its deadline.
-  /// It establishes no absence and activates nothing, so dispatched: no.
-  /// `BACK_SWIPE_NO_CHANGE` is a back swipe that left the app's screen unchanged.
-  /// `BACK_SWIPE_UNVERIFIED` is one whose screen kept changing on its own before the swipe, or could
-  /// not be sampled afterwards. Both ran the swipe. `BACK_SWIPE_NOT_DISPATCHED` is a back swipe that
-  /// was refused before any touch went down, so dispatched: no.
-  /// `IN_APP_BACK_CONTROL_UNAVAILABLE` is macOS `back` finding no in-app back control, so it pressed
-  /// nothing. `KEYBOARD_RETURN_UNAVAILABLE` is `keyboard enter` finding nothing to submit.
-  /// `HARDWARE_CONTROL_UNAVAILABLE` is a press the runner answers that its target cannot perform.
-  /// The host publishes `details.reason` for all three.
-  enum RunnerWireErrorCode {
-    static let mainThreadTimeout = "MAIN_THREAD_TIMEOUT"
-    static let appNotRunning = "APP_NOT_RUNNING"
-    static let noTextInputAtPoint = "NO_TEXT_INPUT_AT_POINT"
-    static let textInputProbeUnavailable = "TEXT_INPUT_PROBE_UNAVAILABLE"
-    static let alertButtonNotFound = "ALERT_BUTTON_NOT_FOUND"
-    static let alertUnresolved = "ALERT_UNRESOLVED"
-    /// A synthesized gesture refused before its events reached XCTest, so the command sent nothing.
-    static let synthesizedGestureNotDispatched = "SYNTHESIZED_GESTURE_NOT_DISPATCHED"
-    /// A synthesized gesture that failed after its events reached XCTest, so it may have run.
-    static let synthesizedGestureOutcomeUnknown = "SYNTHESIZED_GESTURE_OUTCOME_UNKNOWN"
-    static let backSwipeNoChange = "BACK_SWIPE_NO_CHANGE"
-    static let backSwipeUnverified = "BACK_SWIPE_UNVERIFIED"
-    static let backSwipeNotDispatched = "BACK_SWIPE_NOT_DISPATCHED"
-    /// The runner refused automatic dismissal before dispatch.
-    static let keyboardDismissUnavailable = "KEYBOARD_DISMISS_UNAVAILABLE"
-    /// Return may have reached the focused input.
-    static let keyboardReturnUnavailable = "KEYBOARD_RETURN_UNAVAILABLE"
-    /// A press of a hardware or Siri Remote control this target cannot perform: the press helper refuses
-    /// before pressing anything, so the host reports `UNSUPPORTED_OPERATION` with `details.reason` and
-    /// `dispatched: no`. Through the daemon the reachable case today is the Action Button on an iPhone
-    /// or iPad model without one; the simulator volume and non-tvOS remote cases are refused by runtime
-    /// admission before the runner is asked.
-    static let hardwareControlUnavailable = "HARDWARE_CONTROL_UNAVAILABLE"
-    /// macOS `back` found no in-app back control to press, so it sent nothing. The host keeps the
-    /// `COMMAND_FAILED` code such a code-less refusal always had and publishes `details.reason`.
-    static let inAppBackControlUnavailable = "IN_APP_BACK_CONTROL_UNAVAILABLE"
-    /// Refuses a repeat of a `commandId` the runner already finished, when that command's own
-    /// classification keeps no response body to replay. Nothing ran for the repeat, but the daemon's
-    /// dispatch disclosure stays `unknown` — only the runner knows whether an earlier send of that id
-    /// reached the device — and its hint sends the caller to observe the screen instead of resending.
-    static let commandAlreadyFinished = "COMMAND_ALREADY_FINISHED"
-  }
-
   /// A replayed failure must carry the same code and recovery hint as its live reply.
   static func thrownErrorPayload(for error: Error) -> ErrorPayload {
     let nsError = error as NSError
@@ -142,12 +89,10 @@ final class RunnerTests: XCTestCase {
   // screenshot round trip, not the frame interval: a capture slower than the interval lowers the
   // frame rate, and only a capture this slow counts as main-thread occupancy.
   let recordingFrameCaptureTimeout: TimeInterval = 1
-  // Per-command markers that restate a fact of the bound target (the fast app guard, the
-  // synthesized gesture policy per gesture kind) write only when that fact changes; otherwise a
-  // long session fills runner.log with one identical line per command. Cleared with the rest of the
-  // target-bound state so a rebind states the fact once more.
+  // A per-command marker that restates a fact of the bound target (the fast app guard) writes only
+  // when that fact changes; otherwise a long session fills runner.log with one identical line per
+  // command. Cleared with the rest of the target-bound state so a rebind states the fact once more.
   var lastLoggedFastAppGuardLine: String?
-  var lastLoggedGesturePolicyLines: [SynthesizedGesturePolicyKind: String] = [:]
   var runnerMarkerWriter: @MainActor (String) -> Void = { NSLog("%@", $0) }
   /// When the first interaction after an activation may run. The guarantee is a minimum gap
   /// *since the activation*, not a pause at the interaction: a caller that already spent that gap
@@ -240,6 +185,10 @@ final class RunnerTests: XCTestCase {
   /// the description it returns, as a bar that vanishes mid-transition, or a hung query, does. It
   /// can also sleep, as a read on a slow host does.
   var navigationBarBackReadForTesting: ((NavigationBarBackReadPhase) -> String?)?
+
+  /// Runs before each navigation bar query of iOS `back`, and records an XCTest issue with the
+  /// description it returns, so a test can fail or hang the bar query alone.
+  var navigationBarQueryForTesting: ((NavigationBarBackReadPhase) -> String?)?
 
   /// What the last iOS `back` saw of the navigation bar back button, so a test can tell the button
   /// path from the swipe when both navigate.

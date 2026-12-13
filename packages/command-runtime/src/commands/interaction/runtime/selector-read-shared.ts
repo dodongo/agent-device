@@ -124,11 +124,24 @@ export async function captureSelectorSnapshot(
   return { sessionName, session, snapshot };
 }
 
+/** A clipped text is only a prefix, so no text read or assertion may use it as the value. */
+export function refuseClippedText(node: Pick<SnapshotNode, 'textClipped'>): void {
+  if (node.textClipped !== true) return;
+  throw new AppError(
+    'COMMAND_FAILED',
+    'The element text is clipped, so its full value is unknown',
+    {
+      reason: INTERACTION_ERROR_REASONS.textClipped.reason,
+    },
+  );
+}
+
 export async function readText(
   runtime: AgentDeviceRuntime,
   capture: CapturedSnapshot,
   node: SnapshotNode,
 ): Promise<string> {
+  refuseClippedText(node);
   if (runtime.backend.readText) {
     const result = await runtime.backend.readText(
       toBackendContext(runtime, {
@@ -157,7 +170,7 @@ export function resolveRefNode(
     (options.fallbackLabel.length > 0 ? findNodeByLabel(nodes, options.fallbackLabel) : null);
   if (!node) {
     throw new AppError('COMMAND_FAILED', options.notFoundMessage, {
-      reason: INTERACTION_ERROR_REASONS.refNotFound,
+      reason: INTERACTION_ERROR_REASONS.refNotFound.reason,
       ref,
       hint: STALE_REF_HINT,
     });
@@ -191,7 +204,7 @@ export function selectorNotFoundFailure(
     formatSelectorFailure(selectorExpression, diagnostics, { unique }),
     {
       ...details,
-      reason: INTERACTION_ERROR_REASONS.selectorNotFound,
+      reason: INTERACTION_ERROR_REASONS.selectorNotFound.reason,
       hint: selectorFailureHint(diagnostics),
     },
   );

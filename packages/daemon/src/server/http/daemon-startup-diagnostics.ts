@@ -1,3 +1,4 @@
+import type { PluginInventoryEntry } from '@agent-device/contracts/plugin-inventory';
 import { normalizeError } from '@agent-device/kernel/errors';
 import {
   emitDiagnostic,
@@ -23,6 +24,28 @@ export async function flushDaemonStartupDiagnostics(
       });
     }
   });
+}
+
+export async function reportPluginStartupFailures(
+  logPath: string,
+  inventory: readonly PluginInventoryEntry[],
+): Promise<void> {
+  for (const plugin of inventory.filter((plugin) => plugin.state === 'failed')) {
+    await emitDaemonDiagnostic(
+      logPath,
+      plugin.platform ? 'platform_plugin_failed' : 'provider_plugin_failed',
+      {
+        provider: plugin.provider,
+        platform: plugin.platform,
+        package: plugin.package,
+        source: plugin.source,
+        code: plugin.error.code,
+        reason: plugin.error.reason,
+        message: plugin.error.message,
+        hint: plugin.error.hint,
+      },
+    );
+  }
 }
 
 /**
@@ -66,12 +89,16 @@ export async function finishDaemonRegistration(params: {
   }
 }
 
-/** Watches this registration being taken over; arm only after this process published. */
+/**
+ * Watches this registration being taken over or deleted; arm only after this process published.
+ * `onLost` runs once, after the loss is on disk.
+ */
 export function armDaemonMetadataLossWatch(
   stateDir: string,
   infoPath: string,
   logPath: string,
   owner: OwnerIdentity,
+  onLost: () => void,
 ): () => void {
   return watchDaemonMetadataLoss({
     infoPath,
@@ -81,6 +108,8 @@ export function armDaemonMetadataLossWatch(
       void emitDaemonDiagnostic(logPath, 'daemon_metadata_lost', {
         infoPath,
         ...loss,
-      }).catch(() => {}),
+      })
+        .catch(() => {})
+        .then(onLost),
   });
 }

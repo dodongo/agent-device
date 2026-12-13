@@ -56,7 +56,7 @@ test('open replay script round-trips an explicit Android activity and other open
     ts: 0,
     command: 'open',
     positionals: ['com.example.app'],
-    flags: { activity, relaunch: true, surface: 'app', testIme: false },
+    flags: { activity, relaunch: true, surface: 'app', testIme: false, snapshot: false },
     runtime: { platform: 'android', metroHost: '10.0.0.10', metroPort: 8081 },
   };
 
@@ -106,6 +106,25 @@ test('open replay script round-trips explicit Android test IME selection', () =>
   assert.equal(parsed[1]?.flags.testIme, true);
   assert.deepEqual(parsed[0]?.positionals, ['Demo']);
   assert.deepEqual(parsed[1]?.positionals, ['Demo']);
+});
+
+test('open --no-snapshot round-trips and a removed --foreground refuses with migration guidance', () => {
+  const script = formatReplayScriptForTest([
+    { ts: Date.now(), command: 'open', positionals: ['Demo'], flags: { snapshot: false } },
+  ]);
+  assert.match(script, /open "Demo" --no-snapshot/);
+  const parsed = parseReplayScriptDetailed(script).actions;
+  assert.equal(parsed[0]?.flags.snapshot, false);
+  assert.deepEqual(parsed[0]?.positionals, ['Demo']);
+
+  assert.throws(
+    () => parseReplayScriptDetailed('open "Demo" --foreground\n'),
+    (error: unknown) =>
+      error instanceof AppError &&
+      error.code === 'INVALID_ARGS' &&
+      error.details?.reason === 'open_foreground_removed' &&
+      /Delete --foreground/.test(String(error.details?.hint)),
+  );
 });
 
 test('record replay script parses fps, quality, and hide-touches flags', () => {
@@ -195,11 +214,8 @@ test('screenshot replay script round-trips a quoted --crop-on selector', () => {
 });
 
 test('snapshot replay script parses full refresh flags', () => {
-  const ignoredLegacyFlag = '-' + 'c';
   const parsed = parseReplayScriptDetailed(
-    ['snapshot', '-i', ignoredLegacyFlag, '--raw', '--force-full', '-d', '2', '-s', '"@e1"'].join(
-      ' ',
-    ) + '\n',
+    ['snapshot', '-i', '--raw', '--force-full', '-d', '2', '-s', '"@e1"'].join(' ') + '\n',
   ).actions;
 
   assert.deepEqual(parsed[0]?.positionals, []);
@@ -215,6 +231,14 @@ test('snapshot replay script parses full refresh flags', () => {
   assert.equal(parsed[0]?.flags.snapshotForceFull, true);
   assert.equal(parsed[0]?.flags.snapshotDepth, 2);
   assert.equal(parsed[0]?.flags.snapshotScope, '@e1');
+});
+
+test('snapshot unknown tokens do not consume subsequent flags', () => {
+  for (const token of ['--backend', '-c', '--unknown']) {
+    const [action] = parseReplayScriptDetailed(`snapshot ${token} --raw\n`).actions;
+    assert.deepEqual(action?.positionals, []);
+    assert.deepEqual(action?.flags, { snapshotRaw: true });
+  }
 });
 
 test('snapshot replay script writes interactive refresh flags', () => {
@@ -269,6 +293,36 @@ test('scroll replay script preserves an explicit long-search budget', () => {
   const reparsed = parseReplayScriptDetailed(script).actions[0];
   assert.deepEqual(reparsed?.positionals, ['down']);
   assert.deepEqual(reparsed?.flags, { until: 'id="row-512"', maxPasses: 90 });
+});
+
+test('scroll replay script round-trips explicit pixels distance and preserves bare scrolls', () => {
+  const actions: SessionAction[] = [
+    {
+      ts: Date.now(),
+      command: 'scroll',
+      positionals: ['down'],
+      flags: { pixels: 316 },
+    },
+    {
+      ts: Date.now(),
+      command: 'scroll',
+      positionals: ['up'],
+      flags: {},
+    },
+  ];
+  const script = formatReplayScriptForTest(actions);
+  assert.match(script, /scroll "down" --pixels 316/);
+  assert.match(script, /scroll "up"(?! --pixels)/);
+  const reparsed = parseReplayScriptDetailed(script).actions;
+  assert.deepEqual(reparsed[0]?.positionals, ['down']);
+  assert.deepEqual(reparsed[0]?.flags, { pixels: 316 });
+  assert.deepEqual(reparsed[1]?.positionals, ['up']);
+  assert.deepEqual(reparsed[1]?.flags, {});
+
+  for (const invalid of ['0', '100001', '12.5']) {
+    const parsedInvalid = parseReplayScriptDetailed(`scroll down --pixels ${invalid}\n`).actions[0];
+    assert.equal(parsedInvalid?.flags.pixels, undefined);
+  }
 });
 
 test('a scroll --until value with spaces survives as one selector when quoted', () => {
@@ -752,11 +806,11 @@ test('replay parsing strips versioned-ref pins from recorded refs (#1076)', () =
   // session, so pins are stripped and IGNORED rather than re-validated.
   const script = [
     'context platform=android device=Pixel',
-    'press @e2~s3 Continue',
-    'fill @e4~s3 Email hello@example.com',
-    'get text @e5~s3 Title',
-    'wait @e2~s3 5000',
-    'longpress @e2~s3 800',
+    'press @e2-s3 Continue',
+    'fill @e4-s3 Email hello@example.com',
+    'get text @e5-s3 Title',
+    'wait @e2-s3 5000',
+    'longpress @e2-s3 800',
   ].join('\n');
 
   const { actions } = parseReplayScriptDetailed(script);
@@ -945,41 +999,3 @@ test('formatDivergenceActionLabel categorically drops fill/type text but keeps t
 // which this package cannot import without an R11 package→root-src escape
 // (#1478 P5 scoping dossier §5d). It exercises this package's exports via
 // the `@agent-device/ad-script` specifier instead of duplicating the codec.
-
-test('a recorded gesture tap round-trips its contacts and series flags', () => {
-  const action: SessionAction = {
-    ts: Date.now(),
-    command: 'gesture',
-    positionals: ['tap', '80', '300', '200', '450'],
-    flags: { holdMs: 40, count: 3, pauseMs: 100 },
-  };
-  const script = formatReplayScriptForTest([action]);
-  assert.equal(script, 'gesture "tap" 80 300 200 450 --hold-ms 40 --count 3 --pause-ms 100\n');
-
-  const [parsed] = parseReplayScriptDetailed(script).actions;
-  assert.deepEqual(parsed?.positionals, ['tap', '80', '300', '200', '450']);
-  assert.deepEqual(parsed?.flags, { holdMs: 40, count: 3, pauseMs: 100 });
-});
-
-test('an .ad gesture tap with an odd coordinate count is refused before replay', () => {
-  assert.throws(() => parseReplayScriptDetailed('gesture tap 80 300 200\n'), {
-    code: 'INVALID_ARGS',
-    message: /gesture tap accepts 4 to 10 arguments: .* \(line 1\)\./,
-  });
-});
-
-test('an .ad gesture line refuses a flag its kind does not read, as the CLI does', () => {
-  for (const [line, message] of [
-    ['gesture pinch 1.5 --count 3', 'gesture pinch does not read --count (line 1).'],
-    [
-      'gesture tap 80 300 200 450 --pointer-count 3',
-      'gesture tap does not read --pointer-count (line 1).',
-    ],
-    [
-      'gesture pan 100 400 0 -200 500 --hold-ms 40',
-      'gesture pan does not read --hold-ms (line 1).',
-    ],
-  ] as const) {
-    assert.throws(() => parseReplayScriptDetailed(`${line}\n`), { code: 'INVALID_ARGS', message });
-  }
-});

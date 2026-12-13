@@ -2,7 +2,8 @@ import {
   relayDeviceShellArgvWithOptions,
   relayDeviceShellArgvWithoutOptions,
 } from '@agent-device/kernel/device-shell';
-import { AppError } from '@agent-device/kernel/errors';
+import type { AndroidAdbFailureClassification } from './adb-failure.ts';
+import { AppError, type ReasonTable } from '@agent-device/kernel/errors';
 import type { Readable, Stream, Writable } from 'node:stream';
 import type { Rect } from '@agent-device/kernel/snapshot';
 import type {
@@ -21,6 +22,8 @@ export type AndroidAdbExecutorOptions = {
   allowFailure?: boolean;
   timeoutMs?: number;
   binaryStdout?: boolean;
+  /** Max stdout/stderr bytes the process may write before the transport fails the call. */
+  maxBuffer?: number;
   stdin?: string | Buffer;
   signal?: AbortSignal;
   env?: Record<string, string | undefined>;
@@ -34,6 +37,8 @@ export type AndroidAdbExecutorResult = {
   stdoutBuffer?: Buffer;
   /** The signal that ended the process, when one did. */
   signal?: string;
+  /** The transport's classification before it redacts stdout and stderr. Null records no match. */
+  failure?: AndroidAdbFailureClassification | null;
 };
 
 /** Structural mirror of node's StdioOptions; R13 bars the child_process import that names it. */
@@ -47,8 +52,6 @@ type AndroidAdbStdioOption = 'overlapped' | 'pipe' | 'ignore' | 'inherit';
 export type AndroidAdbSpawnOptions = Omit<AndroidAdbExecutorOptions, 'timeoutMs'> & {
   cwd?: string;
   detached?: boolean;
-  /** Max stdout/stderr bytes for synchronous runs (default Node ~1MB). */
-  maxBuffer?: number;
   stdio?:
     | AndroidAdbStdioOption
     | Array<AndroidAdbStdioOption | 'ipc' | Stream | number | null | undefined>;
@@ -596,6 +599,12 @@ export function requireManagedAndroidAdbCommand(command: readonly string[]): voi
   if (isAndroidAdbManagedForbiddenCommand(head)) throw transportMismatch('target');
 }
 
+/** Why a managed adb transport refuses a call at all. */
+const MANAGED_TRANSPORT_REASONS = {
+  // The call aimed a managed adb transport at another device, target, or server.
+  transportMismatch: { reason: 'managed-device-transport-mismatch' },
+} as const satisfies ReasonTable<'android adb transport'>;
+
 /** What a managed transport refuses to be pointed at: another device, target, or adb server. */
 const TRANSPORT_MISMATCH_MESSAGES = {
   device: 'Managed ADB transport cannot address another device.',
@@ -605,7 +614,7 @@ const TRANSPORT_MISMATCH_MESSAGES = {
 
 function transportMismatch(scope: keyof typeof TRANSPORT_MISMATCH_MESSAGES): never {
   throw new AppError('COMMAND_FAILED', TRANSPORT_MISMATCH_MESSAGES[scope], {
-    reason: 'managed-device-transport-mismatch',
+    reason: MANAGED_TRANSPORT_REASONS.transportMismatch.reason,
   });
 }
 

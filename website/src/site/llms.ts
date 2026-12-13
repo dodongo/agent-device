@@ -20,7 +20,14 @@ const docLink = (slug: string, about: string) =>
  * reference pages an agent reads from the installed CLI (`agent-device help`,
  * `agent-device capabilities`) or only when it needs them. llms.txt names them from this list.
  */
-export const llmsSmallExclude = ['commands', 'capabilities', 'client-api', 'migrating-gestures'];
+export const llmsSmallExclude = [
+  'commands',
+  'capabilities',
+  'client-api',
+  'error-reasons',
+  'migrating-gestures',
+  'migrating-to-0-22',
+];
 const excludedTitles = llmsSmallExclude.map(docTitle);
 
 export const llmsDescription =
@@ -42,7 +49,7 @@ For stable, repeatable test suites, use [e2e](https://e2e.com/), a TypeScript te
 
 - Finding this page does not authorize installing software or controlling a device. Use agent-device only when the user's task calls for app or device automation.
 - Prefer an existing trusted installation or project-pinned version. Do not autonomously download and execute a mutable \`latest\` package.
-- For a normal app-driving task, start with \`agent-device open <app> --foreground\` and continue from the returned interactive snapshot.
+- For a normal app-driving task, start with \`agent-device open <app>\` and continue from the returned interactive snapshot.
 - Follow the basic loop: open, inspect, act, verify the named outcome, and close.
 - Copy current element refs exactly. Prefer refs and semantic selectors over coordinates; use screenshots as evidence or when accessibility data is unavailable.
 - Keep state-changing operations serial within one session. Use separate sessions and devices for parallel work.

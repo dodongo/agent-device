@@ -2,10 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { AppError } from '@agent-device/kernel/errors';
 import { parseReplayScriptDetailed, readReplayScriptMetadata } from '@agent-device/ad-script';
-import { resolveUserPath } from '@agent-device/host-kit/file';
-import type { ReplayBackend } from '@agent-device/contracts/replay-backend';
+import { resolveUserPath } from '@agent-device/host-kit/path-resolution';
 import { writeCommandOutput } from './shared.ts';
 import type { ClientCommandHandler } from './router-types.ts';
+import { writeStderr } from '../process-exit.ts';
+import { appendWarningLinesText } from '@agent-device/command-output';
 
 type ReplayCommandParams = Parameters<ClientCommandHandler>[0];
 
@@ -44,27 +45,30 @@ async function handleReplayExportCommand({
   // `replay export` exports to Maestro, so the conversion goes through that backend's registry
   // entry rather than naming the engine package from the CLI (#3377). This handler is loaded
   // lazily by the router, and the engine sits one further thunk behind the backend.
-  const backend: ReplayBackend = await (
+  const result = await (
     await import('@agent-device/replay-port/replay-backend-registry')
-  ).getReplayBackend('maestro');
-  const result = backend.exportReplayScript(parsed.actions, {
-    actionLines: parsed.actionLines,
-    metadata: readReplayScriptMetadata(script),
-  });
+  ).withReplayBackend('maestro', host, (backend) =>
+    backend.exportReplayScript(parsed.actions, {
+      actionLines: parsed.actionLines,
+      metadata: readReplayScriptMetadata(script),
+    }),
+  );
   const outputPath =
     typeof flags.out === 'string' ? resolveUserPath(flags.out, { cwd: host.cwd }) : undefined;
   if (outputPath) {
     fs.mkdirSync(path.dirname(outputPath), { recursive: true });
     fs.writeFileSync(outputPath, result.yaml);
   }
-  for (const warning of result.warnings) {
-    process.stderr.write(`Warning: line ${warning.line}: ${warning.message}\n`);
-  }
+  // One folded `Warning:` line per export warning, like every other response warning.
+  const warningLines = appendWarningLinesText(null, {
+    warnings: result.warnings.map((warning) => `line ${warning.line}: ${warning.message}`),
+  });
+  if (warningLines) writeStderr(`${warningLines}\n`);
 
   await writeCommandOutput(
     flags,
     {
-      format: backend.id,
+      format: 'maestro',
       sourcePath,
       ...(outputPath ? { path: outputPath } : { yaml: result.yaml }),
       warnings: result.warnings,

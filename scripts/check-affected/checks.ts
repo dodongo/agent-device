@@ -137,7 +137,7 @@ export const CHECK_CATALOG: readonly CheckSpec[] = [
   gate('freerange', 'Numeric range audit', 'check:freerange', false),
   gate('fixture-cache', 'Trusted fixture-artifact selection', 'test:fixture-cache'),
   gate('fixture-fallback', 'Fixture-app cache-failure fallback', 'test:fixture-fallback'),
-  gate('command-docs', 'Command reference doc coverage', 'check:command-docs'),
+  gate('command-docs', 'Command reference coverage and generated blocks', 'check:command-docs'),
   gate('adr-citations', 'ADR citations name tracked files', 'check:adr-citations'),
   // The docs page's cells are generated from the runtime facts, so the check is
   // the guard over that generation: it regenerates and diffs, proves the drift
@@ -151,12 +151,22 @@ export const CHECK_CATALOG: readonly CheckSpec[] = [
   ),
   gate('docs-links', 'Docs internal links and heading anchors', 'check:doc-links'),
   gate('docs-prose', 'Docs filler, marketing, and time-relative words', 'check:doc-prose'),
+  // Reads the pull request from the event payload the runner writes, so it has nothing to grade
+  // outside CI.
+  gate('pr-body', 'Pull request body sections and word limit', 'check:pr-body', false),
   gate('agent-guidance', 'Agent guidance ownership and context budgets', 'check:agent-guidance'),
   // Parses ios.yml and the Swift sources; no Xcode, no simulator, so it runs anywhere.
   gate(
     'xctest-selection',
     'Runner XCTest selection and package-source boundary',
     'check:xctest-selection',
+  ),
+  // Renders the Swift enums from the TypeScript declarations and compares them with the checked-in
+  // file; no Xcode.
+  gate(
+    'runner-error-codes',
+    'Generated runner error-code enums match runner-contract.ts',
+    'check:runner-error-codes',
   ),
   // Line parity needs no toolchain; the `swiftc -parse` half reports itself skipped on a host
   // without Swift, so the gate is declared on the macOS lane where both halves run.

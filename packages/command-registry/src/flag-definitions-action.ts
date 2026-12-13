@@ -63,7 +63,8 @@ export const ACTION_FLAG_DEFINITIONS: readonly FlagDefinition[] = [
     names: ['--hide-touches'],
     type: 'boolean',
     usageLabel: '--hide-touches',
-    usageDescription: 'Record: skip touch-overlay post-processing for faster raw benchmark videos',
+    usageDescription:
+      'Record: skip touch-overlay post-processing for faster raw videos; on record stop it skips the overlay for that recording only',
     projectConfig: true,
     recorded: true,
   },
@@ -126,7 +127,8 @@ export const ACTION_FLAG_DEFINITIONS: readonly FlagDefinition[] = [
     min: 0,
     max: 10_000,
     usageLabel: '--duration-ms <ms>',
-    usageDescription: 'Scroll: pace the gesture over this duration when supported',
+    usageDescription:
+      'Scroll: pace the gesture over this duration when supported; tv-remote: hold the button this long (Android TV long-presses on any positive value)',
     projectConfig: true,
     recorded: false,
   },
@@ -137,7 +139,8 @@ export const ACTION_FLAG_DEFINITIONS: readonly FlagDefinition[] = [
     min: 0,
     max: 10_000,
     usageLabel: '--hold-ms <ms>',
-    usageDescription: 'Press or gesture tap hold duration for each iteration',
+    usageDescription:
+      'Press or gesture tap hold duration for each iteration; for gesture pan, the hold before the move',
     projectConfig: true,
     recorded: true,
   },
@@ -161,7 +164,7 @@ export const ACTION_FLAG_DEFINITIONS: readonly FlagDefinition[] = [
     usageLabel: '--pixels <n>',
     usageDescription: 'Scroll: explicit gesture distance in pixels',
     projectConfig: true,
-    recorded: false,
+    recorded: true,
   },
   {
     key: 'until',
@@ -392,7 +395,8 @@ export const ACTION_FLAG_DEFINITIONS: readonly FlagDefinition[] = [
     names: ['--shutdown'],
     type: 'boolean',
     usageLabel: '--shutdown',
-    usageDescription: 'close: shutdown associated simulator/emulator after ending session',
+    usageDescription:
+      'close, disconnect: also shut down the session device where supported; a Limrun instance agent-device created is deleted with its data, an attached one keeps running. close also releases a lease or attachment kept on close',
     projectConfig: true,
     recorded: false,
   },
@@ -406,15 +410,17 @@ export const ACTION_FLAG_DEFINITIONS: readonly FlagDefinition[] = [
     recorded: true,
   },
   {
-    key: 'foreground',
-    names: ['--foreground'],
+    key: 'snapshot',
+    names: ['--no-snapshot'],
     type: 'boolean',
-    usageLabel: '--foreground',
+    setValue: false,
+    usageLabel: '--no-snapshot',
     usageDescription:
-      'open: keep normal app/device selection and return an initial snapshot of the first screen (a local iOS simulator waits up to 10s for it); without an app, resolve the sole running app on the sole booted iOS simulator',
+      'open: skip the interactive snapshot that an open with an app, URL, surface, or relaunch returns',
     inputDescription:
-      'Include an initial interactive snapshot in a fresh open response. With no app argument, discover the sole running app on the sole booted iOS simulator; ambiguous environments fail closed.',
+      'Set false to skip the interactive snapshot that an open with an app, URL, surface, or relaunch returns. Use it when the caller discards the tree.',
     projectConfig: false,
+    // Replay adds the opt-out itself; a recorded step never carries it.
     recorded: false,
   },
   {

@@ -12,6 +12,7 @@ import {
 import {
   clearPersistedRebindDisplacement,
   readAndroidDefaultInputMethod,
+  readAndroidDefaultInputMethodSetting,
   readAndroidTestImeDeviceRecord,
   restorePriorPersistedIme,
   writePersistedPreviousIme,
@@ -62,6 +63,8 @@ export async function activateAndroidTestIme(
   );
 }
 
+class PreInstallImeReadError extends Error {}
+
 function androidTestImeUnavailableOutcome(error: unknown): AndroidTestImeActivationResult {
   // `normalizeError` always resolves a hint, defaulting per code, so the curated one is read off
   // the error itself: only curated advice earns a field of its own in the caller's log.
@@ -82,12 +85,30 @@ async function activateAndroidTestImeAfterStartupRecovery(
   const adbProvider = resolveAndroidAdbProvider(device);
   const deviceKey = getAndroidImeHelperDeviceKey(device);
 
-  // The acquisition seam, and the only step whose failure is an outcome rather than a rejection.
   let artifact: Awaited<ReturnType<typeof selectAndroidImeHelperArtifact>>;
+  let preserveRestoreTargetAfterInstall = false;
   try {
     artifact = await selectAndroidImeHelperArtifact(adbProvider);
-    await ensureAndroidImeHelper({ adb, adbProvider, artifact, deviceKey });
+    await ensureAndroidImeHelper({
+      adb,
+      adbProvider,
+      artifact,
+      deviceKey,
+      beforeInstall: async () => {
+        const previousIme = await readAndroidDefaultInputMethodSetting(adb).catch(
+          (error: unknown) => {
+            throw new PreInstallImeReadError('Could not read the pre-install default IME', {
+              cause: error,
+            });
+          },
+        );
+        // Replacing an active helper can make Android select a fallback keyboard.
+        preserveRestoreTargetAfterInstall =
+          previousIme === undefined || previousIme === artifact.manifest.serviceComponent;
+      },
+    });
   } catch (error) {
+    if (error instanceof PreInstallImeReadError) throw error.cause;
     return androidTestImeUnavailableOutcome(error);
   }
   const { manifest } = artifact;
@@ -113,7 +134,11 @@ async function activateAndroidTestImeAfterStartupRecovery(
       helperPackageName: manifest.packageName,
     };
   }
-  const { previousIme, priorPersistedIme } = activationRestoreTarget(record, currentIme);
+  const { previousIme, priorPersistedIme } = activationRestoreTarget(
+    record,
+    currentIme,
+    preserveRestoreTargetAfterInstall,
+  );
   if (!(await writePersistedPreviousIme(adb, previousIme))) {
     await restorePriorPersistedIme(adb, priorPersistedIme, device.id);
     emitAndroidAdbDiagnostic({
@@ -243,10 +268,12 @@ async function claimAlreadyActiveTestIme(
 function activationRestoreTarget(
   record: Exclude<AndroidTestImeDeviceRecord, { kind: 'unreadable' }>,
   currentIme: string,
+  preserveRestoreTargetAfterInstall: boolean,
 ): { previousIme: string; priorPersistedIme: string | undefined } {
   if (record.kind === 'absent') return { previousIme: currentIme, priorPersistedIme: undefined };
   return {
-    previousIme: record.rebindDisplaced ? record.previousIme : currentIme,
+    previousIme:
+      record.rebindDisplaced || preserveRestoreTargetAfterInstall ? record.previousIme : currentIme,
     priorPersistedIme: record.previousIme,
   };
 }

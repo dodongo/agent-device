@@ -1,12 +1,31 @@
-import { alertRuntimeOperationFacts } from '@agent-device/contracts/alert-runtime';
-import { appEventRuntimeOperationFacts } from '@agent-device/contracts/app-event-runtime';
-import { clipboardRuntimeOperationFacts } from '@agent-device/contracts/clipboard-runtime';
-import { settingsRuntimeOperationFacts } from '@agent-device/contracts/settings-runtime';
-import { bindAdmittedLocalInteractorOperations } from '@agent-device/contracts/interactor-operation-catalog';
-import type { PlatformRuntimeHost } from '@agent-device/contracts/platform-runtime-operations';
+import {
+  ALERT_INTERACTOR_OPERATIONS,
+  alertRuntimeOperationFacts,
+} from '@agent-device/contracts/alert-runtime';
+import {
+  APP_EVENT_INTERACTOR_OPERATIONS,
+  appEventRuntimeOperationFacts,
+} from '@agent-device/contracts/app-event-runtime';
+import {
+  CLIPBOARD_INTERACTOR_OPERATIONS,
+  clipboardRuntimeOperationFacts,
+} from '@agent-device/contracts/clipboard-runtime';
+import {
+  SETTINGS_INTERACTOR_OPERATIONS,
+  settingsRuntimeOperationFacts,
+} from '@agent-device/contracts/settings-runtime';
+import {
+  bindAdmittedLocalInteractorOperations,
+  type InteractorOperationDefinition,
+} from '@agent-device/contracts/interactor-operation-binding';
 import type {
-  RuntimeOperationFact,
-  RuntimeOperationUnavailability,
+  PlatformRuntimeHost,
+  PlatformRuntimeOperations,
+} from '@agent-device/contracts/platform-runtime-operations';
+import {
+  type RuntimeOperationFact,
+  type RuntimeOperationUnavailability,
+  PLATFORM_RUNTIME_REASONS,
 } from '@agent-device/contracts/platform-runtime';
 import {
   isHandheldAppleSimulator,
@@ -20,33 +39,36 @@ const available = Object.freeze({ available: true } as const);
 
 const clipboardKindUnavailable = Object.freeze({
   available: false,
-  reason: 'unsupported-device-kind',
+  reason: PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
   hint: 'clipboard is supported on Apple simulators and the macOS host.',
 } as const);
 const settingsKindUnavailable = Object.freeze({
   available: false,
-  reason: 'unsupported-device-kind',
-  hint: 'settings is supported on Apple simulators and the macOS host.',
+  reason: PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
+  hint: 'Use an Apple simulator, the macOS host or a USB-connected iPhone for supported settings.',
 } as const);
 const settingsLeafUnavailable = Object.freeze({
   available: false,
-  reason: 'unsupported-platform-leaf',
+  reason: PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
   hint: 'settings is supported on Apple simulators and the macOS host, not on physical devices of this OS.',
 } as const);
 const settingUnavailable = Object.freeze({
   available: false,
-  reason: 'unsupported-platform-leaf',
+  reason: PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
   hint: 'Run `agent-device settings --help` for the settings each target serves.',
 } as const);
 const macOsSettingUnavailable = Object.freeze({
   available: false,
-  reason: 'unsupported-platform-leaf',
+  reason: PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
   hint: 'The macOS host supports settings appearance and settings permission <grant|reset> <accessibility|screen-recording|input-monitoring>.',
 } as const);
-/** Content size and BiometricKit_Sim notifications answer only on iPhone and iPad simulators. */
+/**
+ * Content size and BiometricKit_Sim notifications answer only on iPhone and iPad simulators. The
+ * locale and time zone writes are admitted there too, and nowhere else in the Apple family.
+ */
 const handheldSimulatorUnavailable = Object.freeze({
   available: false,
-  reason: 'unsupported-platform-leaf',
+  reason: PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
   hint: 'Select a booted iPhone or iPad simulator: this setting runs only there.',
 } as const);
 /**
@@ -57,7 +79,7 @@ const handheldSimulatorUnavailable = Object.freeze({
  */
 const clipboardLeafUnavailable = Object.freeze({
   available: false,
-  reason: 'unsupported-platform-leaf',
+  reason: PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
   hint: 'clipboard is supported on Apple simulators and the macOS host, not on physical devices of this OS.',
 } as const);
 
@@ -89,7 +111,7 @@ function appleHostOrSimulatorFact(
  */
 const appDeviceHostStateUnavailable = Object.freeze({
   available: false,
-  reason: 'unsupported-device-scope',
+  reason: PLATFORM_RUNTIME_REASONS.unsupportedDeviceScope.reason,
   hint: 'This session holds one app of the Mac. Use a --surface desktop session for the clipboard and host settings.',
 } as const);
 
@@ -100,18 +122,18 @@ function appleClipboardFact(device: DeviceInfo): RuntimeOperationFact {
 
 const appEventKindUnavailable = Object.freeze({
   available: false,
-  reason: 'unsupported-device-kind',
+  reason: PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
   hint: 'trigger-app-event is supported on Apple simulators and physical devices.',
 } as const);
 
 const alertKindUnavailable = Object.freeze({
   available: false,
-  reason: 'unsupported-device-kind',
+  reason: PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
   hint: 'alert is supported on Apple simulators and physical devices.',
 } as const);
 const alertLeafUnavailable = Object.freeze({
   available: false,
-  reason: 'unsupported-platform-leaf',
+  reason: PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
   hint: 'alert is supported on Apple simulators, the macOS host, and physical iOS devices.',
 } as const);
 
@@ -148,6 +170,27 @@ function appleClipboardFamilyUnavailable(device: DeviceInfo): RuntimeOperationUn
 }
 
 function appleSettingsFacts(device: DeviceInfo) {
+  if (
+    !device.hostApp &&
+    !isMacOs(device) &&
+    device.target !== 'desktop' &&
+    device.kind === 'device' &&
+    resolveDeviceAppleOs(device) === 'ios'
+  ) {
+    const target =
+      device.iosPhysicalDeviceBackend === 'xctest'
+        ? ({
+            available: false,
+            reason: PLATFORM_RUNTIME_REASONS.unsupportedDeviceBackend.reason,
+            hint: 'Connect the iPhone through Xcode (CoreDevice) to change Wi-Fi or Airplane Mode.',
+          } as const)
+        : available;
+    return settingsRuntimeOperationFacts({
+      target,
+      unsupported: settingUnavailable,
+      write: { wifi: available, airplane: available },
+    });
+  }
   const target = device.hostApp
     ? appDeviceHostStateUnavailable
     : appleHostOrSimulatorFact(device, settingsKindUnavailable, settingsLeafUnavailable);
@@ -174,6 +217,8 @@ function appleSettingsFacts(device: DeviceInfo) {
       'reset-keychain': available,
       permission: available,
       'text-size': handheld,
+      timezone: handheld,
+      locale: handheld,
       faceid: handheld,
       touchid: handheld,
     } satisfies Record<AppleSimulatorSetting, RuntimeOperationFact>,
@@ -199,6 +244,15 @@ export function appleSystemFacts(device: DeviceInfo) {
   });
 }
 
+/** The rows of the families {@link appleSystemFacts} declares, in catalog order. */
+const APPLE_SYSTEM_INTERACTOR_OPERATIONS: readonly InteractorOperationDefinition<PlatformRuntimeOperations>[] =
+  [
+    ...CLIPBOARD_INTERACTOR_OPERATIONS,
+    ...APP_EVENT_INTERACTOR_OPERATIONS,
+    ...SETTINGS_INTERACTOR_OPERATIONS,
+    ...ALERT_INTERACTOR_OPERATIONS,
+  ];
+
 /** Binds whichever system operations {@link appleSystemFacts} admitted. */
 export function createAppleSystemOperations(params: {
   host: Pick<PlatformRuntimeHost, 'localInteractors'>;
@@ -207,6 +261,7 @@ export function createAppleSystemOperations(params: {
 }) {
   const { host, device, signal } = params;
   return bindAdmittedLocalInteractorOperations({
+    operations: APPLE_SYSTEM_INTERACTOR_OPERATIONS,
     device,
     signal,
     resolveInteractor: host.localInteractors.resolve,

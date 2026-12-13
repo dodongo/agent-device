@@ -1,10 +1,14 @@
 import type { DaemonConnection, EnsureDaemonOptions } from '@agent-device/contracts/client';
-import type { DaemonPaths } from '@agent-device/daemon-contracts/daemon-resolution';
+import {
+  assertDpCoordinatesCapability,
+  assertLeaseAdmissionCapability,
+  type DaemonPaths,
+} from '@agent-device/daemon-contracts/daemon-resolution';
 import type { DaemonStopIdentity } from '@agent-device/daemon-contracts/daemon-registration';
 import type { DaemonStopResult } from '@agent-device/daemon-contracts/daemon-stop';
 import { AppError } from '@agent-device/kernel/errors';
 import type { EnvMap, HostEnvironment } from '@agent-device/kernel/source-value';
-import { captureHostEnvironment } from '@agent-device/host-kit/process';
+import { captureHostEnvironment } from '@agent-device/host-kit/environment';
 import {
   createRequestId,
   emitDiagnostic,
@@ -20,9 +24,13 @@ import {
 } from '@agent-device/remote/daemon-artifacts';
 import type { DaemonClientSettings, EnsuredDaemon } from './daemon-client-lifecycle.ts';
 import type { EnsuringTransportOptions } from './daemon-client-ensuring.ts';
-import { createRequestGuard, sendRequest as sendDaemonRequest } from './daemon-client-transport.ts';
+import {
+  createRequestGuard,
+  readRemoteDaemonHealth,
+  sendRequest as sendDaemonRequest,
+} from './daemon-client-transport.ts';
 import { isRemoteDaemon, readRegisteredDaemon, type DaemonInfo } from './daemon-client-metadata.ts';
-import type { LocalDaemonCodeIdentity } from './daemon-launch-spec.ts';
+import type { DaemonCodeIdentity } from '@agent-device/host-kit/code-identity';
 import type {
   ProxyUpstreamDaemon,
   ProxyUpstreamDaemonOptions,
@@ -31,11 +39,13 @@ import type {
   DaemonRequest,
   DaemonResponse,
   DaemonTransportOptions,
+  DaemonTransport,
 } from './daemon-client-request.ts';
 import { leaseScopeFromRequest } from '@agent-device/contracts/lease-scope';
 
-export type { DaemonRequest, DaemonResponse };
+export type { DaemonRequest, DaemonResponse, DaemonTransport };
 export { readRegisteredDaemon };
+export { formatDaemonTakeoverNotice } from './daemon-client-metadata.ts';
 
 /** The released default: a process-level client, which reads the process's own host. */
 export async function sendToDaemon(
@@ -60,17 +70,31 @@ export function createDaemonTransport(host: HostEnvironment) {
 export function resolveRunTransport(
   deps: {
     sendToDaemon: typeof sendToDaemon;
-    transportForHost?: (host: HostEnvironment) => typeof sendToDaemon;
+    transportForHost?: (
+      host: HostEnvironment,
+      admit?: EnsuringTransportOptions['admit'],
+    ) => typeof sendToDaemon;
   },
   host: HostEnvironment,
+  admit?: EnsuringTransportOptions['admit'],
 ): typeof sendToDaemon {
-  return deps.transportForHost?.(host) ?? deps.sendToDaemon;
+  if (!admit) return deps.transportForHost?.(host) ?? deps.sendToDaemon;
+  if (deps.transportForHost) return deps.transportForHost(host, admit);
+  return async (req, context) => {
+    await admit(async () => {}, 'startup', req);
+    const { dispatchDaemonRequest } = await import('./daemon-client-request.ts');
+    return await dispatchDaemonRequest(
+      (send) => admit(send, 'dispatch', req),
+      () => deps.sendToDaemon(req, context),
+    );
+  };
 }
 
 async function sendToDaemonOnHost(
   req: Omit<DaemonRequest, 'token'>,
   options: DaemonTransportOptions,
   host: HostEnvironment,
+  ownOneShot = false,
 ): Promise<DaemonResponse> {
   const { resolveClientSettings, resolveTimeoutRecovery, attachSessionAddressHints } =
     await import('./daemon-client-lifecycle.ts');
@@ -89,8 +113,9 @@ async function sendToDaemonOnHost(
     requestWithoutAuthFlag,
     options.authToken ?? flagAuthToken,
     host,
-    options.daemonLifecycle,
     options.daemonBinding,
+    ownOneShot,
+    options.leaseCheckedByAdmission,
   );
   const requestTimeoutMs = resolveCommandRequestTimeoutMs(
     resolveCommandTimeoutPolicy(requestWithoutAuthFlag.command),
@@ -106,12 +131,11 @@ async function sendToDaemonOnHost(
       // A remote `/health` gate sends nothing until it opens, so it may wait out an outage for as
       // long as this command's own budget.
       async () =>
-        await connectToDaemon(
-          settings,
-          requestTimeoutMs === undefined
-            ? undefined
-            : { budgetMs: requestTimeoutMs, signal: options.signal },
-        ),
+        await connectToDaemon(settings, {
+          budgetMs: requestTimeoutMs,
+          signal: requestTimeoutMs === undefined ? undefined : options.signal,
+          dispatch: options.dispatch,
+        }),
       {
         requestId,
         session: req.session,
@@ -119,14 +143,10 @@ async function sendToDaemonOnHost(
     );
   });
   const info = daemon.info;
-  const preparedRemoteRequest = await cancellation.guard(
-    async () =>
-      await protectArtifactUploadWithLeaseBeats(
-        info,
-        settings,
-        requestWithoutAuthFlag,
-        options.signal,
-      ),
+  // Read from the `/health` gate this request already passed, so the check adds no round trip.
+  if (options.leaseCheckedByAdmission) assertLeaseAdmissionCapability(info.capabilities);
+  const preparedRemoteRequest = await cancellation.guard(() =>
+    protectArtifactUploadWithLeaseBeats(info, settings, requestWithoutAuthFlag, options),
   );
   writeInstallInProgressNotice(requestWithoutAuthFlag.command, host.env);
 
@@ -153,6 +173,8 @@ async function sendToDaemonOnHost(
     daemon,
     settings,
     async () => {
+      // Inside the cleanup-managed send, so a one-shot daemon still retires when this refuses.
+      if (req.meta?.coordinateUnit === 'dp') assertDpCoordinatesCapability(info.capabilities);
       const response = await withDiagnosticTimer(
         'daemon_request',
         async () => {
@@ -168,6 +190,9 @@ async function sendToDaemonOnHost(
                 onProgress: options.onProgress,
                 signal: options.signal,
                 timeoutRecovery: resolveTimeoutRecovery(settings),
+                ...(options.leaseCheckedByAdmission ? { leaseCheckedByAdmission: true } : {}),
+                dispatch: options.dispatch,
+                skipRemoteDiagnostics: options.skipRemoteDiagnostics,
               },
             );
           if (!info.baseUrl || !request.meta?.clientArtifactPaths?.savedScript)
@@ -194,7 +219,16 @@ export function createEnsuredDaemonTransport(
   let ensured: Promise<typeof sendToDaemon> | undefined;
   return async (req, context) => {
     ensured ??= import('./daemon-client-ensuring.ts').then(({ withEnsuredDaemon }) =>
-      withEnsuredDaemon(options.host ? createDaemonTransport(options.host) : sendToDaemon, options),
+      withEnsuredDaemon(
+        async (request, context) =>
+          await sendToDaemonOnHost(
+            request,
+            context ?? {},
+            options.host ?? captureHostEnvironment(process),
+            true,
+          ),
+        options,
+      ),
     );
     return await (
       await ensured
@@ -246,14 +280,19 @@ async function readLocalProviderCredentialFingerprint(
   );
 }
 
-// A developer dir is a path on the client's host, so only a local daemon can use it.
+// A developer dir is a path on the client's host, so only a local daemon can use it. The macOS app
+// backend says which backend this shell expects of the daemon on its own host; a remote daemon runs
+// its host's. A blank backend is unset: the caller takes the daemon's.
 function buildLocalHostEnvMeta(
   info: DaemonInfo,
   env: Readonly<EnvMap>,
-): Pick<NonNullable<DaemonRequest['meta']>, 'developerDir'> {
-  const developerDir = env.DEVELOPER_DIR;
-  if (isRemoteDaemon(info)) return { developerDir: undefined };
-  return developerDir !== undefined ? { developerDir } : {};
+): Pick<NonNullable<DaemonRequest['meta']>, 'developerDir' | 'macOsAppBackend'> {
+  if (isRemoteDaemon(info)) return { developerDir: undefined, macOsAppBackend: undefined };
+  const { DEVELOPER_DIR: developerDir, AGENT_DEVICE_MACOS_APP_BACKEND: macOsAppBackend } = env;
+  return {
+    ...(developerDir !== undefined ? { developerDir } : {}),
+    ...(macOsAppBackend?.trim() ? { macOsAppBackend } : {}),
+  };
 }
 
 function buildTransportRequestMeta(
@@ -387,29 +426,41 @@ async function protectArtifactUploadWithLeaseBeats(
   info: DaemonInfo,
   settings: DaemonClientSettings,
   request: Omit<DaemonRequest, 'token'>,
-  callerSignal: AbortSignal | undefined,
+  { dispatch, onProgress, signal: callerSignal }: DaemonTransportOptions,
 ): Promise<PreparedRemoteRequest> {
   const leaseScope = leaseScopeFromRequest(request);
-  if (!isRemoteDaemon(info) || !leaseScope.leaseId) {
+  const endpoint = dispatch
+    ? {
+        ...info,
+        uploadHandoff: async <T>(start: () => Promise<T>) => {
+          const { dispatchDaemonRequest } = await import('./daemon-client-request.ts');
+          return await dispatchDaemonRequest(dispatch, start);
+        },
+      }
+    : info;
+  // A checked request uploads nothing (`remoteCheckedRpc`), so it has no phase for a beat to cover.
+  if (!isRemoteDaemon(info) || !leaseScope.leaseId || settings.remoteCheckedRpc) {
     return await prepareRemoteRequestArtifacts(
       request,
-      info,
+      endpoint,
       callerSignal ?? new AbortController().signal,
       settings.host,
+      onProgress,
     );
   }
   const { buildUploadLeaseHeartbeat, runProtectedLeaseWork } =
     await import('./daemon-client-lease-beat.ts');
   return await runProtectedLeaseWork({
-    heartbeat: buildUploadLeaseHeartbeat(info, settings, request),
+    heartbeat: buildUploadLeaseHeartbeat(info, settings, request, dispatch),
     // The upload stops for either owner of its signal: the lease beat finding the lease gone, or
     // the caller aborting this one call.
     task: (leaseSignal) =>
       prepareRemoteRequestArtifacts(
         request,
-        info,
+        endpoint,
         callerSignal ? AbortSignal.any([leaseSignal, callerSignal]) : leaseSignal,
         settings.host,
+        onProgress,
       ),
     callerSignal,
   });
@@ -449,12 +500,51 @@ export async function stopRecordedDaemon(
  * What this tree would launch a daemon from. The package entry loads the transport closure;
  * this helper loads the launch identity implementation on first call.
  */
-export async function resolveLocalDaemonCodeIdentity(): Promise<LocalDaemonCodeIdentity> {
+export async function resolveLocalDaemonCodeIdentity(): Promise<DaemonCodeIdentity> {
   const { resolveLocalDaemonCodeIdentity: resolve } = await import('./daemon-launch-spec.ts');
   return await resolve();
 }
 
-/** The managed local HTTP daemon `agent-device proxy` forwards to, started if none is usable. */
+/**
+ * Refuses `daemonRpc: checked` unless the remote endpoint advertises the `checked-rpc` capability in
+ * `/health`, and, when it is a proxy, so does the daemon behind it. The probe goes through the same
+ * base URL and trust validation as every remote request. It resolves to the fingerprint of the exact
+ * target a checked call will reach, which is all `connect` records. No error it raises names the
+ * endpoint.
+ */
+export async function assertRemoteServesCheckedRpc(
+  flags: Pick<DaemonRequest['flags'] & object, 'daemonBaseUrl'> & { daemonAuthToken?: string },
+  host: HostEnvironment,
+): Promise<string> {
+  const [lifecycle, checked] = await Promise.all([
+    import('./daemon-client-lifecycle.ts'),
+    import('./daemon-client-checked-rpc.ts'),
+  ]);
+  try {
+    const settings = lifecycle.resolveClientSettings(
+      {
+        session: 'default',
+        command: 'connect',
+        positionals: [],
+        flags: { daemonBaseUrl: flags.daemonBaseUrl },
+      },
+      flags.daemonAuthToken,
+      host,
+    );
+    if (!settings.remoteBaseUrl) throw checked.checkedRpcWithoutEndpointError();
+    const info: DaemonInfo = {
+      token: settings.remoteAuthToken ?? '',
+      pid: 0,
+      baseUrl: settings.remoteBaseUrl,
+    };
+    checked.assertHealthServesCheckedRpc(await readRemoteDaemonHealth(info));
+    return lifecycle.checkedRpcTargetFingerprint(settings.remoteBaseUrl);
+  } catch (error) {
+    throw checked.withoutEndpoint(error);
+  }
+}
+
+/** The local HTTP daemon `agent-device proxy` forwards to, started if none is usable. */
 export async function ensureProxyUpstreamDaemon(
   options: ProxyUpstreamDaemonOptions,
 ): Promise<ProxyUpstreamDaemon> {

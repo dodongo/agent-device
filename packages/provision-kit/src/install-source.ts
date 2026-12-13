@@ -1,10 +1,14 @@
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { LocalInstallSource } from '@agent-device/kernel/contracts';
-import { AppError, createRequestCanceledError } from '@agent-device/kernel/errors';
+import type { DaemonInstallSource } from '@agent-device/kernel/contracts';
+import {
+  AppError,
+  createRequestCanceledError,
+  type ReasonTable,
+} from '@agent-device/kernel/errors';
 import { ArchiveBudget } from '@agent-device/host-kit/archive';
-import { expandUserHomePath } from '@agent-device/host-kit/file';
+import { expandUserHomePath } from '@agent-device/host-kit/path-resolution';
 
 import { resolveInstallableCandidate } from './install-source-archive.ts';
 import {
@@ -12,10 +16,10 @@ import {
   noteInstallArtifactArchiveDepth,
 } from './install-artifact-archive-context.ts';
 import { approveDownloadSourceUrl } from './install-source-network.ts';
-import { downloadInstallSource, invalidSourceUrlError } from './install-source-download.ts';
+import { downloadInstallSource } from './install-source-download.ts';
 
 export type MaterializeInstallableOptions = {
-  source: LocalInstallSource;
+  source: DaemonInstallSource;
   isInstallablePath: (
     candidatePath: string,
     stat: { isFile(): boolean; isDirectory(): boolean },
@@ -57,7 +61,11 @@ export const ARCHIVE_EXTENSIONS = Object.freeze([...INTERNAL_ARCHIVE_EXTENSIONS]
  */
 export const SOURCE_MATERIALIZATION_AGGREGATE_TIMEOUT_MS = 600_000;
 
-const SOURCE_MATERIALIZATION_DEADLINE_REASON = 'source_materialization_deadline_exceeded';
+/** Why a standalone source-materialization call gives up. */
+const INSTALL_SOURCE_REASONS = {
+  // The aggregate or handed-down materialization budget ran out before the source was ready.
+  materializationDeadline: { reason: 'source_materialization_deadline_exceeded' },
+} as const satisfies ReasonTable<'install-from-source'>;
 
 /** The error of an expired materialization deadline, labeled with the timeout actually armed. */
 function sourceMaterializationDeadlineError(timeoutMs: number, cause?: unknown): AppError {
@@ -65,7 +73,7 @@ function sourceMaterializationDeadlineError(timeoutMs: number, cause?: unknown):
     'COMMAND_FAILED',
     `App source materialization timed out after ${timeoutMs}ms`,
     {
-      reason: SOURCE_MATERIALIZATION_DEADLINE_REASON,
+      reason: INSTALL_SOURCE_REASONS.materializationDeadline.reason,
       transferPhase: 'materialization',
       timeoutMs,
     },
@@ -183,7 +191,7 @@ function expandSourcePath(inputPath: string, env: NodeJS.ProcessEnv): string {
 }
 
 async function materializeLocalSource(
-  source: LocalInstallSource,
+  source: DaemonInstallSource,
   options: {
     signal: AbortSignal;
     environment: NodeJS.ProcessEnv;
@@ -229,40 +237,6 @@ async function classifyMaterializationError(
 
 export async function validateDownloadSourceUrl(parsedUrl: URL): Promise<void> {
   await approveDownloadSourceUrl(parsedUrl);
-}
-
-/**
- * @deprecated agent-device does not gate install sources on this check: URL sources from any
- * public host may point at an installable or an archive containing one. This only classifies
- * whether a URL names a GitHub Actions or EAS artifact, which says nothing about who built it.
- */
-export function isTrustedInstallSourceUrl(sourceUrl: string | URL): boolean {
-  const parsed = sourceUrl instanceof URL ? sourceUrl : URL.parse(sourceUrl);
-  if (!parsed) throw invalidSourceUrlError();
-  const hostname = parsed.hostname.toLowerCase();
-  if (!hostname) return false;
-  const pathname = parsed.pathname;
-  return (
-    isTrustedGithubActionsArtifactUrl(hostname, pathname) ||
-    isTrustedEasArtifactUrl(hostname, pathname)
-  );
-}
-
-function isTrustedGithubActionsArtifactUrl(hostname: string, pathname: string): boolean {
-  if (hostname === 'api.github.com') {
-    return /^\/repos\/[^/]+\/[^/]+\/actions\/artifacts\/\d+\/zip$/i.test(pathname);
-  }
-  if (hostname !== 'github.com') return false;
-  return /^\/[^/]+\/[^/]+\/(?:actions\/runs\/\d+\/artifacts\/\d+|suites\/\d+\/artifacts\/\d+)$/i.test(
-    pathname,
-  );
-}
-
-function isTrustedEasArtifactUrl(hostname: string, pathname: string): boolean {
-  if (hostname !== 'expo.dev' && !hostname.endsWith('.expo.dev')) {
-    return false;
-  }
-  return /^\/(?:artifacts\/eas\/|accounts\/[^/]+\/projects\/[^/]+\/builds\/)/i.test(pathname);
 }
 
 async function runCleanupTasks(tasks: Array<() => Promise<void>>): Promise<void> {

@@ -1,7 +1,23 @@
+import type { EnvMap } from '@agent-device/kernel/source-value';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { AppError, type DispatchDisclosure } from '@agent-device/kernel/errors';
+import type { DiagnosticEventInput } from '@agent-device/contracts/host-diagnostics';
+import { AppError, type DispatchDisclosure, type ReasonTable } from '@agent-device/kernel/errors';
+import { readBoundedResponseText, refuseRedirect } from '@agent-device/host-kit/response-body';
 import { agentDeviceRequestHeaders } from './request-headers.ts';
+import { admitCredentialDestination } from '@agent-device/host-kit/credential-admission';
 import { basicAuthHeader, trimLeadingSlash, withTrailingSlash } from './webdriver-utils.ts';
+
+/** Why a WebDriver request failed at the transport. */
+const WEBDRIVER_TRANSPORT_REASONS = {
+  // The transport stopped waiting on a WebDriver request the driver may still be carrying out.
+  requestTimeout: { reason: 'webdriver_request_timeout' },
+  // The request never reached the driver: the connection was refused or the host is unreachable.
+  connectRefused: { reason: 'webdriver_connect_refused' },
+  // The connection to the driver failed after the request may have reached it.
+  requestInterrupted: { reason: 'webdriver_request_interrupted' },
+  // The driver answered that it does not implement the route.
+  routeUnsupported: { reason: 'webdriver_route_unsupported' },
+} as const satisfies ReasonTable<'webdriver provider'>;
 
 export type WebDriverAuth = {
   username: string;
@@ -21,12 +37,12 @@ export type WebDriverRequestPolicy = {
   sessionCreateTimeoutMs?: number;
 };
 
-/** Machine-readable `details.reason` of a request the transport gave up waiting on. */
-const WEBDRIVER_REQUEST_TIMEOUT_REASON = 'webdriver_request_timeout';
-
 /** A request the transport stopped waiting on; the server may still complete it. */
 export function isWebDriverRequestTimeout(error: unknown): error is AppError {
-  return error instanceof AppError && error.details?.reason === WEBDRIVER_REQUEST_TIMEOUT_REASON;
+  return (
+    error instanceof AppError &&
+    error.details?.reason === WEBDRIVER_TRANSPORT_REASONS.requestTimeout.reason
+  );
 }
 
 /**
@@ -37,15 +53,6 @@ export function isWebDriverRequestTimeout(error: unknown): error is AppError {
 function dispatchDisclosure(dispatched: DispatchDisclosure): { dispatched: DispatchDisclosure } {
   return { dispatched };
 }
-
-/** Machine-readable `details.reason` of a request that never reached the driver. */
-const WEBDRIVER_CONNECT_REFUSED_REASON = 'webdriver_connect_refused';
-
-/**
- * Machine-readable `details.reason` of a request whose connection failed after it may have
- * reached the driver: a socket reset, or a response body cut off after the status line.
- */
-const WEBDRIVER_REQUEST_INTERRUPTED_REASON = 'webdriver_request_interrupted';
 
 /**
  * Socket error codes that prove the connection was never established, so no byte of the request
@@ -65,7 +72,10 @@ const ERROR_CAUSE_DEPTH_LIMIT = 4;
 
 /** A request whose connection failed before it was established (refused or unreachable host). */
 export function isWebDriverConnectRefused(error: unknown): error is AppError {
-  return error instanceof AppError && error.details?.reason === WEBDRIVER_CONNECT_REFUSED_REASON;
+  return (
+    error instanceof AppError &&
+    error.details?.reason === WEBDRIVER_TRANSPORT_REASONS.connectRefused.reason
+  );
 }
 
 export type WebDriverRequestOverrides = {
@@ -84,13 +94,17 @@ export type WebDriverRequestOverrides = {
   timeoutMs?: number;
   /** Request-bound cancellation supplied by a runtime binding. */
   signal?: AbortSignal;
+  /** Byte budget for a successful answer; an unsuccessful answer always gets the text budget. */
+  responseLimitBytes?: number;
 };
 
 export type WebDriverTransportOptions = {
   clientVersion: string;
+  env: Readonly<EnvMap>;
   endpoint: string | URL;
   auth?: WebDriverAuth;
   headers?: Record<string, string>;
+  diagnostics?: Readonly<{ emit(event: DiagnosticEventInput): void }>;
   /** Session creation is the client's phase; the transport sees only per-request policy. */
   requestPolicy?: Omit<WebDriverRequestPolicy, 'sessionCreateTimeoutMs'>;
 };
@@ -104,6 +118,7 @@ type ResolvedWebDriverRequestOverrides = {
   timeoutMs: number;
   retryAttempts: number;
   signal?: AbortSignal;
+  responseLimitBytes?: number;
 };
 
 type ResolvedWebDriverRequestPolicy = Required<
@@ -131,10 +146,15 @@ export type WebDriverAnswer = { status: number; value: unknown };
 /** Focused HTTP/retry policy for one WebDriver endpoint; session semantics stay in WebDriverClient. */
 export class WebDriverTransport {
   private readonly endpoint: URL;
+  private readonly credentialed: boolean;
   private readonly headers: Record<string, string>;
   private readonly requestPolicy: ResolvedWebDriverRequestPolicy;
+  private readonly diagnostics: WebDriverTransportOptions['diagnostics'];
 
   constructor(options: WebDriverTransportOptions) {
+    this.diagnostics = options.diagnostics;
+    this.credentialed = options.auth !== undefined;
+    if (options.auth) admitCredentialDestination(String(options.endpoint), options.env);
     this.endpoint = withTrailingSlash(new URL(options.endpoint));
     this.headers = {
       ...agentDeviceRequestHeaders(options.clientVersion),
@@ -170,6 +190,7 @@ export class WebDriverTransport {
         overrides?.retryAttempts ?? (idempotent ? this.requestPolicy.retryAttempts : 0),
       timeoutMs: overrides?.timeoutMs ?? this.requestPolicy.timeoutMs,
       signal: overrides?.signal,
+      responseLimitBytes: overrides?.responseLimitBytes,
     });
   }
 
@@ -182,7 +203,7 @@ export class WebDriverTransport {
     let lastError: unknown;
     for (let attempt = 0; attempt <= overrides.retryAttempts; attempt += 1) {
       try {
-        return await this.requestOnce(method, path, body, overrides.timeoutMs, overrides.signal);
+        return await this.requestOnce(method, path, body, overrides);
       } catch (error) {
         lastError = error;
         if (
@@ -200,16 +221,9 @@ export class WebDriverTransport {
     method: string,
     path: string,
     body: unknown,
-    timeoutMs: number,
-    requestSignal?: AbortSignal,
+    overrides: ResolvedWebDriverRequestOverrides,
   ): Promise<WebDriverAnswer> {
-    const { ok, status, text } = await this.fetchWebDriver(
-      method,
-      path,
-      body,
-      timeoutMs,
-      requestSignal,
-    );
+    const { ok, status, text } = await this.fetchWebDriver(method, path, body, overrides);
     if (ok)
       return { status, value: readWebDriverValue(text ? parseJsonResponse(text, status) : {}) };
     const parsed = text ? parseJsonBody(text) : { json: {} };
@@ -217,7 +231,7 @@ export class WebDriverTransport {
     const payload = parsed.json;
     const error = webdriverError(status, payload);
     if (isWebDriverRouteUnsupported(error)) {
-      emitWebDriverDiagnostic(WEBDRIVER_ROUTE_UNSUPPORTED_REASON, {
+      this.emitDiagnostic(WEBDRIVER_TRANSPORT_REASONS.routeUnsupported.reason, {
         method,
         path,
         status,
@@ -227,12 +241,15 @@ export class WebDriverTransport {
     throw error;
   }
 
+  emitDiagnostic(phase: string, data: Record<string, unknown>): void {
+    this.diagnostics?.emit({ level: 'debug', phase, data });
+  }
+
   private async fetchWebDriver(
     method: string,
     path: string,
     body: unknown,
-    timeoutMs: number,
-    requestSignal?: AbortSignal,
+    { timeoutMs, signal: requestSignal, responseLimitBytes }: ResolvedWebDriverRequestOverrides,
   ): Promise<Pick<Response, 'ok' | 'status'> & { text: string }> {
     const url = new URL(trimLeadingSlash(path), this.endpoint);
     const payload = body === undefined && method === 'POST' ? EMPTY_POST_BODY : body;
@@ -243,6 +260,7 @@ export class WebDriverTransport {
     try {
       response = await fetch(url, {
         method,
+        redirect: this.credentialed ? 'manual' : 'follow',
         headers: {
           Accept: 'application/json',
           ...(payload === undefined ? {} : { 'Content-Type': 'application/json' }),
@@ -255,8 +273,14 @@ export class WebDriverTransport {
       throw classifyWebDriverFetchFailure(error, failure, 'request');
     }
     try {
-      return { ok: response.ok, status: response.status, text: await response.text() };
+      if (this.credentialed) await refuseRedirect(response);
+      return {
+        ok: response.ok,
+        status: response.status,
+        text: await readBoundedResponseText(response, response.ok ? responseLimitBytes : undefined),
+      };
     } catch (error) {
+      if (error instanceof AppError) throw error;
       throw classifyWebDriverFetchFailure(error, failure, 'response');
     }
   }
@@ -398,9 +422,6 @@ function nonJsonAnswerError(status: number, text: string): AppError {
   });
 }
 
-/** Machine-readable `details.reason` of a driver answer that it does not implement the route. */
-const WEBDRIVER_ROUTE_UNSUPPORTED_REASON = 'webdriver_route_unsupported';
-
 /**
  * The driver answered with the W3C `invalid session id` error: the session it was asked about does
  * not exist (never did, was deleted, or timed out on the driver).
@@ -418,10 +439,13 @@ export function isWebDriverInvalidSession(error: unknown): error is AppError {
  * the route. A command that tried every route it has and was refused by each carries the same.
  */
 export function unsupportedRouteRefusal(): {
-  reason: typeof WEBDRIVER_ROUTE_UNSUPPORTED_REASON;
+  reason: typeof WEBDRIVER_TRANSPORT_REASONS.routeUnsupported.reason;
   dispatched: DispatchDisclosure;
 } {
-  return { reason: WEBDRIVER_ROUTE_UNSUPPORTED_REASON, ...dispatchDisclosure('no') };
+  return {
+    reason: WEBDRIVER_TRANSPORT_REASONS.routeUnsupported.reason,
+    ...dispatchDisclosure('no'),
+  };
 }
 
 /** W3C `error` codes a driver answers with when it does not implement the route. */
@@ -457,22 +481,15 @@ function w3cErrorCode(payload: unknown): string | undefined {
 }
 
 /**
- * Records a debug event in the request diagnostics. The emitter loads on demand because the
- * events are rare and the transport sits in the provider's eager import closure.
- */
-export function emitWebDriverDiagnostic(phase: string, data: Record<string, unknown>): void {
-  void import('@agent-device/host-kit/diagnostics')
-    .then(({ emitDiagnostic }) => emitDiagnostic({ level: 'debug', phase, data }))
-    .catch(() => undefined);
-}
-
-/**
  * The driver answered that it does not implement the route, so nothing was dispatched and a
  * sibling route for the same action may be tried. A timeout or 5xx is not this answer: the first
  * route may already have acted.
  */
 export function isWebDriverRouteUnsupported(error: unknown): error is AppError {
-  return error instanceof AppError && error.details?.reason === WEBDRIVER_ROUTE_UNSUPPORTED_REASON;
+  return (
+    error instanceof AppError &&
+    error.details?.reason === WEBDRIVER_TRANSPORT_REASONS.routeUnsupported.reason
+  );
 }
 
 function webdriverTimeoutError(
@@ -485,7 +502,7 @@ function webdriverTimeoutError(
     'COMMAND_FAILED',
     `WebDriver ${method} ${path} timed out after ${timeoutMs}ms.`,
     {
-      reason: WEBDRIVER_REQUEST_TIMEOUT_REASON,
+      reason: WEBDRIVER_TRANSPORT_REASONS.requestTimeout.reason,
       method,
       path,
       timeoutMs,
@@ -501,7 +518,7 @@ function webdriverConnectRefusedError(method: string, path: string, cause: unkno
     'COMMAND_FAILED',
     `WebDriver ${method} ${path} could not reach the driver.`,
     {
-      reason: WEBDRIVER_CONNECT_REFUSED_REASON,
+      reason: WEBDRIVER_TRANSPORT_REASONS.connectRefused.reason,
       method,
       path,
       ...dispatchDisclosure('no'),
@@ -515,7 +532,7 @@ function webdriverRequestInterruptedError(method: string, path: string, cause: u
     'COMMAND_FAILED',
     `WebDriver ${method} ${path} lost its connection to the driver.`,
     {
-      reason: WEBDRIVER_REQUEST_INTERRUPTED_REASON,
+      reason: WEBDRIVER_TRANSPORT_REASONS.requestInterrupted.reason,
       method,
       path,
       ...dispatchDisclosure('unknown'),
@@ -527,7 +544,10 @@ function webdriverRequestInterruptedError(method: string, path: string, cause: u
 function isRetriableWebDriverError(error: unknown): boolean {
   if (isWebDriverRequestTimeout(error)) return true;
   if (isWebDriverConnectRefused(error)) return true;
-  if (error instanceof AppError && error.details?.reason === WEBDRIVER_REQUEST_INTERRUPTED_REASON) {
+  if (
+    error instanceof AppError &&
+    error.details?.reason === WEBDRIVER_TRANSPORT_REASONS.requestInterrupted.reason
+  ) {
     return true;
   }
   if (error instanceof AppError) {

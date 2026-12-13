@@ -20,6 +20,7 @@ import { resetAndroidSnapshotHelperInstallCache } from '@agent-device/platform-a
 import { validPng } from './assertions.ts';
 import { PROVIDER_SCENARIO_ANDROID } from './fixtures.ts';
 import {
+  androidImeBroadcastAckResult,
   androidImeLifecycleAdbResult,
   createAndroidProviderShellState,
   type AndroidProviderShellState,
@@ -304,6 +305,9 @@ function androidDeviceAvailabilityAdbResult(
   if (key === 'shell getprop sys.boot_completed') {
     return { stdout: '1\n', stderr: '', exitCode: 0 };
   }
+  if (key === 'get-state') {
+    return { stdout: '', stderr: 'adb: no devices/emulators found', exitCode: 1 };
+  }
   if (key === 'emu kill') {
     return { stdout: '', stderr: '', exitCode: 0 };
   }
@@ -397,7 +401,10 @@ function androidAppMutationAdbResult(args: readonly string[]): AndroidAdbResult 
     args.includes('-a') &&
     args.includes('-p')
   ) {
-    return { stdout: 'Broadcast completed: result=0\n', stderr: '', exitCode: 0 };
+    // The test IME helper answers with the v2 ordered acknowledgement; any other broadcast keeps
+    // the old result=0 (no receiver answered).
+    const imeAck = androidImeBroadcastAckResult(args);
+    return imeAck ?? { stdout: 'Broadcast completed: result=0\n', stderr: '', exitCode: 0 };
   }
   return undefined;
 }
@@ -612,8 +619,25 @@ function androidPackageAdbResult(
     androidPackageDumpsysAdbResult(args) ??
     androidLaunchablePackagesAdbResult(args) ??
     androidInstalledPackagesAdbResult(key) ??
+    androidProcessesAdbResult(key) ??
     androidForegroundReadAdbResult(key, dumpsysWindow)
   );
+}
+
+/** Each scripted app runs in a process named after its package, as Android does by default. */
+function androidProcessesAdbResult(key: string): AndroidAdbResult | undefined {
+  if (key !== 'shell dumpsys activity processes') return undefined;
+  const packages = ['com.android.settings', 'com.android.systemui', 'com.example.demo'];
+  return {
+    stdout: packages
+      .flatMap((packageName, index) => [
+        `  *APP* UID 1014${index} ProcessRecord{9b0c5a${index} 456${index}:${packageName}/u0a14${index}}`,
+        `    packageList={${packageName}}`,
+      ])
+      .join('\n'),
+    stderr: '',
+    exitCode: 0,
+  };
 }
 
 /**
@@ -642,10 +666,7 @@ function androidPackageDumpsysAdbResult(args: string[]): AndroidAdbResult | unde
 }
 
 function androidSnapshotHelperProbeAdbResult(key: string): AndroidAdbResult | undefined {
-  if (
-    key ===
-    'shell cmd package list packages --show-versioncode com.callstack.agentdevice.snapshothelper'
-  ) {
+  if (key === 'shell dumpsys package com.callstack.agentdevice.snapshothelper') {
     return { stdout: '', stderr: '', exitCode: 1 };
   }
   return undefined;

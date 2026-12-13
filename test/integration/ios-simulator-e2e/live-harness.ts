@@ -13,7 +13,7 @@ import {
 } from '../live-device-e2e/runtime.ts';
 import type { IosSimulatorBehaviorId } from './behavior-coverage.ts';
 import { liveCommandsForScenario } from './coverage.ts';
-import { isObservationPreventedStepMiss } from './live-step-retry-policy.ts';
+import { isReissuableObservationMiss } from './live-step-retry-policy.ts';
 import { liveBehaviorsForScenario, writeCoverageReport } from './live-coverage-report.ts';
 
 export { assertCoverageComplete, writeCoverageReport } from './live-coverage-report.ts';
@@ -68,17 +68,23 @@ const harness = createLiveDeviceHarness<LiveContext, IosSimulatorBehaviorId>({
   writeCoverageReport,
 });
 
-// Repeat at most one typed observation failure. Scenario-owned retry loops disable this policy.
+type StepOptions = NonNullable<Parameters<typeof harness.runStep>[3]>;
+
+/** Repeats at most one typed observation failure of a declared read. Caller options override it. */
+export function iosStepOptions(args: readonly string[], options: StepOptions): StepOptions {
+  return {
+    reattemptInfrastructureMiss: (result) => isReissuableObservationMiss(args, result),
+    ...options,
+  };
+}
+
 export function runStep(
   context: LiveContext,
   step: string,
   args: string[],
-  options: Parameters<typeof harness.runStep>[3] = {},
+  options: StepOptions = {},
 ): Promise<CliJsonResult> {
-  return harness.runStep(context, step, args, {
-    reattemptInfrastructureMiss: isObservationPreventedStepMiss,
-    ...options,
-  });
+  return harness.runStep(context, step, args, iosStepOptions(args, options));
 }
 
 export const { runScenario, sessionExists, verifyBehavior, verifyCommand } = harness;
@@ -103,6 +109,8 @@ export async function cleanupSession(context: LiveContext): Promise<void> {
     cleanupSteps.push(
       [MICROPHONE_PERMISSION_RESET_STEP, ['settings', 'permission', 'reset', 'microphone']],
       ['restore light appearance', ['settings', 'appearance', 'light']],
+      ['reset time zone', ['settings', 'timezone', 'reset']],
+      ['reset locale', ['settings', 'locale', 'reset']],
       ['restore portrait orientation', ['orientation', 'portrait']],
     );
   }
@@ -154,6 +162,6 @@ function sessionAlreadyClean(step: string, result: CliJsonResult): boolean {
   return (
     step === MICROPHONE_PERMISSION_RESET_STEP &&
     result.json?.error?.code === 'INVALID_ARGS' &&
-    result.json?.error?.details?.reason === PRE_DISPATCH_REFUSAL_REASONS.sessionAppRequired
+    result.json?.error?.details?.reason === PRE_DISPATCH_REFUSAL_REASONS.sessionAppRequired.reason
   );
 }

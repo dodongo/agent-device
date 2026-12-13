@@ -57,6 +57,32 @@ export function isReadOnlyFindAction(action: FindAction['kind']): action is Read
   );
 }
 
+/**
+ * #1625's ambiguity contract for every `find` action that binds one node: mutating actions and the
+ * value reads (`get text`, `get attrs`, #4685). Several matches refuse unless `--first`/`--last`
+ * picks one by position; `exists`, `wait`, and `list` never call this.
+ */
+export function narrowFindMatches(
+  matches: readonly SnapshotNode[],
+  flags: { findFirst?: boolean; findLast?: boolean } | undefined,
+): SnapshotNode | undefined {
+  if (flags?.findFirst) return matches[0];
+  if (flags?.findLast) return matches.at(-1);
+  return undefined;
+}
+
+/**
+ * The one AMBIGUOUS_MATCH message every `find` refusal prints (#1597); each route attaches the
+ * candidate list (`elementMatchCandidateDetails`) and its own dispatch disclosure.
+ */
+export function findAmbiguousMatchMessage(
+  count: number,
+  locator: FindLocator,
+  query: string,
+): string {
+  return `find matched ${count} elements for ${locator} "${query}". Use a more specific locator or selector.`;
+}
+
 export type FindMatchOptions = {
   requireRect?: boolean;
 };
@@ -172,6 +198,11 @@ export type ParsedFindArgs = {
 
 /** Shared by `checkFindArgs` and `findCommand`, which validates already-parsed options. */
 export const FIND_VALUE_REQUIRED_MESSAGE = 'find requires a value';
+
+/** Shared by the acting and read-only `find` no-match refusals, so their wording cannot drift. */
+export const FIND_NO_MATCH_MESSAGE = 'find did not match any element';
+export const FIND_NO_MATCH_HINT =
+  'Run snapshot -i to see current elements and refs, or scroll first if the element may be off-screen.';
 
 /**
  * Shared by both `Unsupported find action` throw sites (this file's raw-token

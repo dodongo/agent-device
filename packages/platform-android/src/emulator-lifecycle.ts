@@ -6,6 +6,7 @@ import { Deadline, retryWithPolicy } from '@agent-device/host-kit/retry';
 import { androidAdbInvocation, androidAdbSerialTarget } from './adb-transport.ts';
 import { runAndroidHostAdb } from './adb-executor.ts';
 import {
+  BOOT_FAILURE_REASONS,
   bootFailureHint,
   type BootFailureReason,
 } from '@agent-device/provision-kit/boot-diagnostics';
@@ -95,7 +96,12 @@ function androidBootCancellation(signal: AbortSignal): AppError {
     : createRequestCanceledError(undefined, signal.reason);
 }
 
-function isTransientAndroidBootFailure(error: unknown): boolean {
+/**
+ * Whether a boot-poll observation is transient and may be retried inside the aggregate budget.
+ * Consumes only typed `details` evidence; wording never decides. Shared by every Android boot
+ * poller so the verdicts stay identical across owners.
+ */
+export function isTransientAndroidBootFailure(error: unknown): boolean {
   const details = asAppError(error).details;
   return (
     details?.bootObservation === 'not_ready' ||
@@ -104,19 +110,20 @@ function isTransientAndroidBootFailure(error: unknown): boolean {
   );
 }
 
-function androidBootFailureReason(error: unknown): BootFailureReason {
+/** The typed boot failure reason for a terminal boot-poll observation; wording never decides. */
+export function androidBootFailureReason(error: unknown): BootFailureReason {
   const appError = asAppError(error);
   if (
     appError.code === 'TOOL_MISSING' ||
     appError.details?.adbHostRefusal === true ||
     appError.details?.adbFailure === 'device_unauthorized'
   ) {
-    return 'ADB_TRANSPORT_UNAVAILABLE';
+    return BOOT_FAILURE_REASONS.adbTransportUnavailable.reason;
   }
   if (appError.details?.adbFailure === 'timeout' || isCommandTimeoutError(appError)) {
-    return 'ANDROID_BOOT_TIMEOUT';
+    return BOOT_FAILURE_REASONS.androidBootTimeout.reason;
   }
-  return 'BOOT_COMMAND_FAILED';
+  return BOOT_FAILURE_REASONS.bootCommandFailed.reason;
 }
 
 function throwAndroidBootFailure(params: {
@@ -129,10 +136,13 @@ function throwAndroidBootFailure(params: {
 }): never {
   const appError = asAppError(params.error);
   const reason = normalizedAndroidBootFailureReason(params, appError);
+  // A transient observation that ended the retry loop means the retries used the budget.
+  const budgetSpent =
+    params.timedOut || params.deadline.isExpired() || isTransientAndroidBootFailure(params.error);
   throw buildAndroidBootError(
     appError,
     reason,
-    params.timedOut,
+    budgetSpent,
     buildAndroidBootFailureDetails(params, reason),
   );
 }
@@ -141,7 +151,8 @@ function normalizedAndroidBootFailureReason(
   params: Parameters<typeof throwAndroidBootFailure>[0],
   appError: AppError,
 ): BootFailureReason {
-  if (isTransientAndroidBootFailure(params.error) || params.timedOut) return 'ANDROID_BOOT_TIMEOUT';
+  if (isTransientAndroidBootFailure(params.error) || params.timedOut)
+    return BOOT_FAILURE_REASONS.androidBootTimeout.reason;
   return androidBootFailureReason(appError);
 }
 
@@ -162,20 +173,43 @@ function buildAndroidBootFailureDetails(
   };
 }
 
-function buildAndroidBootError(
+/** The details every Android boot poller reports for a terminal boot failure. */
+type AndroidBootFailureDetails = Readonly<
+  { serial: string; elapsedMs: number; hint: string; reason: BootFailureReason } & Record<
+    string,
+    unknown
+  >
+>;
+
+/**
+ * Shapes one terminal boot failure. Shared by every Android boot poller so one typed observation
+ * gets the same code, message and cause at each. `budgetSpent` is true only when the caller's boot
+ * deadline has expired, or its retries ended on a still-booting observation: only then does the
+ * message say that the device did not boot in time. A failure inside the budget keeps the message
+ * of the layer that failed. The code is the failure's own, so a caller that can receive a
+ * non-AppError normalizes it before the call.
+ */
+export function buildAndroidBootError(
   appError: AppError,
   reason: BootFailureReason,
-  timedOut: boolean,
-  details: ReturnType<typeof buildAndroidBootFailureDetails>,
+  budgetSpent: boolean,
+  details: AndroidBootFailureDetails,
 ): AppError {
-  if (timedOut || reason === 'ANDROID_BOOT_TIMEOUT') {
-    return new AppError('COMMAND_FAILED', 'Android device did not finish booting in time', details);
-  }
+  // A missing tool is not a slow boot: it keeps its code and message even on a spent budget.
   if (appError.code === 'TOOL_MISSING') {
-    return new AppError('TOOL_MISSING', appError.message, details);
+    return new AppError('TOOL_MISSING', appError.message, details, appError.cause);
   }
-  if (reason === 'ADB_TRANSPORT_UNAVAILABLE') {
-    return new AppError('COMMAND_FAILED', appError.message, details);
+  // A terminal transport failure (an unauthorized device, say) is not a slow boot either.
+  if (reason === BOOT_FAILURE_REASONS.adbTransportUnavailable.reason) {
+    return new AppError('COMMAND_FAILED', appError.message, details, appError.cause);
+  }
+  if (budgetSpent) {
+    return new AppError(
+      'COMMAND_FAILED',
+      'Android device did not finish booting in time',
+      details,
+      appError.cause,
+    );
   }
   return new AppError(appError.code, appError.message, details, appError.cause);
 }

@@ -5,6 +5,7 @@ import type {
   DeviceSelectionSource,
 } from '@agent-device/contracts/client';
 import {
+  deviceCandidateSummary,
   hasExplicitDeviceIdentitySelector,
   isApplePlatform,
   isIosFamily,
@@ -100,18 +101,22 @@ export function resolveExistingSessionDeviceSelection(device: DeviceInfo): Devic
 }
 
 /**
- * Open preparation owns lifecycle effects. Once it succeeds, a local virtual
- * target that was stopped at resolution has provided the requested boot event;
- * provider and physical targets never claim a daemon-owned boot.
+ * Classifies the boot obligation for a stopped local virtual target before open dispatch.
+ * An existing session snapshot does not establish a new boot.
  */
-export function markSelectionBootOccurred(selection: DeviceSelectionResult): DeviceSelectionResult;
+export function markSelectionBootOccurred(
+  selection: DeviceSelectionResult,
+  localPreparation?: boolean,
+): DeviceSelectionResult;
 export function markSelectionBootOccurred(
   selection: DeviceSelectionResult | undefined,
+  localPreparation?: boolean,
 ): DeviceSelectionResult | undefined;
 export function markSelectionBootOccurred(
   selection: DeviceSelectionResult | undefined,
+  localPreparation = selection?.source === 'local',
 ): DeviceSelectionResult | undefined {
-  if (!selection || selection.source !== 'local') return selection;
+  if (!selection || !localPreparation || selection.source !== 'local') return selection;
   const { device } = selection;
   const bootedByThisOpen =
     device.booted !== true && (device.kind === 'simulator' || device.kind === 'emulator');
@@ -269,11 +274,12 @@ function withDeviceRetrySelectors(
 /**
  * The device-domain candidate list. Keyed `devices`, not `candidates`: the find
  * handler's element matches own that key with an incompatible shape
- * (@agent-device/kernel/errors).
+ * (@agent-device/kernel/errors). Each entry is the kernel's candidate summary
+ * (id, name, boot state), so both refusal sites print one shape.
  */
 function deviceCandidateDetails(devices: readonly DeviceInfo[]) {
   return {
-    devices: devices.slice(0, 10).map((device) => ({ id: device.id, name: device.name })),
+    devices: devices.slice(0, 10).map(deviceCandidateSummary),
   };
 }
 

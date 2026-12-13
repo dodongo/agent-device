@@ -5,8 +5,8 @@ import { PUBLIC_COMMANDS } from '@agent-device/command-registry/catalog';
 import { isIosFamily, publicPlatformString, type DeviceInfo } from '@agent-device/kernel/device';
 import { AppError } from '@agent-device/kernel/errors';
 import { emitRequestProgress } from '@agent-device/host-kit/request';
-import { shouldColorStatusMarkers } from '@agent-device/host-kit/status-markers';
 import { isActiveProviderDevice } from '../../core/provider-device-admission.ts';
+import { RUNTIME_GATEWAY_REASONS } from '../../core/runtime-admission.ts';
 import {
   listLocalDeviceInventory,
   shouldPropagateDeviceInventoryProbeError,
@@ -14,7 +14,7 @@ import {
 import { readVersion } from '@agent-device/host-kit/version';
 import type { DaemonRequest } from '../../core/daemon-request.ts';
 import type { SessionState } from '../../core/session-state.ts';
-import { SessionStore } from '../../core/session-store.ts';
+import type { AuthorizedSession, SessionStore } from '../../core/session-store.ts';
 import { appendAppChecks, type DoctorAppInventory } from './session-doctor-app.ts';
 import {
   appendDeviceInventoryCheck,
@@ -27,6 +27,7 @@ import {
   remoteConnectionChecks,
   sessionChecks,
 } from './session-doctor-options.ts';
+import { agentDeviceCheck, probeFirstPathInstall } from './session-doctor-version-drift.ts';
 import {
   appendDoctorCheck,
   appendDoctorChecks,
@@ -58,6 +59,7 @@ export async function handleDoctorCommand(params: {
   /** Opaque provider-scope transport override; the android family narrows it back. */
   androidAdbExecutor?: unknown;
   hostDiagnostics?: HostDiagnostics;
+  doctorSession?: AuthorizedSession;
   inspectFacts?: InspectDeviceRuntimeFacts;
   bindDevice?: BindDeviceRuntime;
 }): Promise<DaemonResponse | null> {
@@ -65,22 +67,18 @@ export async function handleDoctorCommand(params: {
   if (req.command !== PUBLIC_COMMANDS.doctor) return null;
   const hostDiagnostics = requireHostDiagnostics(params.hostDiagnostics);
 
-  const session = sessionStore.get(sessionName);
+  const session = params.doctorSession?.current()?.session;
   const options = readDoctorOptions(req, session);
   const stateDir = resolveDoctorStateDir(sessionStore, sessionName);
-  const useColor = shouldColorStatusMarkers(params.host.env, Boolean(process.stderr.isTTY));
   const checks: DoctorCheck[] = [];
+  // Remote doctor keeps its connection-setup-only scope: only a local daemon
+  // probes the local PATH.
+  const pathInstall = options.remote ? null : await probeFirstPathInstall(params.host.env);
   appendDoctorChecks(
     checks,
-    useColor,
-    {
-      id: 'agent-device',
-      status: 'pass',
-      summary: `agent-device ${readVersion()} using ${stateDir}`,
-      evidence: { version: readVersion(), stateDir },
-    },
+    agentDeviceCheck(readVersion(), stateDir, pathInstall),
     ...remoteConnectionChecks(req, { required: options.remote }),
-    ...sessionChecks(sessionStore, sessionName, session, { remote: options.remote }),
+    ...sessionChecks(req, sessionStore, sessionName, session, { remote: options.remote }),
   );
 
   if (options.remote) {
@@ -88,18 +86,12 @@ export async function handleDoctorCommand(params: {
   }
 
   const context = hostDiagnosticsContext(options, stateDir, androidAdbExecutor);
-  const inventory = await appendDeviceInventoryCheck(
-    checks,
-    req,
-    session,
-    params.host.env,
-    useColor,
-  );
+  const inventory = await appendDeviceInventoryCheck(checks, req, session, params.host.env);
   const toolchain = await hostDiagnostics.toolchainCheck(
     session?.device.platform ?? inventory?.platform,
     context,
   );
-  if (toolchain) appendDoctorCheck(checks, toolchain, useColor);
+  if (toolchain) appendDoctorCheck(checks, toolchain);
   const appCheckDevice = await appendLocalDoctorChecks({
     checks,
     context,
@@ -111,12 +103,11 @@ export async function handleDoctorCommand(params: {
     bindDevice,
     req,
     env: params.host.env,
-    useColor,
   });
   const warmupDevice = session?.device ?? resolveHostWarmupDevice(inventory, appCheckDevice);
   if (warmupDevice) {
     const warmup = await hostDiagnostics.warmupCheck(warmupDevice, context);
-    if (warmup) appendDoctorCheck(checks, warmup, useColor);
+    if (warmup) appendDoctorCheck(checks, warmup);
   }
   return doctorResponse(checks, options, { device: appCheckDevice, includeMetro: true, inventory });
 }
@@ -124,7 +115,7 @@ export async function handleDoctorCommand(params: {
 function requireHostDiagnostics(value: HostDiagnostics | undefined): HostDiagnostics {
   if (!value) {
     throw new AppError('COMMAND_FAILED', 'Host diagnostics gateway is not configured', {
-      reason: 'runtime-gateway-missing',
+      reason: RUNTIME_GATEWAY_REASONS.missing.reason,
     });
   }
   return value;
@@ -185,7 +176,6 @@ async function appendLocalDoctorChecks(params: {
   bindDevice?: BindDeviceRuntime;
   req: DaemonRequest;
   env: HostEnvironment['env'];
-  useColor: boolean;
 }): Promise<DeviceInfo | undefined> {
   const {
     checks,
@@ -198,11 +188,9 @@ async function appendLocalDoctorChecks(params: {
     bindDevice,
     req,
     env,
-    useColor,
   } = params;
   const appCheckDevice =
-    session?.device ??
-    resolveDoctorDeviceForAppCheck(checks, inventory, options.targetApp, useColor);
+    session?.device ?? resolveDoctorDeviceForAppCheck(checks, inventory, options.targetApp);
   if (appCheckDevice) {
     await appendDeviceScopedDoctorChecks(checks, {
       context,
@@ -214,17 +202,12 @@ async function appendLocalDoctorChecks(params: {
       bindDevice,
       req,
       env,
-      useColor,
     });
   }
   if (options.shouldProbeMetro) {
-    appendDoctorCheck(
-      checks,
-      await probeMetro(options.metroHost, options.metroPort, options.kind),
-      useColor,
-    );
+    appendDoctorCheck(checks, await probeMetro(options.metroHost, options.metroPort, options.kind));
   }
-  appendDoctorChecks(checks, useColor, ...(await hostDiagnostics.ambientChecks(context)));
+  appendDoctorChecks(checks, ...(await hostDiagnostics.ambientChecks(context)));
   return appCheckDevice;
 }
 
@@ -240,21 +223,10 @@ async function appendDeviceScopedDoctorChecks(
     bindDevice?: BindDeviceRuntime;
     req: DaemonRequest;
     env: HostEnvironment['env'];
-    useColor: boolean;
   },
 ): Promise<void> {
-  const {
-    context,
-    hostDiagnostics,
-    device,
-    options,
-    session,
-    inspectFacts,
-    bindDevice,
-    req,
-    env,
-    useColor,
-  } = params;
+  const { context, hostDiagnostics, device, options, session, inspectFacts, bindDevice, req, env } =
+    params;
   let listInstalledApps: DoctorAppInventory | undefined;
   try {
     listInstalledApps = await resolveDoctorAppInventoryForDoctor({
@@ -277,9 +249,8 @@ async function appendDeviceScopedDoctorChecks(
     session,
     targetApp: options.targetApp,
     listInstalledApps,
-    useColor,
   });
-  appendDoctorChecks(checks, useColor, ...(await hostDiagnostics.deviceChecks(device, context)));
+  appendDoctorChecks(checks, ...(await hostDiagnostics.deviceChecks(device, context)));
 }
 
 async function resolveDoctorAppInventoryForDoctor(

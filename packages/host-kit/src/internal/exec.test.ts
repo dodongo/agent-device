@@ -1,5 +1,6 @@
-import { test } from 'vitest';
+import { expect, test } from 'vitest';
 import assert from 'node:assert/strict';
+import type { ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -13,6 +14,7 @@ import {
   runCmdDetached,
   runCmdStreaming,
   runCmdSync,
+  unrefDetachedChannel,
   whichCmd,
   withCommandHost,
   type ExecResult,
@@ -319,6 +321,31 @@ test('a request command env reaches spawned commands; outside it they inherit th
   assert.equal(hostOnly.stdout, '/daemon/Developer');
 });
 
+const PRINT_TZ_AND_LOCALE = [
+  '-e',
+  'process.stdout.write(`${process.env.TZ ?? ""}|${process.env.LC_ALL ?? ""}`)',
+];
+
+test('envOverrides are the final word over the bound host environment, keeping TZ under a locale pin', async () => {
+  // Overrides merge over the effective child env instead of replacing it, so an `LC_ALL=C` pin
+  // alone still lets `TZ` through; the lstart probe itself pins `TZ=UTC` on top (host-process).
+  const host = hostWith({ TZ: 'Pacific/Kiritimati' });
+  const [pinned, requestEnvOverridden] = await Promise.all([
+    withCommandHost({ host, requestEnv: undefined }, async () =>
+      runCmd(process.execPath, PRINT_TZ_AND_LOCALE, { envOverrides: { LC_ALL: 'C' } }),
+    ),
+    withCommandHost({ host, requestEnv: { LC_ALL: 'fr_FR.UTF-8' } }, async () =>
+      runCmd(process.execPath, PRINT_TZ_AND_LOCALE, { envOverrides: { LC_ALL: 'C' } }),
+    ),
+  ]);
+  assert.equal(pinned.stdout, 'Pacific/Kiritimati|C');
+  assert.equal(
+    requestEnvOverridden.stdout,
+    'Pacific/Kiritimati|C',
+    'the override is the final word, ahead of the request env too',
+  );
+});
+
 test.runIf(process.platform !== 'win32')(
   'xcrun tool-not-found failures name the developer dir and how to change it',
   async () => {
@@ -498,5 +525,228 @@ test.skipIf(process.platform === 'win32')(
     const exited = await runCmd(process.execPath, ['-e', 'process.exit(3)'], options);
     assert.equal(exited.exitCode, 3);
     assert.equal('signal' in exited, false);
+  },
+);
+
+test('the streams and error argv stay byte for byte', async () => {
+  const echoed =
+    '-authenticationKeyPath /secrets/AuthKey_ABCDEF1234.p8 -authenticationKeyID KID12345';
+  const result = await runCmdStreaming(process.execPath, [
+    '-e',
+    `process.stdout.write(${JSON.stringify(echoed)})`,
+    '--',
+    echoed,
+  ]);
+  assert.equal(result.stdout, echoed, 'the retained output is untouched');
+  const failure = await runCmdStreaming(process.execPath, [
+    '-e',
+    'process.exit(3)',
+    '--',
+    echoed,
+  ]).catch((error: unknown) => error as AppError);
+  assert.ok(failure instanceof AppError, 'the failing run is an AppError');
+  assert.deepEqual(
+    failure.details?.args,
+    ['-e', 'process.exit(3)', '--', echoed],
+    'the argv is raw',
+  );
+});
+
+test('unrefDetachedChannel skips a Bun-shaped channel that lacks unref', () => {
+  // Bun exposes the IPC channel without an `unref` method (oven-sh/bun#33593, #5314); an
+  // optional chain only guards a missing channel, so the call must check the method.
+  const child = {
+    channel: {} as ChildProcess['channel'],
+    unref: () => {},
+  } as unknown as ChildProcess;
+  assert.doesNotThrow(() => unrefDetachedChannel(child));
+});
+
+test('unrefDetachedChannel unrefs a channel that carries unref', () => {
+  let unrefCalls = 0;
+  const child = {
+    channel: {
+      unref: () => {
+        unrefCalls += 1;
+      },
+    },
+    unref: () => {},
+  } as unknown as ChildProcess;
+  unrefDetachedChannel(child);
+  assert.equal(unrefCalls, 1);
+});
+
+test('async captured output enforces a per-stream byte limit', async () => {
+  for (const stream of ['stdout', 'stderr'] as const) {
+    const emit = `process.${stream}.write('x'.repeat(Number(process.argv[1])))`;
+    const within = await runCmd(process.execPath, ['-e', emit, '128'], { maxBuffer: 128 });
+    expect(within[stream]).toHaveLength(128);
+    await expect(
+      runCmd(process.execPath, ['-e', emit, '129'], { maxBuffer: 128 }),
+    ).rejects.toMatchObject({
+      code: 'COMMAND_FAILED',
+      details: { reason: 'command_output_limit', stream, maxBuffer: 128 },
+    });
+  }
+  const separate = await runCmd(
+    process.execPath,
+    ['-e', "process.stdout.write('x'.repeat(128)); process.stderr.write('y'.repeat(128));"],
+    { maxBuffer: 128 },
+  );
+  expect(separate.stdout).toHaveLength(128);
+  expect(separate.stderr).toHaveLength(128);
+});
+
+test.skipIf(process.platform === 'win32')(
+  'an output-limit failure retains bounded output with allowFailure enabled',
+  async () => {
+    for (const stream of ['stdout', 'stderr'] as const) {
+      let child: ReturnType<typeof import('node:child_process').spawn> | undefined;
+      let received = '';
+      const onChunk = (chunk: string) => {
+        received += chunk;
+        if (received.length === 128) child?.kill('SIGUSR1');
+      };
+      await expect(
+        runCmdStreaming(
+          process.execPath,
+          [
+            '-e',
+            `process.on('SIGUSR1', () => process.${stream}.write('x')); setInterval(() => {}, 1000); process.${stream}.write('x'.repeat(128));`,
+          ],
+          {
+            maxBuffer: 128,
+            allowFailure: true,
+            onSpawn: (spawned) => {
+              child = spawned;
+            },
+            ...(stream === 'stdout' ? { onStdoutChunk: onChunk } : { onStderrChunk: onChunk }),
+          },
+        ),
+      ).rejects.toMatchObject({
+        code: 'COMMAND_FAILED',
+        details: {
+          reason: 'command_output_limit',
+          stream,
+          maxBuffer: 128,
+          [stream]: 'x'.repeat(128),
+        },
+      });
+    }
+  },
+);
+
+test('async output limits count raw bytes before decoding text', async () => {
+  for (const stream of ['stdout', 'stderr'] as const) {
+    for (const bytes of [[0xff], [0xe2, 0x82]]) {
+      const result = await runCmd(
+        process.execPath,
+        ['-e', 'process.' + stream + '.write(Buffer.from(' + JSON.stringify(bytes) + '))'],
+        { maxBuffer: bytes.length },
+      );
+      expect(result[stream]).toBe('\uFFFD');
+    }
+    await expect(
+      runCmd(process.execPath, ['-e', 'process.' + stream + '.write(Buffer.from([0xff, 0xff]))'], {
+        maxBuffer: 1,
+      }),
+    ).rejects.toMatchObject({ details: { reason: 'command_output_limit', stream, maxBuffer: 1 } });
+  }
+  const binary = await runCmd(
+    process.execPath,
+    ['-e', 'process.stdout.write(Buffer.from([0xff]))'],
+    { binaryStdout: true, maxBuffer: 1 },
+  );
+  expect(binary.stdoutBuffer).toEqual(Buffer.from([0xff]));
+});
+
+test.skipIf(process.platform === 'win32').each([false, true])(
+  'deadline retries an unsuccessful output-limit kill (allowFailure=%s)',
+  async (allowFailure) => {
+    let child: ReturnType<typeof import('node:child_process').spawn> | undefined;
+    let forceCleanup: (() => void) | undefined;
+    let attempts = 0;
+    let received = '';
+    const cleanup = setTimeout(() => forceCleanup?.(), 2_000);
+    try {
+      const result = runCmdStreaming(
+        process.execPath,
+        [
+          '-e',
+          "process.on('SIGUSR1', () => process.stdout.write('x')); setInterval(() => {}, 1000); process.stdout.write('x'.repeat(128));",
+        ],
+        {
+          maxBuffer: 128,
+          timeoutMs: 1_000,
+          allowFailure,
+          onSpawn: (spawned) => {
+            child = spawned;
+            const kill = spawned.kill.bind(spawned);
+            forceCleanup = () => {
+              if (spawned.exitCode === null && spawned.signalCode === null) kill('SIGKILL');
+            };
+            spawned.kill = (signal) => {
+              if (signal === 'SIGKILL' && ++attempts === 1) return false;
+              return kill(signal);
+            };
+          },
+          onStdoutChunk: (chunk) => {
+            received += chunk;
+            if (received.length === 128) child?.kill('SIGUSR1');
+          },
+        },
+      );
+      await expect(result).rejects.toMatchObject({
+        code: 'COMMAND_FAILED',
+        details: { reason: 'command_output_limit', stream: 'stdout', stdout: 'x'.repeat(128) },
+      });
+      assert.equal(attempts, 2);
+    } finally {
+      clearTimeout(cleanup);
+      forceCleanup?.();
+    }
+  },
+);
+
+test('bounded text output preserves multibyte characters across pipe chunks', async () => {
+  const expected = '\u20AC'.repeat(50_000);
+  for (const stream of ['stdout', 'stderr'] as const) {
+    const result = await runCmd(
+      process.execPath,
+      ['-e', 'process.' + stream + '.write(String.fromCharCode(0x20ac).repeat(50000))'],
+      { maxBuffer: Buffer.byteLength(expected) },
+    );
+    expect(result[stream]).toBe(expected);
+  }
+});
+
+test.skipIf(process.platform === 'win32')(
+  'graceful shutdown output does not replace an earlier timeout',
+  async () => {
+    let stdout = '';
+    const error = await runCmdStreaming(
+      process.execPath,
+      [
+        '-e',
+        [
+          "process.on('SIGTERM', () => { process.stderr.write('x'.repeat(129)); clearInterval(keepAlive); });",
+          'const keepAlive = setInterval(() => {}, 100);',
+          "process.stdout.write('ready');",
+        ].join('\n'),
+      ],
+      {
+        timeoutMs: 1_000,
+        maxBuffer: 128,
+        kill: { signal: 'SIGTERM', graceMs: 1_000 },
+        onStdoutChunk: (chunk) => {
+          stdout += chunk;
+        },
+      },
+    ).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    assert.equal(stdout, 'ready');
+    assert.ok(isCommandTimeoutError(error));
   },
 );

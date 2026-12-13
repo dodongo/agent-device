@@ -9,7 +9,7 @@ import {
   deviceRotationFromSurfaceIndex,
   type DeviceRotation,
 } from '@agent-device/contracts/device';
-import { buildGesturePlan } from '@agent-device/contracts/gesture-plan';
+import { buildGesturePlan } from '@agent-device/gestures/gesture-plan';
 import { GESTURE_DURATION_MIN_MS } from '@agent-device/contracts/gesture-plan-types';
 import {
   type ScrollContainerTarget,
@@ -24,7 +24,7 @@ import {
 } from '@agent-device/contracts/scroll-gesture';
 import { type TvRemoteButton, toAndroidTvRemoteKeyevent } from '@agent-device/contracts/tv-remote';
 import type { DeviceInfo } from '@agent-device/kernel/device';
-import { AppError, discloseDispatchAfterSteps } from '@agent-device/kernel/errors';
+import { AppError } from '@agent-device/kernel/errors';
 import type { Rect } from '@agent-device/kernel/snapshot';
 import { sleep } from '@agent-device/host-kit/retry';
 import { runAndroidShell } from './adb.ts';
@@ -33,11 +33,12 @@ import { executeAndroidTouchPlan, readAndroidGestureViewportReading } from './to
 import type { AndroidHelperSessionOptions } from './snapshot-helper-types.ts';
 
 /**
- * What a caller may steer on a dispatched input command: cancellation only. The wider executor
- * options stay out on purpose — `allowFailure` would let a dispatch claim success over a failed
- * adb command, which no input dispatch may do.
+ * What a caller may steer on a dispatched input command: cancellation, and `channel: 'adb-shell'`
+ * to keep the dispatch off a live helper session. The wider executor options stay out on purpose —
+ * `allowFailure` would let a dispatch claim success over a failed adb command, which no input
+ * dispatch may do.
  */
-export type AndroidInputDispatchOptions = Readonly<{ signal?: AbortSignal }>;
+export type AndroidInputDispatchOptions = Readonly<{ signal?: AbortSignal; channel?: 'adb-shell' }>;
 
 export async function pressAndroid(
   device: DeviceInfo,
@@ -49,6 +50,7 @@ export async function pressAndroid(
   try {
     if (
       !options?.signal &&
+      options?.channel !== 'adb-shell' &&
       (await runAndroidAutomationHelper(device, { action: 'input', input: { kind: 'tap', x, y } }))
     )
       return;
@@ -62,19 +64,15 @@ export async function pressAndroid(
   }
 }
 
-/** Two `input tap` sends; a failure of the second follows a tap that already landed. */
+/** Send both contacts in one device-side gesture to keep them inside the double-tap window. */
 export async function doubleTapAndroid(
   device: DeviceInfo,
   x: number,
   y: number,
-  options?: AndroidInputDispatchOptions,
+  signal?: AbortSignal,
 ): Promise<void> {
-  await pressAndroid(device, x, y, options);
-  try {
-    await pressAndroid(device, x, y, options);
-  } catch (error) {
-    throw discloseDispatchAfterSteps(error, 1);
-  }
+  const { executeAndroidTouchHelperDoubleTap } = await import('./touch-helper.ts');
+  await executeAndroidTouchHelperDoubleTap(device, x, y, signal);
 }
 
 export async function pressAndroidTvRemote(
@@ -309,8 +307,13 @@ export async function longPressAndroid(
   );
 }
 
-export async function focusAndroid(device: DeviceInfo, x: number, y: number): Promise<void> {
-  await pressAndroid(device, x, y);
+export async function focusAndroid(
+  device: DeviceInfo,
+  x: number,
+  y: number,
+  options?: AndroidInputDispatchOptions,
+): Promise<void> {
+  await pressAndroid(device, x, y, options);
 }
 
 export async function scrollAndroid(

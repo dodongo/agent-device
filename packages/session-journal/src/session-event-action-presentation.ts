@@ -4,6 +4,7 @@ import {
   HARDWARE_BUTTON_NAMES,
   ORIENTATION_REQUESTS,
   TELEPHONY_ACTIONS,
+  LOCK_SCREEN_STATES,
 } from '@agent-device/contracts/device';
 import { BACK_MODES } from '@agent-device/contracts/back-mode';
 import { isTvRemoteButton } from '@agent-device/contracts/tv-remote';
@@ -29,23 +30,30 @@ export function buildInstallActionSummary(action: SessionAction): string {
   return `${verb} ${readInstalledAppLabel(action.result ?? {}) ?? 'app'}`;
 }
 
+/** The argumentless commands whose summary reads nothing from the result. */
+const FIXED_ACTION_SUMMARIES: Readonly<Record<string, string>> = {
+  [PUBLIC_COMMANDS.home]: 'Went home',
+  [PUBLIC_COMMANDS.appSwitcher]: 'Opened app switcher',
+  [PUBLIC_COMMANDS.actionButton]: 'Pressed Action Button',
+  [PUBLIC_COMMANDS.shake]: 'Shook the device',
+};
+
 export function buildStructuredActionSummary(action: SessionAction): string | undefined {
+  if (Object.hasOwn(FIXED_ACTION_SUMMARIES, action.command)) {
+    return FIXED_ACTION_SUMMARIES[action.command];
+  }
   const result = action.result ?? {};
   switch (action.command) {
     case PUBLIC_COMMANDS.scroll:
       return buildScrollActionSummary(result);
     case PUBLIC_COMMANDS.screenshot:
       return buildScreenshotActionSummary(result);
-    case PUBLIC_COMMANDS.home:
-      return 'Went home';
     case PUBLIC_COMMANDS.back:
       return buildBackActionSummary(result);
-    case PUBLIC_COMMANDS.appSwitcher:
-      return 'Opened app switcher';
-    case PUBLIC_COMMANDS.actionButton:
-      return 'Pressed Action Button';
     case PUBLIC_COMMANDS.hardwareButton:
       return buildHardwareButtonActionSummary(result);
+    case PUBLIC_COMMANDS.lockScreen:
+      return buildLockScreenActionSummary(action.positionals[0], result);
     case PUBLIC_COMMANDS.orientation:
       return buildOrientationActionSummary(result);
     case PUBLIC_COMMANDS.fold:
@@ -117,6 +125,8 @@ export function buildStructuredActionDetails(action: SessionAction): Record<stri
       });
     case PUBLIC_COMMANDS.hardwareButton:
       return compactDetails({ button: readEnum(result.button, HARDWARE_BUTTON_NAMES) });
+    case PUBLIC_COMMANDS.lockScreen:
+      return compactDetails({ state: readEnum(result.state, LOCK_SCREEN_STATES) });
     case PUBLIC_COMMANDS.gesture:
     case PUBLIC_COMMANDS.swipe:
       return buildGestureActionDetails(result);
@@ -269,6 +279,19 @@ function buildKeyboardActionDetails(result: Record<string, unknown>): Record<str
 function buildHardwareButtonActionSummary(result: Record<string, unknown>): string {
   const button = readEnum(result.button, HARDWARE_BUTTON_NAMES);
   return button === undefined ? 'Pressed hardware button' : `Pressed hardware button ${button}`;
+}
+
+/** `status` reads the state, so its summary reports it; lock and unlock report the change. */
+function buildLockScreenActionSummary(
+  action: string | undefined,
+  result: Record<string, unknown>,
+): string {
+  const state = readEnum(result.state, LOCK_SCREEN_STATES);
+  if (action?.toLowerCase() === 'status') {
+    return state === undefined ? 'Read the lock screen state' : `The screen is ${state}`;
+  }
+  if (state === undefined) return 'Changed the lock screen';
+  return state === 'locked' ? 'Locked the screen' : 'Unlocked the screen';
 }
 
 function buildTvRemoteActionSummary(result: Record<string, unknown>): string {

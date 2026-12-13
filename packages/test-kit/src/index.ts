@@ -69,6 +69,12 @@ export {
 } from './host-execution.ts';
 export { pinOwnProcessStartTime } from './host-process-mock.ts';
 export {
+  LIFETIME_TOKEN,
+  LEGACY_RAW_START_TIME,
+  STALE_LIFETIME_TOKEN,
+  staleBirthTokenLike,
+} from './process-lifetime.fixtures.ts';
+export {
   ELEMENT14_DISTINCT_SUBTREE_NODES,
   EQUIVALENT_WRAPPER_CHAIN_NODES,
   INDEXED_PARITY_POLICY_NODES,
@@ -100,16 +106,7 @@ export {
   trackLoopbackSockets,
   waitForHttpOk,
 } from './loopback.ts';
-export {
-  pluginHome,
-  registrationSource,
-  selectPlugin,
-  selectPluginManifest,
-  selectV2Plugin,
-  v2RegistrationSource,
-  webDriverPluginSource,
-  writePlugin,
-} from './plugin.fixtures.ts';
+export { pluginHome, selectPlugin, pluginSource } from './plugin.fixtures.ts';
 export {
   formatRef,
   type GeneratedRef,
@@ -188,3 +185,13 @@ export {
   type StreamCapture,
   type StreamCaptureOptions,
 } from './stream-capture.ts';
+
+export { maestroValidationArb, MAESTRO_MUTATION_NAMES } from './maestro-validation-arbitraries.ts';
+export {
+  ACCEPT,
+  SAFE_VALUES,
+  encodeValidationCase,
+  type ValidationCase,
+  type ValidationExpectation,
+} from './validation-values.ts';
+export { trustedInstalledSnapshotHelperResult } from './installed-helper.fixtures.ts';

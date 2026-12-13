@@ -26,9 +26,11 @@ vi.mock('@agent-device/host-kit/command', async (importOriginal) => {
 });
 
 import { createPlatformRuntimeGateway } from './platform-runtime.ts';
+import { builtinPlatformSelectionFixture } from './platform-runtime-builtin-platforms.fixtures.ts';
 import { bindTestCommandHost, createLiveTestHostEnvironment } from '@agent-device/test-kit';
 
 const sessionArtifacts = {
+  stateDir: '/state',
   sessionsDir: '/sessions',
   resolveSessionArtifacts: () => ({
     outputPath: '/sessions/one/app.log',
@@ -54,6 +56,7 @@ const device: DeviceInfo = {
 test('the composed gateway lists Android apps from inside the platform package', async () => {
   const gateway = createPlatformRuntimeGateway({
     host: createLiveTestHostEnvironment(),
+    platforms: builtinPlatformSelectionFixture(),
     ...sessionArtifacts,
   });
   const binding = await gateway.bind({ device, intent: { kind: 'ordinary' }, scope });
@@ -82,6 +85,7 @@ test('the composed gateway lists Android apps from inside the platform package',
 test('the composed gateway reads Android app state from inside the platform package', async () => {
   const gateway = createPlatformRuntimeGateway({
     host: createLiveTestHostEnvironment(),
+    platforms: builtinPlatformSelectionFixture(),
     ...sessionArtifacts,
   });
   const binding = await gateway.bind({ device, intent: { kind: 'ordinary' }, scope });

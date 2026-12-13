@@ -267,7 +267,7 @@ test('requireSessionOrExplicitSelector refuses with the published reason and dis
   if (!refusal || refusal.ok) return;
   expect(refusal.error.code).toBe('INVALID_ARGS');
   expect(refusal.error.details?.reason).toBe(
-    PRE_DISPATCH_REFUSAL_REASONS.sessionOrDeviceSelectorRequired,
+    PRE_DISPATCH_REFUSAL_REASONS.sessionOrDeviceSelectorRequired.reason,
   );
   expect(refusal.error.details?.dispatched).toBe('no');
 });
@@ -358,14 +358,15 @@ test('an allocated proxy session keeps its emulator when multiple local devices 
         actions: [],
         device: held,
         lease: {
-          leaseId: 'proxy-lease',
+          backend: 'ios-simulator',
+          leaseId: '0123456789abcdef0123456789abcdef',
           leaseProvider: 'proxy',
           tenantId: 'tenant',
           runId: 'run',
           deviceKey: held.id,
         },
       },
-      req: requestWith({ platform: 'android' }),
+      req: requestWith({ platform: 'android', leaseId: '0123456789abcdef0123456789abcdef' }),
       env: {},
       platformServices,
     }),

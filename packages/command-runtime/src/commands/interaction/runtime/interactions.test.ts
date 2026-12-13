@@ -310,7 +310,7 @@ test('native ref fast path proceeds untouched when the session has no snapshot',
         return { ref: target.ref.replace(/^@/, '') };
       },
     } satisfies AgentDeviceBackend,
-    artifacts: createLocalArtifactAdapter(),
+    artifacts: createLocalArtifactAdapter({ cwd: process.cwd() }),
     sessions: createMemorySessionStore([{ name: 'default' }]),
     policy: localCommandPolicy(),
   });
@@ -334,7 +334,7 @@ test('runtime interactions pass runtime signal to backend primitives', async () 
         signal = context.signal;
       },
     } satisfies AgentDeviceBackend,
-    artifacts: createLocalArtifactAdapter(),
+    artifacts: createLocalArtifactAdapter({ cwd: process.cwd() }),
     policy: localCommandPolicy(),
     signal: controller.signal,
   });
@@ -556,7 +556,7 @@ function webSignInSheetSnapshot(labels: string[]): SnapshotState {
         hittable: true,
       })),
     ),
-    iosSystemSurfaceBundleId: WEB_SIGN_IN_SHEET_BUNDLE_ID,
+    systemSurface: { bundleId: WEB_SIGN_IN_SHEET_BUNDLE_ID, kind: 'web-auth' },
   };
 }
 
@@ -595,7 +595,7 @@ test('runtime press with verify discloses the surface change when a sign-in shee
 test('runtime press with verify reports the sheet leaving even when the two digests coincide', async () => {
   const sheet: SnapshotState = {
     ...selectorSnapshot(),
-    iosSystemSurfaceBundleId: WEB_SIGN_IN_SHEET_BUNDLE_ID,
+    systemSurface: { bundleId: WEB_SIGN_IN_SHEET_BUNDLE_ID, kind: 'web-auth' },
   };
   const app = selectorSnapshot();
   // The premise this test exists for: the sheet tree and the app tree that replaces it digest
@@ -785,7 +785,7 @@ test('coordinate tap with no session snapshot has no warning', async () => {
       platform: 'ios',
       tap: async () => ({ ok: true }),
     } satisfies AgentDeviceBackend,
-    artifacts: createLocalArtifactAdapter(),
+    artifacts: createLocalArtifactAdapter({ cwd: process.cwd() }),
     sessions: createMemorySessionStore([{ name: 'default' }]),
     policy: localCommandPolicy(),
   });

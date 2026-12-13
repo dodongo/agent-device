@@ -3,7 +3,9 @@ import path from 'node:path';
 import { createGunzip } from 'node:zlib';
 import { pipeline } from 'node:stream/promises';
 import * as tar from 'tar-stream';
+import { AppError } from '@agent-device/kernel/errors';
 import {
+  ARCHIVE_REASONS,
   ArchiveBudget,
   archiveError,
   createExtractedDirectory,
@@ -45,21 +47,24 @@ export async function extractTarArchive(options: TarOptions): Promise<void> {
       const manifestEntry = manifest.shift();
       if (!manifestEntry || !sameArchiveManifestEntry(manifestEntry, actualEntry)) {
         throw archiveError(
-          'ARCHIVE_MANIFEST_MISMATCH',
+          ARCHIVE_REASONS.manifestMismatch.reason,
           'Archive contents changed after inspection',
         );
       }
-      await writeTarEntry(entry, manifestEntry, options.outputRoot, reservation);
+      await writeTarEntry(entry, manifestEntry, options.outputRoot, reservation, options.signal);
       reservation.commitEntry();
     }
     await extraction;
   } catch (error) {
     extractor.destroy();
     await extraction.catch(() => {});
-    throw error;
+    throw cancellationOwnedFailure(options.signal, error);
   }
   if (manifest.length !== 0) {
-    throw archiveError('ARCHIVE_MANIFEST_MISMATCH', 'Archive contents changed after inspection');
+    throw archiveError(
+      ARCHIVE_REASONS.manifestMismatch.reason,
+      'Archive contents changed after inspection',
+    );
   }
   reservation.finish();
 }
@@ -94,20 +99,32 @@ async function inspectTar(
   } catch (error) {
     extractor.destroy();
     await inspection.catch(() => {});
-    throw error;
+    throw cancellationOwnedFailure(options.signal, error);
   }
   return manifest;
 }
 
+/**
+ * Starts the archive pipeline with its outcome observed at once: a cancellation can reject it
+ * while the entry loop still awaits a filesystem operation, before the loop joins it.
+ */
 function streamTar(
   archivePath: string,
   gzip: boolean,
   extractor: tar.Extract,
   signal?: AbortSignal,
 ): Promise<void> {
-  return gzip
+  const stream = gzip
     ? pipeline(createReadStream(archivePath), createGunzip(), extractor, { signal })
     : pipeline(createReadStream(archivePath), extractor, { signal });
+  stream.catch(() => {});
+  return stream;
+}
+
+/** A cancelled walk reports the signal's typed reason; a classified archive failure stays. */
+function cancellationOwnedFailure(signal: AbortSignal | undefined, error: unknown): unknown {
+  if (!signal?.aborted || error instanceof AppError) return error;
+  return signal.reason;
 }
 
 function readTarKind(type: tar.Headers['type']): 'directory' | 'file' {
@@ -115,11 +132,14 @@ function readTarKind(type: tar.Headers['type']): 'directory' | 'file' {
   if (type === 'file' || type === 'contiguous-file' || type == null) return 'file';
   if (type === 'link' || type === 'symlink') {
     throw archiveError(
-      'ARCHIVE_UNSAFE_ENTRY',
+      ARCHIVE_REASONS.unsafeEntry.reason,
       'Uploaded app bundle archive cannot contain symlinks or hard links',
     );
   }
-  throw archiveError('ARCHIVE_UNSAFE_ENTRY', 'Archive contains a link or special entry');
+  throw archiveError(
+    ARCHIVE_REASONS.unsafeEntry.reason,
+    'Archive contains a link or special entry',
+  );
 }
 
 function manifestEntryFromTarHeader(header: tar.Headers): ArchiveManifestEntry | undefined {
@@ -128,24 +148,32 @@ function manifestEntryFromTarHeader(header: tar.Headers): ArchiveManifestEntry |
   const kind = readTarKind(header.type);
   const size = kind === 'directory' ? 0 : (header.size ?? 0);
   if (!Number.isSafeInteger(size) || size < 0) {
-    throw archiveError('ARCHIVE_INVALID_ENTRY', 'Archive entry has an invalid size');
+    throw archiveError(ARCHIVE_REASONS.invalidEntry.reason, 'Archive entry has an invalid size');
   }
   return { name, kind, size, mode: extractedEntryMode(kind, header.mode) };
 }
 
+/**
+ * Writes one entry under the extraction's signal. The signal is checked after each
+ * filesystem await, so no writer opens after a cancellation, and the entry pipeline joins
+ * its own writer before it settles, so cleanup never races an open write.
+ */
 async function writeTarEntry(
   entry: tar.Entry,
   manifestEntry: ArchiveManifestEntry,
   outputRoot: string,
   reservation: { chargeBytes(bytes: number): void },
+  signal: AbortSignal | undefined,
 ): Promise<void> {
   const outputPath = resolveArchiveOutputPath(outputRoot, manifestEntry.name);
   if (manifestEntry.kind === 'directory') {
-    await createExtractedDirectory(outputPath, manifestEntry.mode);
+    await createExtractedDirectory(outputPath, manifestEntry.mode, signal);
+    signal?.throwIfAborted();
     await drainTarEntry(entry);
     return;
   }
   await fs.mkdir(path.dirname(outputPath), { recursive: true });
+  signal?.throwIfAborted();
   await pipeline(
     entry,
     async function* (source) {
@@ -155,6 +183,7 @@ async function writeTarEntry(
       }
     },
     createWriteStream(outputPath, { flags: 'wx', mode: manifestEntry.mode }),
+    { signal },
   );
 }
 

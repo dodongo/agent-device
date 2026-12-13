@@ -105,10 +105,10 @@ export default defineConfig({
         group('Integrations', [
           'client-api',
           'build-an-integration',
-          'ai-sdk',
           'eve',
           'remote-proxy',
           'device-clouds',
+          'adc',
           'browserstack',
           'aws-device-farm',
           'testmu',
@@ -119,7 +119,13 @@ export default defineConfig({
         ]),
         {
           label: 'Reference',
-          items: ['docs/security-trust', 'docs/known-limitations', 'docs/migrating-gestures'],
+          items: [
+            'docs/error-reasons',
+            'docs/security-trust',
+            'docs/known-limitations',
+            'docs/migrating-to-0-22',
+            'docs/migrating-gestures',
+          ],
         },
       ],
       plugins: [

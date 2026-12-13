@@ -1,4 +1,4 @@
-import { AppError } from '@agent-device/kernel/errors';
+import { AppError, type ReasonTable } from '@agent-device/kernel/errors';
 import type { SessionAction, SessionSurface } from '@agent-device/contracts/session';
 import {
   appendRuntimeHintFlags,
@@ -41,25 +41,39 @@ export function appendOpenActionScriptArgs(
   parts: string[],
   action: Pick<SessionAction, 'positionals' | 'flags' | 'runtime'>,
 ): void {
-  for (const positional of action.positionals ?? []) {
+  for (const positional of action.positionals) {
     parts.push(formatScriptArg(positional));
   }
-  if (action.flags?.relaunch) {
+  if (action.flags.relaunch) {
     parts.push('--relaunch');
   }
-  if (action.flags?.activity !== undefined) {
+  if (action.flags.activity !== undefined) {
     parts.push('--activity', formatScriptArg(action.flags.activity));
   }
-  if (action.flags?.surface !== undefined) {
+  if (action.flags.surface !== undefined) {
     parts.push('--surface', action.flags.surface);
   }
-  if (action.flags?.testIme === true) {
+  if (action.flags.testIme === true) {
     parts.push('--test-ime');
-  } else if (action.flags?.testIme === false) {
+  } else if (action.flags.testIme === false) {
     parts.push('--no-test-ime');
+  }
+  if (action.flags.snapshot === false) {
+    parts.push('--no-snapshot');
   }
   appendRuntimeHintFlags(parts, action.runtime);
 }
+
+// `open --foreground` shipped before 0.22. It must fail, not fall through as a positional app or URL.
+const REMOVED_OPEN_FOREGROUND_TOKEN = '--foreground';
+const REMOVED_OPEN_FOREGROUND_MIGRATION =
+  'open --foreground was removed in 0.22; open with an app, URL, or surface returns the interactive snapshot by default.';
+
+// Why a script `open` line cannot be replayed.
+const OPEN_SCRIPT_REFUSAL_REASONS = {
+  // The script still passes `--foreground`, which 0.22 removed.
+  foregroundRemoved: { reason: 'open_foreground_removed' },
+} as const satisfies ReasonTable<'replay'>;
 
 export function parseReplayOpenFlags(args: string[]): {
   positionals: string[];
@@ -94,6 +108,14 @@ export function parseReplayOpenFlags(args: string[]): {
       case '--no-test-ime':
         flags.testIme = token === '--test-ime';
         break;
+      case '--no-snapshot':
+        flags.snapshot = false;
+        break;
+      case REMOVED_OPEN_FOREGROUND_TOKEN:
+        throw new AppError('INVALID_ARGS', REMOVED_OPEN_FOREGROUND_MIGRATION, {
+          reason: OPEN_SCRIPT_REFUSAL_REASONS.foregroundRemoved.reason,
+          hint: 'Delete --foreground from the open line: open returns the interactive snapshot by default.',
+        });
       default:
         runtimeArgs.push(token);
     }

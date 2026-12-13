@@ -4,8 +4,8 @@ After validation, a request to open or ship a PR authorizes branch creation, com
 
 ## Validate
 
-Follow [validation](testing.md).
-Record the `check:affected --run --head` receipt in the PR body. A serialized gate stage can validate the pushed head instead.
+If the task is not delegated, run `pnpm check:affected --run --head <commit>`. Only a passed receipt with `exactCommit: true` validates that commit.
+A serialized gate stage can validate the pushed head instead.
 An authorized incomplete draft can record a blocker. A blocker is not a pass.
 Push once per review round. Each push restarts CI. Drafts skip device lanes.
 
@@ -38,12 +38,11 @@ Fix accepted findings with the smallest change. Prefer configuration or deletion
 Rerun affected checks.
 For rejected findings, record a reason.
 If no independent reviewer is available, read the full diff again cold. Report that limitation.
-At the growth thresholds in [review guidance](review.md), this fallback does not replace the required independent reviewer.
+At the [review](review.md) growth thresholds, this fallback is not enough.
 
 ## Scope and commits
 
 Keep gross diffs below 1,000 lines, or 2,500 for one coherent change in self-contained commits.
-Measure with `git diff --stat origin/main...HEAD`.
 Stack only layers that can merge independently.
 Rename-only `refactor(move)` PRs are exempt when `git diff -M90% --stat origin/main...HEAD` proves no material content change.
 Use conventional commit prefixes, without agent tags.
@@ -55,20 +54,18 @@ After a rebase, validate the new head. Keep old evidence attributed to its origi
 
 ## PR body
 
-Use ready-for-review by default. Use draft when requested or incomplete.
-Keep the body below 250 words:
+The `pr-body` gate enforces the sections and the 250-word limit.
+Update the body after each push. Open as draft only when requested or incomplete.
 
-- `## Summary`: include:
-  - The behavior and reason.
-  - The touched-file count.
-  - Scope expansion.
-  - The linked issue.
-  For public API changes, add 1–3 CLI/Node/MCP examples.
-- `## Validation`: include:
-  - The tested SHA.
-  - Command results.
-  - CI obligations.
-  - Unresolved risks.
+- `## Summary`: the invariant and behavior, the reason, the linked issue, and scope expansion.
+- `## Before / after`: for `feat` and `fix`, up to 3 calls at base and head, with the
+  output that differs. Or state `No observable change` with a reason.
+- `## Value`: for a refactor, 2–4 numbers measured at base and head.
+- `## Validation`: the tested SHA and receipt, command results, CI obligations, and unresolved risks.
   Use evidence accessible remotely.
-  For fixes, show base/head SHAs and the same command's results.
   For docs-only changes, explain why runtime tests do not apply.
+
+## Release and signing changes
+
+A job that holds a release secret runs only paths that `.github/CODEOWNERS` owns.
+The release owner merges their own owned-path PR with the admin bypass and records the reason.

@@ -1,3 +1,5 @@
+import type { Stats } from 'node:fs';
+
 export {
   isAtomicPublishTemporaryPath,
   publishDurableFileSync,
@@ -5,10 +7,10 @@ export {
   type DurableFilePublishMode,
 } from './internal/atomic-publish.ts';
 export {
-  confirmScriptDestination,
+  admitPrivateRoot,
+  type PrivateRootAdmission,
   prepareScriptDestination,
   publishScriptFileSync,
-  type ScriptDestination,
   type ScriptDestinationOptions,
 } from './internal/script-destination.ts';
 export { scriptAncestryReason } from './internal/script-destination-refusal.ts';
@@ -22,20 +24,24 @@ export {
   openVerifiedFileForTruncate,
 } from './internal/verified-file.ts';
 export {
-  expandUserHomePath,
-  resolveUserConfigPath,
-  resolveDeviceClaimRoot,
-  resolveUserPath,
-} from './internal/path-resolution.ts';
-export {
   acquireProcessLock,
   acquireProcessLockAcquisition,
   tryAcquireProcessLock,
   inspectProcessLock,
+  readProcessLock,
   withProcessLock,
+  withProcessGuardSync,
   type ProcessLockAcquisition,
   type ProcessLockAttempt,
   type ProcessLockInspection,
+  type ProcessLockReading,
   type ProcessLockOwner,
   type ProcessLockRelease,
+  PROCESS_LOCK_REASONS,
 } from './internal/process-lock.ts';
+
+/** Identifies the current output at a path. Directory identity stays stable as entries change. */
+export function outputFileIdentity(stat: Stats): string {
+  const inode = `${stat.dev}:${stat.ino}`;
+  return stat.isDirectory() ? inode : `${inode}:${stat.size}:${stat.mtimeMs}`;
+}

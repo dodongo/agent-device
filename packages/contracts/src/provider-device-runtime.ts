@@ -34,6 +34,8 @@ export type ProviderExpiredLeaseRecovery = (lease: DeviceLease) => Promise<void>
 /** Provider adapter contract; root owns active-runtime and request composition. */
 export type ProviderDeviceRuntime = {
   provider: string;
+  /** Non-secret identity of the effective account and API origin that can recover this runtime's rentals. */
+  readonly rentalRecoveryPrincipal?: string;
   leaseLifecycle: LeaseLifecycleProvider;
   recoverExpiredLease?: ProviderExpiredLeaseRecovery;
   cloudArtifacts?: CloudArtifactProvider;
@@ -45,11 +47,6 @@ export type ProviderDeviceRuntime = {
     device: DeviceInfo,
     app: string,
     appPath: string,
-    options?: ProviderDeviceInstallOptions,
-  ): Promise<ProviderDeviceInstallResult | undefined>;
-  installInstallablePath?(
-    device: DeviceInfo,
-    installablePath: string,
     options?: ProviderDeviceInstallOptions,
   ): Promise<ProviderDeviceInstallResult | undefined>;
   configurePortReverse?(

@@ -30,13 +30,17 @@ import {
 import { selectorFailureHint, STALE_REF_HINT } from './internal/resolve.ts';
 import { matchesWaitText } from './internal/node.ts';
 import {
+  findAmbiguousMatchMessage,
   findBestMatchesByLocator,
   checkFindArgs,
   isReadOnlyFindAction,
+  narrowFindMatches,
   normalizeFindActionToken,
   parseFindArgs,
   parseFindSelectorExpression,
   FIND_LOCATORS,
+  FIND_NO_MATCH_HINT,
+  FIND_NO_MATCH_MESSAGE,
   FIND_VALUE_REQUIRED_MESSAGE,
   UNSUPPORTED_FIND_ACTION_HINT,
 } from './internal/find.ts';
@@ -51,7 +55,6 @@ import {
 export type { FindAction, FindLocator } from './internal/find.ts';
 export type { IsPredicate } from './internal/predicates.ts';
 export type {
-  PolicyResolutionOutcome,
   SelectorChainMatchList,
   SelectorMatchOptions,
   SelectorResolution,
@@ -69,8 +72,10 @@ export {
   checkWaitText,
   detectUnknownSelectorKeyToken,
   evaluateIsPredicate,
+  findAmbiguousMatchMessage,
   findBestMatchesByLocator,
   isReadOnlyFindAction,
+  narrowFindMatches,
   normalizeFindActionToken,
   isRoleHintWord,
   isSelectorToken,
@@ -97,6 +102,8 @@ export {
 
 export {
   FIND_LOCATORS,
+  FIND_NO_MATCH_HINT,
+  FIND_NO_MATCH_MESSAGE,
   FIND_VALUE_REQUIRED_MESSAGE,
   IS_PREDICATE_USAGE_HINT,
   IS_TEXT_VALUE_REQUIRED_MESSAGE,

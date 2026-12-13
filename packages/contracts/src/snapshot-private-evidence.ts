@@ -1,5 +1,12 @@
 import type { RawSnapshotNode, Rect } from '@agent-device/kernel/snapshot';
+import type { ReasonTable } from '@agent-device/kernel/errors';
 import type { IosViewportEvidence } from './ios-snapshot.ts';
+
+/** Why coordinate-derived input is refused on top of the capture it was measured from. */
+const SCREEN_ORIGIN_REFUSAL_REASONS = {
+  // The capture never established where its window sits on screen, so coordinates are unverifiable.
+  windowOriginUnknown: { reason: 'window-origin-unknown' },
+} as const satisfies ReasonTable<'snapshot'>;
 
 /**
  * Capture-local clickability facts for consumers that reproduce Maestro's private
@@ -11,6 +18,8 @@ export type SnapshotClickabilityEvidence =
       kind: 'exact';
       provider: 'android-helper';
       clickableByNodeIndex: ReadonlyMap<number, boolean | undefined>;
+      /** Long-press fact from the same helper report, keyed like `clickableByNodeIndex`. */
+      longClickableByNodeIndex: ReadonlyMap<number, boolean | undefined>;
     }
   | {
       kind: 'divergence';
@@ -29,6 +38,23 @@ export type SnapshotOcclusionContextEvidence = {
   androidSiblingOrderByNodeIndex?: ReadonlyMap<number, AndroidSiblingOrderEvidence>;
 };
 
+/**
+ * TalkBack's swipe order estimated for each Android application window, as presented node indexes.
+ * A stop the presentation hides is listed by its first presented descendant that is not a stop.
+ */
+export type SnapshotScreenReaderOrderEvidence = {
+  windows: ReadonlyArray<{
+    nodeIndexes: readonly number[];
+    /** Stops with no presented node of their own or below them, left out of `nodeIndexes`. */
+    omittedStops: number;
+  }>;
+};
+
+export type SnapshotScreenReaderOrderSource = () =>
+  | SnapshotScreenReaderOrderEvidence
+  | undefined
+  | Promise<SnapshotScreenReaderOrderEvidence | undefined>;
+
 /** Complete text-input geometry measured before iOS semantic projection; absent means unknown. */
 export type SnapshotTextInputGeometry = Readonly<{ rects: readonly Rect[] }>;
 
@@ -37,6 +63,8 @@ type SnapshotPrivateEvidence = {
   textInputGeometry?: SnapshotTextInputGeometry;
   clickability?: SnapshotClickabilityEvidence;
   occlusionContext?: SnapshotOcclusionContextEvidence;
+  /** Computed on first read: only `audit` reads it, so a regular snapshot never pays for it. */
+  screenReaderOrder?: SnapshotScreenReaderOrderSource;
 };
 
 const privateEvidenceBySnapshotObject = new WeakMap<object, SnapshotPrivateEvidence>();
@@ -48,7 +76,7 @@ export async function assertSnapshotScreenOrigin(owner: object, label: string): 
     const { AppError, discloseDispatch } = await import('@agent-device/kernel/errors');
     throw discloseDispatch(
       new AppError('COMMAND_FAILED', `${label} has no established screen-coordinate origin`, {
-        reason: 'window-origin-unknown',
+        reason: SCREEN_ORIGIN_REFUSAL_REASONS.windowOriginUnknown.reason,
         hint: 'Take a fresh snapshot after the accessibility channel recovers, or use screenshot to choose screen coordinates.',
       }),
       'no',
@@ -121,6 +149,41 @@ export function readSnapshotOcclusionContextEvidence(
   owner: object | null | undefined,
 ): SnapshotOcclusionContextEvidence | undefined {
   return owner ? privateEvidenceBySnapshotObject.get(owner)?.occlusionContext : undefined;
+}
+
+/** Attaches the estimate as a computation that runs once, on the first read. */
+export function attachSnapshotScreenReaderOrderEvidence<T extends object>(
+  owner: T,
+  compute: SnapshotScreenReaderOrderSource,
+): T {
+  // Dropped after the run, so the capture tree it closes over is not kept with the snapshot.
+  let pending: typeof compute | undefined = compute;
+  let evidence: ReturnType<SnapshotScreenReaderOrderSource>;
+  const screenReaderOrder = () => {
+    if (pending) {
+      evidence = pending();
+      pending = undefined;
+    }
+    return evidence;
+  };
+  return attachSnapshotPrivateEvidence(owner, { screenReaderOrder });
+}
+
+export async function readSnapshotScreenReaderOrderEvidence(
+  owner: object | null | undefined,
+): Promise<SnapshotScreenReaderOrderEvidence | undefined> {
+  return owner ? privateEvidenceBySnapshotObject.get(owner)?.screenReaderOrder?.() : undefined;
+}
+
+/** Carries the estimate without computing it. */
+export function copySnapshotScreenReaderOrderEvidence<T extends object>(
+  source: object | null | undefined,
+  target: T,
+): T {
+  const screenReaderOrder = source
+    ? privateEvidenceBySnapshotObject.get(source)?.screenReaderOrder
+    : undefined;
+  return screenReaderOrder ? attachSnapshotPrivateEvidence(target, { screenReaderOrder }) : target;
 }
 
 export function attachSnapshotTextInputGeometry<T extends object>(

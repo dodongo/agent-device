@@ -1,15 +1,15 @@
-import { execFailureDetails } from '@agent-device/host-kit/command';
-import { emitDiagnostic } from '@agent-device/host-kit/diagnostics';
+import { AGENT_BROWSER_TIMEOUT_MS } from '@agent-device/contracts/managed-web-backend';
 import type { OwnedProcessRecordStore } from '@agent-device/host-kit/process';
-import { sleep } from '@agent-device/host-kit/retry';
+// Pacing between two backend sends, on the timer the host itself waits with (`node:timers/promises`).
+import { setTimeout as sleep } from 'node:timers/promises';
 import {
   AppError,
+  commandFailureDetails,
   type DispatchDisclosure,
   discloseDispatchAfterSteps,
 } from '@agent-device/kernel/errors';
 
 import type { Rect } from '@agent-device/kernel/snapshot';
-import type { HostEnvironment } from '@agent-device/kernel/source-value';
 import {
   buildSelectFocusedContentEvalScript,
   readSelectFocusedContentOutcome,
@@ -27,13 +27,20 @@ import {
   readStringProperty,
   type JsonObject,
 } from './json-utils.ts';
-import type { WebProvider, WebSnapshotOptions, WebSnapshotResult } from './provider.ts';
+import type { WebToolbox } from './toolbox.ts';
+import type {
+  WebProvider,
+  WebSnapshotOptions,
+  WebSnapshotResult,
+} from '@agent-device/contracts/web-provider';
 import {
+  AGENT_BROWSER_REFUSAL_REASONS,
   getManagedAgentBrowserStatus,
   mapManagedAgentBrowserError,
   runManagedAgentBrowser,
+  type AgentBrowserBatchRefusal,
 } from './agent-browser-tool.ts';
-import { agentBrowserFleetOf, type AgentBrowserFleet } from './agent-browser-fleet.ts';
+import { agentBrowserFleetOf } from './agent-browser-fleet.ts';
 import { cleanupManagedAgentBrowserOrphansForProviderStartup } from './agent-browser-lifecycle.ts';
 import {
   managedWebBrowserProcessRecordIsLive,
@@ -43,13 +50,12 @@ import { uniqueStrings } from '@agent-device/kernel/collections';
 import { DEFAULT_SCROLL_AMOUNT } from '@agent-device/contracts/scroll-gesture';
 
 const AGENT_BROWSER = 'agent-browser';
-const AGENT_BROWSER_TIMEOUT_MS = 30_000;
 const AGENT_BROWSER_DOCTOR_HINT =
   'Run `agent-device web setup` to install the managed web backend.';
 
 type AgentBrowserProviderOptions = {
-  /** The composing runtime's host; every backend spawn and status read uses it. */
-  host: HostEnvironment;
+  /** The plugin's toolbox; every backend spawn, process read and diagnostic uses its host. */
+  toolbox: WebToolbox;
   /** The backend session key, read from the session device id; omitted for no session. */
   session?: string;
   stateDir?: string;
@@ -227,7 +233,7 @@ async function sendTextEntry(
       cmd: AGENT_BROWSER,
       args: ['batch'],
       command: commandName,
-      reason: 'text-entry-result-unusable',
+      reason: AGENT_BROWSER_REFUSAL_REASONS.textEntryResultUnusable.reason,
       hint: AGENT_BROWSER_DOCTOR_HINT,
     });
   }
@@ -238,7 +244,7 @@ async function sendTextEntry(
     cmd: AGENT_BROWSER,
     args: ['batch'],
     command: commandName,
-    reason: 'text-entry-failed',
+    reason: AGENT_BROWSER_REFUSAL_REASONS.textEntryFailed.reason,
     // The backend ran and refused this entry, so its install is not the suspect.
     hint:
       userCommand === 'fill'
@@ -424,7 +430,7 @@ async function fetchRefRects(
       {
         cmd: AGENT_BROWSER,
         args: ['batch'],
-        reason: 'snapshot-refs-unmeasurable',
+        reason: AGENT_BROWSER_REFUSAL_REASONS.snapshotRefsUnmeasurable.reason,
         requestedRefs: refs.length,
         measuredRects: 0,
         hint: AGENT_BROWSER_DOCTOR_HINT,
@@ -486,7 +492,7 @@ function parseBatchEntries(
   commands: readonly (readonly string[])[],
   captureRefs: number,
 ): AgentBrowserBatchEntry[] {
-  const unusable = (reason: string): AppError =>
+  const unusable = (reason: AgentBrowserBatchRefusal): AppError =>
     new AppError(
       'COMMAND_FAILED',
       `agent-browser returned an unusable batch result for snapshot geometry (${reason})`,
@@ -499,14 +505,16 @@ function parseBatchEntries(
         hint: AGENT_BROWSER_DOCTOR_HINT,
       },
     );
-  if (!Array.isArray(data)) throw unusable('batch-result-not-a-list');
-  if (data.length !== commands.length) throw unusable('entry-count');
-  if (!data.every(isBatchEntry)) throw unusable('entry-shape');
-  const entries = data;
-  for (const [index, entry] of entries.entries()) {
-    if (!sameBatchCommand(entry.command, commands[index])) throw unusable('entry-command');
+  if (!Array.isArray(data))
+    throw unusable(AGENT_BROWSER_REFUSAL_REASONS.batchResultNotAList.reason);
+  if (data.length !== commands.length)
+    throw unusable(AGENT_BROWSER_REFUSAL_REASONS.entryCount.reason);
+  if (!data.every(isBatchEntry)) throw unusable(AGENT_BROWSER_REFUSAL_REASONS.entryShape.reason);
+  for (const [index, entry] of data.entries()) {
+    if (!sameBatchCommand(entry.command, commands[index]))
+      throw unusable(AGENT_BROWSER_REFUSAL_REASONS.entryCommand.reason);
   }
-  return entries;
+  return data;
 }
 
 /** The echo as the backend printed it, which for these commands is exactly the array that was sent. */
@@ -610,7 +618,8 @@ async function runAgentBrowserCommand(
   let exitCode = 0;
   let commandCompleted = false;
   let semanticSuccess = false;
-  const status = getManagedAgentBrowserStatus({ host: options.host, stateDir: options.stateDir });
+  const { host } = options.toolbox;
+  const status = getManagedAgentBrowserStatus({ host, stateDir: options.stateDir });
   try {
     const startingSession = cliArgs[0] === 'open' ? fleetSessionOf(options) : undefined;
     if (options.ownedProcessRecords && startingSession !== undefined) {
@@ -618,7 +627,7 @@ async function runAgentBrowserCommand(
     }
     await cleanupProviderStartupOrphans(options, startingSession);
     const result = await runManagedAgentBrowser(cliArgs, {
-      host: options.host,
+      toolbox: options.toolbox,
       stateDir: options.stateDir,
       allowFailure: true,
       timeoutMs: AGENT_BROWSER_TIMEOUT_MS,
@@ -671,22 +680,26 @@ async function finalizeAgentBrowserProcessRecord(params: {
   const fleet = agentBrowserFleetOf(store);
   const currentSession = fleetSessionOf(params.options);
   await fleet.updateRecord(async () => {
-    settleFleetMembership(fleet, currentSession, params);
+    const command = params.cliArgs[0];
+    const succeeded = params.commandCompleted && params.semanticSuccess && params.exitCode === 0;
+    const closeConfirmed = command === 'close' && succeeded;
+    if (command === 'open') fleet.openSettled(currentSession, succeeded);
+    else if (closeConfirmed) fleet.closed(currentSession);
     if (!params.status.installed) return;
     try {
       const otherSessions = uniqueStrings([
-        ...(params.options.openWebSessionNames?.() ?? []),
+        ...(params.options.openWebSessionNames?.() ?? []).filter((name) => name !== currentSession),
         ...fleet.sessions(),
-      ]).filter((name) => name !== currentSession);
-      if (canClearAgentBrowserRecord(params, otherSessions.length)) {
+      ]);
+      if (closeConfirmed && otherSessions.length === 0) {
         store.clear({ kind: 'daemon' });
         return;
       }
       if (await shouldRefreshAgentBrowserProcessRecord(params, store)) {
-        await recordManagedAgentBrowserProcesses(params.status, store, params.options.host);
+        await recordManagedAgentBrowserProcesses(params.status, store, params.options.toolbox);
       }
     } catch (error) {
-      emitDiagnostic({
+      params.options.toolbox.host.emitDiagnostic({
         level: 'warn',
         phase: 'web_agent_browser_process_record_failed',
         data: { error: error instanceof Error ? error.message : String(error) },
@@ -698,19 +711,6 @@ async function finalizeAgentBrowserProcessRecord(params: {
 /** The fleet names a provider without a session `''`, which no published session name equals. */
 function fleetSessionOf(options: AgentBrowserProviderOptions): string {
   return options.session ?? '';
-}
-
-function settleFleetMembership(
-  fleet: AgentBrowserFleet,
-  session: string,
-  params: Pick<
-    Parameters<typeof finalizeAgentBrowserProcessRecord>[0],
-    'cliArgs' | 'commandCompleted' | 'exitCode' | 'semanticSuccess'
-  >,
-): void {
-  const succeeded = params.commandCompleted && params.semanticSuccess && params.exitCode === 0;
-  if (params.cliArgs[0] === 'open') fleet.openSettled(session, succeeded);
-  else if (params.cliArgs[0] === 'close' && params.commandCompleted) fleet.closed(session);
 }
 
 /**
@@ -731,47 +731,29 @@ const AGENT_BROWSER_FLEET_LIFECYCLE_COMMANDS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Whether the process-table scan that rewrites the owned-process record has to run for one
- * agent-browser call.
+ * Whether the process-table scan that rewrites the owned-process record has to run for one call.
  *
- * Any failure may be the first command that finds the fleet died or restarted between calls, so
- * it refreshes; so do the {@link AGENT_BROWSER_FLEET_LIFECYCLE_COMMANDS} members, which launch,
- * end, and extend the fleet. A plain successful call
- * acts on a fleet the record already describes, and re-deriving that fleet means a process-tool
- * snapshot of every host process, which is the cost this seam exists to avoid.
- * {@link managedWebBrowserProcessRecordIsLive} answers for the recorded pids from one same-pid
- * probe instead. It is fail-closed: an empty, undecodable, or unanswered probe falls back to the
- * scan, so a live fleet this daemon adopted from a predecessor becomes owned through the record
- * again, and a fleet that died or restarted outside a lifecycle boundary is caught by the next
- * command that can no longer name every process the record still claims is alive.
+ * Any failure may be the first command that finds the fleet died or restarted, so it refreshes; so
+ * do the {@link AGENT_BROWSER_FLEET_LIFECYCLE_COMMANDS} members, which launch, end, and extend the
+ * fleet. A plain successful call acts on the fleet the record already describes, and re-deriving it
+ * costs a process-tool snapshot of every host process: the cost this seam avoids.
+ * {@link managedWebBrowserProcessRecordIsLive} answers for the recorded pids from one same-pid probe,
+ * asked of the host. It is fail-closed: an empty, undecodable, or unanswered probe falls back to the
+ * scan, so a fleet this daemon adopted from a predecessor is owned again, and one that died or
+ * restarted outside a lifecycle boundary is caught by the next command.
  */
 async function shouldRefreshAgentBrowserProcessRecord(
   params: Pick<
     Parameters<typeof finalizeAgentBrowserProcessRecord>[0],
-    'cliArgs' | 'commandCompleted' | 'semanticSuccess'
+    'cliArgs' | 'commandCompleted' | 'semanticSuccess' | 'options'
   >,
   store: OwnedProcessRecordStore,
 ): Promise<boolean> {
   if (!params.commandCompleted || !params.semanticSuccess) return true;
   const command = params.cliArgs[0];
   if (command !== undefined && AGENT_BROWSER_FLEET_LIFECYCLE_COMMANDS.has(command)) return true;
-  return !(await managedWebBrowserProcessRecordIsLive(store));
-}
-
-function canClearAgentBrowserRecord(
-  params: Pick<
-    Parameters<typeof finalizeAgentBrowserProcessRecord>[0],
-    'cliArgs' | 'commandCompleted' | 'exitCode' | 'semanticSuccess'
-  >,
-  otherOpenSessionCount: number,
-): boolean {
-  return (
-    params.commandCompleted &&
-    params.semanticSuccess &&
-    params.cliArgs[0] === 'close' &&
-    params.exitCode === 0 &&
-    otherOpenSessionCount === 0
-  );
+  const { host } = params.options.toolbox;
+  return !(await managedWebBrowserProcessRecordIsLive(store, host.processes));
 }
 
 async function cleanupProviderStartupOrphans(
@@ -779,11 +761,14 @@ async function cleanupProviderStartupOrphans(
   startingSession: string | undefined,
 ): Promise<void> {
   if (!options.openWebSessionNames) return;
-  const status = getManagedAgentBrowserStatus({ host: options.host, stateDir: options.stateDir });
+  const { host } = options.toolbox;
+  const status = getManagedAgentBrowserStatus({ host, stateDir: options.stateDir });
   if (!status.installed) return;
   try {
     await cleanupManagedAgentBrowserOrphansForProviderStartup(status, {
-      env: options.host.env,
+      env: host.env,
+      emitDiagnostic: host.emitDiagnostic,
+      processes: host.processes,
       openWebSessionNames: options.openWebSessionNames(),
       ...(startingSession === undefined ? {} : { startingSession }),
       ...(options.ownedProcessRecords === undefined
@@ -791,7 +776,7 @@ async function cleanupProviderStartupOrphans(
         : { ownedProcessRecords: options.ownedProcessRecords }),
     });
   } catch (error) {
-    emitDiagnostic({
+    host.emitDiagnostic({
       level: 'warn',
       phase: 'web_agent_browser_provider_orphan_cleanup_failed',
       data: { error: error instanceof Error ? error.message : String(error) },
@@ -820,7 +805,7 @@ function unwrapAgentBrowserJson(
     throw new AppError(
       'COMMAND_FAILED',
       'agent-browser command failed',
-      execFailureDetails(result, {
+      commandFailureDetails(result, {
         cmd: AGENT_BROWSER,
         args: cliArgs,
         stdout: result.stdout.slice(0, 500),
@@ -830,7 +815,16 @@ function unwrapAgentBrowserJson(
     );
   }
 
-  return Object.hasOwn(parsed, 'data') ? parsed.data : parsed;
+  const data = Object.hasOwn(parsed, 'data') ? parsed.data : parsed;
+  if (cliArgs[0] === 'close' && isJsonObject(data) && data.confirmation_required === true) {
+    throw new AppError('COMMAND_FAILED', 'agent-browser requires confirmation to close', {
+      cmd: AGENT_BROWSER,
+      args: cliArgs,
+      confirmationRequired: true,
+      hint: 'Leave the browser session idle so the managed backend can close it. See `agent-device help web`.',
+    });
+  }
+  return data;
 }
 
 function parseAgentBrowserJson(
@@ -934,10 +928,6 @@ function agentBrowserCliRefusalDispatch(parsed: JsonObject): {
     : {};
 }
 
-/**
- * The click reached the page but no editable field there took focus, so typing would go to nothing
- * or to whatever else holds focus. The fill is refused before it sends any text or key.
- */
 function textEntryFocusNotObservedError(x: number, y: number, cause: string): AppError {
   return new AppError(
     'COMMAND_FAILED',

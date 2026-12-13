@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import { ANDROID_IME_HELPER_FIXTURE_ARTIFACT } from '../../../src/__tests__/test-utils/android-ime-helper.ts';
+
 type AndroidImeAdbResult = {
   stdout: string;
   stderr: string;
@@ -15,7 +18,33 @@ export type AndroidProviderShellState = {
 const IME_INPUT_TEXT_ACTION = 'com.callstack.agentdevice.imehelper.ACTION_INPUT_TEXT_B64';
 const IME_CLEAR_TEXT_ACTION = 'com.callstack.agentdevice.imehelper.ACTION_CLEAR_TEXT';
 const IME_PACKAGE = 'com.callstack.agentdevice.imehelper';
-const IME_PROTOCOL = 'android-ime-helper-v1';
+const IME_PROTOCOL = 'android-ime-helper-v2';
+
+/**
+ * The v2 ordered acknowledgement the on-device helper prints for `am broadcast`, so scripted
+ * providers answer exactly what the host parses: codes and lengths only, never user text.
+ */
+export function androidImeBroadcastAckResult(
+  args: readonly string[],
+): AndroidImeAdbResult | undefined {
+  if (!argsStartWith(args, ['shell', 'am', 'broadcast']) || !args.includes('-p')) return undefined;
+  if (args[args.indexOf('-p') + 1] !== IME_PACKAGE) return undefined;
+  const action = valueAfter(args, '-a');
+  if (action === IME_CLEAR_TEXT_ACTION) {
+    return { stdout: 'Broadcast completed: result=1, data="utf16=0"\n', stderr: '', exitCode: 0 };
+  }
+  if (action === IME_INPUT_TEXT_ACTION) {
+    const encodedText = valueAfterPair(args, '--es', 'text');
+    const utf16 =
+      encodedText === undefined ? 0 : Buffer.from(encodedText, 'base64').toString('utf8').length;
+    return {
+      stdout: `Broadcast completed: result=1, data="utf16=${utf16}"\n`,
+      stderr: '',
+      exitCode: 0,
+    };
+  }
+  return { stdout: 'Broadcast completed: result=0\n', stderr: '', exitCode: 0 };
+}
 
 export function androidImeInputTextBroadcast(text: string): string[] {
   return [
@@ -63,16 +92,19 @@ export function androidImeLifecycleAdbResult(
   args: readonly string[],
   state: AndroidProviderShellState | undefined,
 ): AndroidImeAdbResult | undefined {
-  if (
-    key === 'shell cmd package list packages --show-versioncode com.callstack.agentdevice.imehelper'
-  ) {
-    // A newer provider-installed helper takes the actual durable activation/recovery path without
-    // adding an unrelated helper-installation fixture to each scenario.
+  if (key === 'shell dumpsys package com.callstack.agentdevice.imehelper') {
     return {
-      stdout: 'package:com.callstack.agentdevice.imehelper versionCode:999999\n',
+      stdout: `Package [${IME_PACKAGE}] (0):\n    versionCode=${ANDROID_IME_HELPER_FIXTURE_ARTIFACT.manifest.versionCode}\n`,
       stderr: '',
       exitCode: 0,
     };
+  }
+  if (key === `shell pm path ${IME_PACKAGE}`) {
+    return { stdout: `package:/data/app/${IME_PACKAGE}/base.apk\n`, stderr: '', exitCode: 0 };
+  }
+  if (args[0] === 'pull' && args[1] === `/data/app/${IME_PACKAGE}/base.apk` && args[2]) {
+    fs.copyFileSync(ANDROID_IME_HELPER_FIXTURE_ARTIFACT.apkPath, args[2]);
+    return { stdout: '1 file pulled\n', stderr: '', exitCode: 0 };
   }
   if (!state) return undefined;
   if (argsStartWith(args, ['shell', 'settings', 'get', 'secure']) && args[4]) {

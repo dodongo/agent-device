@@ -5,9 +5,50 @@ import path from 'node:path';
 import { spawn, spawnSync, type ChildProcess, type StdioOptions } from 'node:child_process';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { AppError, createRequestCanceledError } from '@agent-device/kernel/errors';
-import { createExecTraceContext, type ExecSettlementReason } from './exec-trace.ts';
+import { StringDecoder } from 'node:string_decoder';
+import {
+  AppError,
+  createRequestCanceledError,
+  type ReasonTable,
+} from '@agent-device/kernel/errors';
+import type {
+  CommandExecutorOverride,
+  CommandHostScope,
+  ExecDetachedChannel,
+  ExecDetachedExit,
+  ExecDetachedProcess,
+} from './exec-types.ts';
+import {
+  bindCommandLifecycle,
+  destroyCommandStreams,
+  killProcessTree,
+  commandSettlementReason,
+  createExecTraceContext,
+  normalizeTimeoutMs,
+  type ExecSettlementReason,
+} from './exec-trace.ts';
+export { signalProcessGroupBestEffort } from './exec-trace.ts';
 import type { EnvMap, HostEnvironment } from '@agent-device/kernel/source-value';
+
+export type {
+  CommandExecutorOverride,
+  ExecDetachedChannel,
+  ExecDetachedExit,
+  ExecDetachedProcess,
+} from './exec-types.ts';
+
+/**
+ * The refusals this module answers with when a host command cannot run or its result cannot be
+ * attributed to a host.
+ */
+const HOST_COMMAND_REASONS = {
+  // A subprocess exceeded the maximum output the host buffers.
+  outputLimit: { reason: 'command_output_limit' },
+  // A command needed the host environment and no `withCommandHost` scope wrapped the call.
+  hostEnvironmentUnscoped: { reason: 'host_environment_unscoped' },
+  // `xcrun` reported that the tool a command asked for is not in the selected developer dir.
+  xcrunToolNotFound: { reason: 'xcrun-tool-not-found' },
+} as const satisfies ReasonTable<'host commands'>;
 
 export type ExecResult = {
   stdout: string;
@@ -21,13 +62,19 @@ export type ExecResult = {
 export type ExecOptions = {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
+  /**
+   * Applied as the final word over the resolved spawn environment, so one child variable can be
+   * pinned without dropping the rest of the effective environment — `TZ` picks the zone a
+   * `ps -o lstart` read renders in, so replacing the whole `env` would move the identity clock.
+   */
+  envOverrides?: NodeJS.ProcessEnv;
   allowFailure?: boolean;
   binaryStdout?: boolean;
   stdin?: string | Buffer;
   timeoutMs?: number;
   detached?: boolean;
   signal?: AbortSignal;
-  /** Max stdout/stderr bytes for synchronous runs (default Node ~1MB). */
+  /** Max captured bytes per stream for runCmd and runCmdSync. runCmd is unlimited when omitted. */
   maxBuffer?: number;
   /**
    * How a deadline or a cancelled request stops the child. Without this it is SIGKILL at
@@ -56,18 +103,6 @@ type ExecDetachedOptions = ExecOptions & {
   stdio?: StdioOptions;
 };
 
-export type ExecDetachedExit = {
-  pid: number;
-  exitCode?: number;
-  signal?: NodeJS.Signals;
-  error?: string;
-};
-
-export type ExecDetachedProcess = {
-  pid: number;
-  exited: Promise<ExecDetachedExit>;
-};
-
 /**
  * Background runs have no `timeoutMs`: the callers are long-lived sessions (the
  * Android snapshot helper, the keep-hot xcodebuild runner, app-log capture), and
@@ -76,7 +111,7 @@ export type ExecDetachedProcess = {
  * `signal`; a caller that kills the child directly still waits for the streams to
  * drain, exactly as before.
  */
-export type ExecBackgroundOptions = Omit<ExecOptions, 'timeoutMs'> & {
+export type ExecBackgroundOptions = Omit<ExecOptions, 'timeoutMs' | 'maxBuffer'> & {
   /**
    * Capture stdout/stderr into the wait result when the child has piped stdio.
    * Set false when the caller owns, ignores, or forwards the streams.
@@ -87,12 +122,6 @@ export type ExecBackgroundOptions = Omit<ExecOptions, 'timeoutMs'> & {
 
 const BARE_COMMAND_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
 const WINDOWS_PATH_EXTENSIONS = ['.com', '.exe', '.bat', '.cmd'];
-export type CommandExecutorOverride = (
-  cmd: string,
-  args: readonly string[],
-  options: ExecOptions,
-) => Promise<ExecResult> | undefined;
-
 const commandExecutorOverrideScope = new AsyncLocalStorage<CommandExecutorOverride | undefined>();
 
 export async function withCommandExecutorOverride<T>(
@@ -107,11 +136,6 @@ export async function withCommandExecutorOverride<T>(
 export async function withoutCommandExecutorOverride<T>(fn: () => Promise<T>): Promise<T> {
   return await commandExecutorOverrideScope.run(undefined, fn);
 }
-
-type CommandHostScope = Readonly<{
-  host: HostEnvironment;
-  requestEnv: EnvMap | undefined;
-}>;
 
 const commandHostScope = new AsyncLocalStorage<CommandHostScope>();
 
@@ -139,7 +163,7 @@ export function commandHostEnvironment(): HostEnvironment {
   const scope = commandHostScope.getStore();
   if (!scope) {
     throw new AppError('COMMAND_FAILED', 'No host environment is bound to this command.', {
-      reason: 'host_environment_unscoped',
+      reason: HOST_COMMAND_REASONS.hostEnvironmentUnscoped.reason,
     });
   }
   return scope.host;
@@ -154,10 +178,18 @@ export function commandDeveloperDir(): string | undefined {
   return scope?.host.env.DEVELOPER_DIR || undefined;
 }
 
-function resolveSpawnEnv(env: NodeJS.ProcessEnv | undefined): NodeJS.ProcessEnv | undefined {
+function resolveSpawnEnv(
+  env: NodeJS.ProcessEnv | undefined,
+  overrides: NodeJS.ProcessEnv | undefined,
+): NodeJS.ProcessEnv | undefined {
   const scope = commandHostScope.getStore();
-  if (!scope) return env;
-  return { ...(env ?? scope.host.env), ...scope.requestEnv };
+  if (!scope) {
+    // Outside a host scope there is no captured environment to merge into: an explicit `env` is
+    // still honored with the overrides on top, and with neither the child inherits natively.
+    if (env === undefined) return overrides;
+    return { ...env, ...overrides };
+  }
+  return { ...(env ?? scope.host.env), ...scope.requestEnv, ...overrides };
 }
 
 export async function runCmd(
@@ -214,7 +246,7 @@ function runSpawnedCommand(
   return new Promise((resolve, reject) => {
     const child = spawn(executable, args, {
       cwd: options.cwd,
-      env: resolveSpawnEnv(options.env),
+      env: resolveSpawnEnv(options.env, options.envOverrides),
       stdio: ['pipe', 'pipe', 'pipe'],
       detached: options.detached,
       windowsHide: true,
@@ -227,6 +259,8 @@ function runSpawnedCommand(
     const stdoutChunks: Buffer[] | undefined =
       options.binaryStdout && options.captureOutput !== false ? [] : undefined;
     let stderr = '';
+    const outputBytes = { stdout: 0, stderr: 0 };
+    let exceededStream: 'stdout' | 'stderr' | undefined;
     let didTimeout = false;
     const timeoutMs = normalizeTimeoutMs(options.timeoutMs);
     let timeoutHandle: NodeJS.Timeout | null = null;
@@ -244,15 +278,29 @@ function runSpawnedCommand(
       if (finish(reason)) reject(error);
     }
     function settle(code: number | null): void {
-      const finalReason = abort.didAbort
-        ? 'abort'
-        : didTimeout
-          ? 'timeout'
-          : (code ?? 1) !== 0 && !options.allowFailure
-            ? 'exit_failure'
-            : 'success';
+      const finalReason = commandSettlementReason({
+        didAbort: abort.didAbort,
+        exceededStream,
+        didTimeout,
+        code,
+        allowFailure: options.allowFailure,
+      });
       if (!finish(finalReason)) return;
       const finalExitCode = code ?? 1;
+      if (!abort.didAbort && exceededStream && !didTimeout) {
+        reject(
+          new AppError('COMMAND_FAILED', `${executable} exceeded its output limit`, {
+            cmd,
+            args,
+            reason: HOST_COMMAND_REASONS.outputLimit.reason,
+            stream: exceededStream,
+            maxBuffer: options.maxBuffer,
+            stdout,
+            stderr,
+          }),
+        );
+        return;
+      }
       if (!abort.didAbort && didTimeout && timeoutMs) {
         reject(createTimeoutError(executable, cmd, args, timeoutMs, finalExitCode, stdout, stderr));
         return;
@@ -283,24 +331,17 @@ function runSpawnedCommand(
     // A deadline that fires after the child exited on its own still has to settle: the
     // group kill that would have ended the pipe holder can no longer run through a child
     // Node already reaped.
-    const settlement = createCommandKillSettlement({
-      killProcessTree: () => killProcessTree(child, options),
-      settle,
-    });
-    const abort = watchCommandAbort(options, () => {
-      execTrace.emit('abort');
-      settlement.requestKill();
-    });
+    const { settlement, abort } = bindCommandLifecycle(child, options, execTrace, settle);
     timeoutHandle = timeoutMs
       ? setTimeout(() => {
           execTrace.emit('deadline');
-          didTimeout = true;
+          didTimeout = exceededStream === undefined;
           settlement.requestKill();
         }, timeoutMs)
       : null;
 
-    if (!options.binaryStdout) child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
 
     void writeChildStdin(child, options.stdin).catch((error: unknown) => {
       if (abort.didAbort || didTimeout) return;
@@ -309,39 +350,53 @@ function runSpawnedCommand(
       killProcessTree(child, options);
     });
 
-    child.stdout.on('data', (chunk) => {
+    function acceptOutput(stream: 'stdout' | 'stderr', chunk: string | Buffer): boolean {
+      if (exceededStream) return false;
+      if (options.captureOutput === false || options.maxBuffer === undefined) return true;
+      outputBytes[stream] += Buffer.byteLength(chunk);
+      if (outputBytes[stream] <= options.maxBuffer) return true;
+      exceededStream = stream;
+      settlement.requestKill();
+      return false;
+    }
+
+    function appendText(stream: 'stdout' | 'stderr', text: string): void {
+      if (!text) return;
+      if (options.captureOutput !== false) {
+        if (stream === 'stdout') stdout += text;
+        else stderr += text;
+      }
+      if (stream === 'stdout') options.onStdoutChunk?.(text);
+      else options.onStderrChunk?.(text);
+    }
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (!acceptOutput('stdout', chunk)) return;
       if (options.binaryStdout) {
         stdoutChunks?.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
         return;
       }
-      const text = String(chunk);
-      if (options.captureOutput !== false) stdout += text;
-      options.onStdoutChunk?.(text);
+      appendText('stdout', stdoutDecoder.write(chunk));
     });
 
-    child.stderr.on('data', (chunk) => {
-      const text = String(chunk);
-      if (options.captureOutput !== false) stderr += text;
-      options.onStderrChunk?.(text);
+    child.stderr.on('data', (chunk: Buffer) => {
+      if (!acceptOutput('stderr', chunk)) return;
+      appendText('stderr', stderrDecoder.write(chunk));
+    });
+    child.stdout.on('end', () => {
+      if (!options.binaryStdout && !exceededStream) appendText('stdout', stdoutDecoder.end());
+    });
+    child.stderr.on('end', () => {
+      if (!exceededStream) appendText('stderr', stderrDecoder.end());
     });
 
     child.on('error', (err) => {
       execTrace.emit('error');
       fail(spawnRejectionError(abort, executable, cmd, args, err), 'spawn_error');
     });
-
-    child.once('exit', (code, signal) => {
-      execTrace.emit('exit', { exitCode: code, signal });
-      settlement.recordExit(code);
-    });
-    child.once('close', (code, signal) => {
-      execTrace.emit('close', { exitCode: code, signal });
-      settle(code);
-    });
   });
 }
 
-/** Returns the result with `signal` added when a signal terminated the process. */
 function execResult(ended: { signalCode: string | null }, result: ExecResult): ExecResult {
   return ended.signalCode ? { ...result, signal: ended.signalCode } : result;
 }
@@ -411,7 +466,7 @@ export function runCmdSync(
   const executable = normalizeExecutableCommand(cmd);
   const result = spawnSync(executable, args, {
     cwd: options.cwd,
-    env: resolveSpawnEnv(options.env),
+    env: resolveSpawnEnv(options.env, options.envOverrides),
     stdio: ['pipe', 'pipe', 'pipe'],
     encoding: options.binaryStdout ? undefined : 'utf8',
     input: options.stdin,
@@ -478,7 +533,7 @@ export function runCmdDetachedMonitored(
   const executable = normalizeExecutableCommand(cmd);
   const child = spawn(executable, args, {
     cwd: options.cwd,
-    env: resolveSpawnEnv(options.env),
+    env: resolveSpawnEnv(options.env, options.envOverrides),
     stdio: options.stdio ?? 'ignore',
     detached: true,
     windowsHide: true,
@@ -498,7 +553,20 @@ export function runCmdDetachedMonitored(
     });
   });
   child.unref();
-  return { pid, exited };
+  unrefDetachedChannel(child);
+  const channel: ExecDetachedChannel | undefined = child.channel
+    ? Object.freeze({
+        onMessage(listener: (message: unknown) => void): void {
+          child.on('message', listener);
+        },
+      })
+    : undefined;
+  return { pid, exited, ...(channel ? { channel } : {}) };
+}
+
+/** Unref the detached child's IPC channel when the runtime offers one; Bun's does not (oven-sh/bun#33593), and a throw here would abandon the started daemon and its registration lock (#5314). */
+export function unrefDetachedChannel(child: ChildProcess): void {
+  if (typeof child.channel?.unref === 'function') child.channel.unref();
 }
 
 export function runCmdBackground(
@@ -510,7 +578,7 @@ export function runCmdBackground(
   const execTrace = createExecTraceContext(cmd, undefined, commandHostScope.getStore()?.host.env);
   const child = spawn(executable, args, {
     cwd: options.cwd,
-    env: resolveSpawnEnv(options.env),
+    env: resolveSpawnEnv(options.env, options.envOverrides),
     stdio: options.stdio ?? ['ignore', 'pipe', 'pipe'],
     detached: options.detached,
     windowsHide: true,
@@ -572,25 +640,10 @@ export function runCmdBackground(
       }
       resolve({ stdout, stderr, exitCode: finalExitCode });
     }
-    const settlement = createCommandKillSettlement({
-      killProcessTree: () => killProcessTree(child, options),
-      settle,
-    });
-    const abort = watchCommandAbort(options, () => {
-      execTrace.emit('abort');
-      settlement.requestKill();
-    });
+    const { abort } = bindCommandLifecycle(child, options, execTrace, settle);
     child.on('error', (err) => {
       execTrace.emit('error');
       if (finish('error')) reject(spawnRejectionError(abort, executable, cmd, args, err));
-    });
-    child.once('exit', (code, signal) => {
-      execTrace.emit('exit', { exitCode: code, signal });
-      settlement.recordExit(code);
-    });
-    child.once('close', (code, signal) => {
-      execTrace.emit('close', { exitCode: code, signal });
-      settle(code);
     });
   });
 
@@ -708,7 +761,7 @@ function xcrunToolNotFoundDetails(stderr: string): Record<string, unknown> {
     ? `DEVELOPER_DIR ${developerDir}`
     : 'the developer dir selected by xcode-select (see xcode-select -p)';
   return {
-    reason: 'xcrun-tool-not-found',
+    reason: HOST_COMMAND_REASONS.xcrunToolNotFound.reason,
     developerDir: developerDir ?? null,
     hint: `xcrun could not find ${tool} in ${source}. Export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer (or your Xcode's path) before running agent-device, or run sudo xcode-select -s /Applications/Xcode.app.`,
   };
@@ -853,130 +906,6 @@ async function isFilePath(filePath: string): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-function normalizeTimeoutMs(value: number | undefined): number | undefined {
-  if (!Number.isFinite(value)) return undefined;
-  const timeout = Math.floor(value as number);
-  if (timeout <= 0) return undefined;
-  return timeout;
-}
-
-/**
- * A killed command settles when its direct child exits: descendants can keep inherited pipes
- * open indefinitely. Both kill/exit orderings must settle once without waiting for `close`.
- */
-type CommandKillSettlement = {
-  /** Signals the command's process tree, then settles the command if its child is gone. */
-  readonly requestKill: () => void;
-  /** Records the child's exit, then settles the command if a kill was already requested. */
-  readonly recordExit: (code: number | null) => void;
-};
-
-function createCommandKillSettlement(input: {
-  readonly killProcessTree: () => void;
-  readonly settle: (exitCode: number | null) => void;
-}): CommandKillSettlement {
-  let killRequested = false;
-  let exited = false;
-  let exitCode: number | null = null;
-  const settleIfKilledAndGone = (): void => {
-    if (killRequested && exited) input.settle(exitCode);
-  };
-  return {
-    requestKill: () => {
-      killRequested = true;
-      input.killProcessTree();
-      settleIfKilledAndGone();
-    },
-    recordExit: (code) => {
-      exited = true;
-      exitCode = code ?? 1;
-      settleIfKilledAndGone();
-    },
-  };
-}
-
-function watchCommandAbort(
-  options: Pick<ExecOptions, 'detached' | 'signal'>,
-  onKill: () => void,
-): { readonly didAbort: boolean; dispose: () => void } {
-  let didAbort = false;
-  const onAbort = () => {
-    didAbort = true;
-    onKill();
-  };
-  if (options.signal?.aborted) {
-    onAbort();
-  } else {
-    options.signal?.addEventListener('abort', onAbort, { once: true });
-  }
-  return {
-    get didAbort() {
-      return didAbort;
-    },
-    dispose: () => {
-      options.signal?.removeEventListener('abort', onAbort);
-    },
-  };
-}
-
-/**
- * Best-effort process-group signalling, shared by host-kit callers. This lives below
- * host-process.ts to avoid an import cycle. Only positive integer pids are accepted:
- * zero targets this process's group, and negative values can target unrelated processes.
- */
-export function signalProcessGroupBestEffort(pid: number, signal: NodeJS.Signals): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(-pid, signal);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-// Surviving descendants keep a detached process group reserved after its direct child exits.
-function killProcessTree(
-  child: ChildProcess,
-  options: Pick<ExecOptions, 'detached' | 'kill'>,
-): void {
-  if (!options.kill) {
-    signalProcessTree(child, options.detached, 'SIGKILL');
-    return;
-  }
-  // Escalation bounds graceful cleanup; the unref timer cannot keep a worker alive.
-  signalProcessTree(child, options.detached, options.kill.signal);
-  const escalation = setTimeout(
-    () => signalProcessTree(child, options.detached, 'SIGKILL'),
-    options.kill.graceMs,
-  );
-  escalation.unref();
-  child.once('exit', () => clearTimeout(escalation));
-}
-
-function signalProcessTree(
-  child: ChildProcess,
-  detached: boolean | undefined,
-  signal: NodeJS.Signals,
-): void {
-  if (detached && child.pid && process.platform !== 'win32') {
-    signalProcessGroupBestEffort(child.pid, signal);
-    return;
-  }
-  // A reaped, non-detached child can have its pid reassigned to an unrelated process.
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  child.kill(signal);
-}
-
-/**
- * A kill that cannot reach an inherited-pipe holder must at least stop this process
- * from holding the other end of those pipes open after it has settled.
- */
-function destroyCommandStreams(child: ChildProcess): void {
-  child.stdin?.destroy();
-  child.stdout?.destroy();
-  child.stderr?.destroy();
 }
 
 async function writeChildStdin(

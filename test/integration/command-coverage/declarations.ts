@@ -20,6 +20,8 @@ import {
   ANDROID_HOVER_RUNTIME_CONTRACT_EVIDENCE,
   ANDROID_INSTALL_SOURCE_CONTRACT_EVIDENCE,
   ANDROID_LIFECYCLE_CONTRACT_EVIDENCE,
+  ANDROID_LOCK_SCREEN_CONTRACT_EVIDENCE,
+  ANDROID_SHAKE_RUNTIME_CONTRACT_EVIDENCE,
   ANDROID_TELEPHONY_RUNTIME_CONTRACT_EVIDENCE,
   ANDROID_TV_REMOTE_RUNTIME_CONTRACT_EVIDENCE,
   ANDROID_UNINSTALL_CONTRACT_EVIDENCE,
@@ -27,7 +29,9 @@ import {
   APPLE_ACTION_BUTTON_FACT_EVIDENCE,
   APPLE_HARDWARE_BUTTON_FACT_EVIDENCE,
   APPLE_HOVER_DENIAL_EVIDENCE,
+  APPLE_LOCK_SCREEN_FACT_EVIDENCE,
   APPLE_NAVIGATION_FACTS_EVIDENCE,
+  APPLE_SHAKE_FACT_EVIDENCE,
   LINUX_HOVER_DENIAL_EVIDENCE,
   LINUX_PROVIDER_EVIDENCE,
   LINUX_RUNTIME_EVIDENCE,
@@ -442,7 +446,7 @@ const COMMAND_COVERAGE_DECLARATIONS = {
     ),
     linux: linux.contract(
       'packages/platform-linux/src/__tests__/clipboard.test.ts',
-      'writeLinuxClipboard uses xclip with stdin on X11',
+      'writeLinuxClipboard pipes the text to xclip on X11',
       'Linux clipboard writes through the supported X11 host-tool seam',
     ),
   },
@@ -951,7 +955,7 @@ const COMMAND_COVERAGE_DECLARATIONS = {
     // Promoted from command-contract to live: the desktop replay now clicks a resolved digit
     // button on real Linux hardware and the downstream wait only passes if the click landed
     // (formerly missed — AT-SPI extents were computed screen-absolute-wrong under GTK4; see
-    // linux/atspi-dump.py).
+    // packages/platform-linux/linux/atspi-dump.py).
     linux: linux.replayLive('the Linux desktop replay clicks a resolved calculator digit button'),
   },
   [C.fill]: {
@@ -1068,7 +1072,8 @@ const COMMAND_COVERAGE_DECLARATIONS = {
     ),
     // Promoted from command-contract to live: GTK4 gnome-calculator's entry previously exposed no
     // Text-interface content to selectors (a PyGObject binding call-pattern bug — see
-    // linux/atspi-dump.py), so no tree-level assertion could hold. Fixed, so the desktop replay's
+    // packages/platform-linux/linux/atspi-dump.py), so no tree-level assertion could hold. Fixed,
+    // so the desktop replay's
     // typed calculation now has a real wait assertion on the computed result.
     linux: linux.replayLive(
       'the Linux desktop replay types a calculation and its result is selectable',
@@ -1429,6 +1434,37 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       'the exact-owner runtime fact refuses an Action Button press on the Linux desktop',
     ),
   },
+  [C.shake]: {
+    androidEmulator: androidEmulator.contract(
+      ANDROID_SHAKE_RUNTIME_CONTRACT_EVIDENCE,
+      'the Android emulator advertises the console accelerometer shake and binds it; a physical device is refused by the fact',
+    ),
+    iosSimulator: iosSimulator.contract(
+      APPLE_SHAKE_FACT_EVIDENCE.path,
+      APPLE_SHAKE_FACT_EVIDENCE.test,
+      'the iOS simulator leaf advertises the simctl shake notification and binds it',
+    ),
+    macos: macos.contract(
+      APPLE_SHAKE_FACT_EVIDENCE.path,
+      APPLE_SHAKE_FACT_EVIDENCE.test,
+      'the exact-owner runtime fact refuses shake on the macOS host leaf',
+    ),
+    tvos: tvos.contract(
+      APPLE_SHAKE_FACT_EVIDENCE.path,
+      APPLE_SHAKE_FACT_EVIDENCE.test,
+      'the exact-owner runtime fact refuses shake on the tvOS leaf, which has no shake motion event',
+    ),
+    web: web.contract(
+      WEB_SYSTEM_SURFACE_DENIAL_EVIDENCE.path,
+      WEB_SYSTEM_SURFACE_DENIAL_EVIDENCE.test,
+      'the exact-owner runtime fact refuses shake on the web target',
+    ),
+    linux: linux.contract(
+      LINUX_RUNTIME_EVIDENCE.path,
+      LINUX_RUNTIME_EVIDENCE.test,
+      'the exact-owner runtime fact refuses shake on the Linux desktop',
+    ),
+  },
   [C.hardwareButton]: {
     androidEmulator: androidEmulator.contract(
       ANDROID_HARDWARE_BUTTON_RUNTIME_CONTRACT_EVIDENCE,
@@ -1458,6 +1494,37 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       LINUX_RUNTIME_EVIDENCE.path,
       LINUX_RUNTIME_EVIDENCE.test,
       'the exact-owner runtime fact refuses a hardware-button press on every Linux leaf',
+    ),
+  },
+  [C.lockScreen]: {
+    androidEmulator: androidEmulator.contract(
+      ANDROID_LOCK_SCREEN_CONTRACT_EVIDENCE,
+      'the Android emulator locks with KEYCODE_SLEEP, unlocks with KEYCODE_WAKEUP and wm dismiss-keyguard, and refuses a PIN lock before sending anything',
+    ),
+    iosSimulator: iosSimulator.contract(
+      'test/integration/provider-scenarios/ios-lock-screen.test.ts',
+      'Provider-backed integration iOS lock-screen sends lockScreen and unlockScreen to the runner and reads status on the host, without activating the app',
+      'the iOS simulator leaf sends the lock and unlock runner commands and reads status with notifyutil on the host, without activating the session app',
+    ),
+    macos: macos.contract(
+      APPLE_LOCK_SCREEN_FACT_EVIDENCE.path,
+      APPLE_LOCK_SCREEN_FACT_EVIDENCE.test,
+      'the exact-owner runtime fact refuses lock-screen on the macOS host leaf',
+    ),
+    tvos: tvos.contract(
+      APPLE_LOCK_SCREEN_FACT_EVIDENCE.path,
+      APPLE_LOCK_SCREEN_FACT_EVIDENCE.test,
+      'the exact-owner runtime fact refuses lock-screen on the tvOS leaf',
+    ),
+    web: web.contract(
+      WEB_SYSTEM_SURFACE_DENIAL_EVIDENCE.path,
+      WEB_SYSTEM_SURFACE_DENIAL_EVIDENCE.test,
+      'the exact-owner runtime fact refuses lock-screen on the web target',
+    ),
+    linux: linux.contract(
+      LINUX_RUNTIME_EVIDENCE.path,
+      LINUX_RUNTIME_EVIDENCE.test,
+      'the exact-owner runtime fact refuses lock-screen on the Linux desktop',
     ),
   },
   [C.fold]: {

@@ -1,8 +1,9 @@
-import { inspectProcessLock } from '@agent-device/host-kit/file';
+import { readProcessLock } from '@agent-device/host-kit/file';
 import { isProcessPid } from '@agent-device/host-kit/process';
-
-import type { DaemonCodeOrigin } from '@agent-device/host-kit/code-signature';
+import type { LoopbackConnectDenial } from './daemon-client-loopback-probe.ts';
+import type { DaemonCodeOrigin } from '@agent-device/host-kit/code-identity';
 import {
+  admitDaemonStateRoot,
   readDaemonCapabilities,
   readDaemonOwnership,
   readDaemonRecord,
@@ -39,10 +40,11 @@ export type DaemonInfo = {
   baseUrl?: string;
   remoteInstanceId?: string;
   remoteUpstreamInstanceId?: string;
+  /** Requests go on the checked RPC route, and no `/health` probe preceded them. */
+  checkedRpc?: true;
 };
 
-/**
- * Why a daemon is not the one this client would use. `transport` means alive but not on the
+/** Why a daemon is not the one this client would use. `transport` means alive but not on the
  * transport this client uses: the ladder only ever answers `unreachable` for it, and a caller that
  * must not kill a live daemon refines it with `observeLocalDaemon`.
  */
@@ -52,7 +54,12 @@ export type DaemonTakeoverCause = 'version' | 'code' | 'transport' | 'unreachabl
 export type DaemonTakeoverDecision =
   | { kind: 'reuse' }
   | { kind: 'replace'; reason: string; cause: DaemonTakeoverCause }
-  | { kind: 'refuseNewer'; daemonVersion: string; clientVersion: string };
+  | { kind: 'refuseNewer'; daemonVersion: string; clientVersion: string }
+  /**
+   * The host refused this client's connect to the registered daemon, so the client cannot tell
+   * whether that daemon lives. Nothing is replaced, retired, or signaled on this answer.
+   */
+  | { kind: 'connectDenied'; denial: LoopbackConnectDenial };
 
 export type DaemonObservationSettings = {
   paths: DaemonPaths;
@@ -88,9 +95,14 @@ export async function readRegisteredDaemon(
   paths: DaemonPaths,
   options: { required?: boolean } = {},
 ): Promise<DaemonInfo | null> {
+  // This is the client's ONE reader of the lock and `daemon.json`, and every route reaches it: the ensured
+  // transport the CLI and the MCP server use, the AI SDK tools, `createAgentDeviceClient`, `ensureDaemon`,
+  // an attach client, and a caller of this export directly. None of them pass `src/cli.ts`, so the root is
+  // admitted here, before the first byte of it is opened. Repair: a client creates nothing (#4649).
+  admitDaemonStateRoot({ paths, mode: 'repair' });
   const { processLockHoldsDaemonIdentity } =
     await import('@agent-device/daemon-contracts/daemon-registration');
-  const inspection = inspectProcessLock(paths.lockPath);
+  const inspection = readProcessLock(paths.lockPath);
   if (inspection.state === 'unproven') {
     const { daemonRegistrationUnprovenError } = await import('./daemon-lifecycle-errors.ts');
     throw daemonRegistrationUnprovenError(paths, inspection);
@@ -196,4 +208,15 @@ function readDaemonPort(value: unknown): number | undefined {
 
 export function isRemoteDaemon(info: DaemonInfo): boolean {
   return typeof info.baseUrl === 'string' && info.baseUrl.length > 0;
+}
+
+/** One line saying which daemon is replaced, where, and why. */
+export function formatDaemonTakeoverNotice(notice: {
+  stateDir: string;
+  previous: { pid: number; version?: string };
+  reason: string;
+}): string {
+  const { pid, version } = notice.previous;
+  const identity = version ? `pid ${pid}, v${version}` : `pid ${pid}`;
+  return `Replacing daemon (${identity}) in ${notice.stateDir}: ${notice.reason}\n`;
 }

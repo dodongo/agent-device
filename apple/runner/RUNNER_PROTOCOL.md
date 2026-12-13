@@ -167,7 +167,10 @@ non-empty title, the pop could not be confirmed, so nothing is tapped and the ru
 (`found=unprovable`). After the tap the runner reads that state again with a 0.05 s pause between
 reads. Only these changes from the state read before the tap answer `ok`: the number of bars, the
 number of `BackButton` buttons (such as none at the root), a `BackButton` label, or, for an
-unlabeled button, a bar title.
+unlabeled button, a bar title. Each read takes the `BackButton` buttons first. When the candidates'
+labels before the tap are not a subsequence of every `BackButton` label in tree order, no bars can
+keep them, so the read answers `ok` without a bar query, and a bar read that would fail or hang
+cannot turn that answer into `BACK_SWIPE_UNVERIFIED`.
 Frames are left out after the tap, because a tap that navigates nowhere can still move the button
 (a large-title collapse, a bar button that appears). A pop that keeps the same `BackButton` labels
 and bar count, such as one between two screens whose back buttons have the same title, answers
@@ -258,7 +261,8 @@ Each iOS back whose window context resolved logs one `AGENT_DEVICE_RUNNER_BACK_N
 line on every exit of the button path, a thrown tap included, with `found` (`skipped`,
 `unreadable`, `hung`, `moving`, `no`, `ambiguous`, `unprovable`, or `yes`), `pressed`, `confirmed` (`yes`, `no`,
 `hung`, or `-` before a tap), `lookupMs` (`0` when the read was
-skipped), and `confirmMs`. Each swipe logs one runner line, `AGENT_DEVICE_RUNNER_BACK_SWIPE_VERIFICATION`, on every exit, with its
+skipped), `confirmMs`, and `poppedBy` (`buttons` when the back buttons alone confirmed the pop, `bars`
+when the bar state confirmed it, or `-` when no pop was confirmed). Each swipe logs one runner line, `AGENT_DEVICE_RUNNER_BACK_SWIPE_VERIFICATION`, on every exit, with its
 `outcome` (`performed`, `refused`, `unconfirmed`, or `error` for a thrown failure), `code`, `changed`, `stableMs`, `justBeforeToAfterMs`, `gestureMs`, `maxCaptureMs`,
 `settleSamples`, and `settled`.
 
@@ -269,6 +273,12 @@ agent-device version, and a configured `iosXctestrunFile` must be too, so no pee
 (`runningForeground`, `runningBackground`, `runningBackgroundSuspended`, `notRunning`, `unknown`).
 It is a lifecycle read, so the activation preflight is skipped and the state reported is the one
 the app is in, not the one a repair would leave.
+
+On an iOS Simulator, the `fill` clear of a readable, non-empty, focused field presses Delete on the
+simulator keyboard HID service; an empty field gets no clear key. When the first read after that
+Delete still shows the value before it, the read repeats every `TextEntryTiming.pollInterval` until the
+value changes, for at most `TextEntryTiming.hidClearObservationWindow` (0.25 s) after that first read
+returns. The app handles the key 40–70 ms after its dispatch returns on an iPhone 17 simulator (iOS 27.0).
 
 The current command names and per-command traits are defined in:
 
@@ -321,6 +331,20 @@ last two press nothing. The host maps each to the code its command already refus
 (the first two to `UNSUPPORTED_OPERATION`, the macOS back refusal to the `COMMAND_FAILED` a code-less
 reply produced) and publishes its `details.reason`.
 
+`lockScreen` and `unlockScreen` answer only once SpringBoard's `com.apple.springboard.lockstate`
+reports the requested state; a lock also waits for the lock screen's date view or cover sheet
+window, and an unlock for `com.apple.springboard.hasBlankedScreen` to report the screen on. A swipe
+on a dark screen unlocks SpringBoard but leaves the screen off, so `unlockScreen` wakes a dark
+screen with the lock button before it swipes. On a dark screen that is still unlocked, the lock
+button can wake the screen instead of locking it, so `lockScreen` wakes it first and presses again
+only if it is still unlocked. The verification window starts after the lock button press or the unlock swipe returns,
+and the runner reads the state once more after its last wait. `LOCK_SCREEN_UNVERIFIED` means the
+state did not change in time, and `LOCK_SCREEN_SECURE` means the unlock swipe raised a passcode
+prompt, which the runner leaves unanswered. Either can follow a dispatch, so the host reports
+`details.dispatched: "unknown"` with `details.reason` `lock-screen-unverified` or
+`lock-screen-secure`. A runtime without XCUIDevice's lock button answers
+`HARDWARE_CONTROL_UNAVAILABLE` before pressing anything.
+
 `data` is command-specific. Common fields include snapshot nodes, text lookup results, gesture timing, visibility metadata, and screenshot or recording output details.
 
 Capture-plan snapshots carry `snapshotViewport`, the acquisition's declared viewport evidence.
@@ -329,15 +353,15 @@ Its shape is `{kind: "reported" | "derived", rect: {x, y, width, height}}` or
 `derived` and `missing` establish no screen origin.
 A root box used to validate presented nodes does not upgrade this evidence.
 
-A synthesized long press, scroll, or planned gesture reports how far it got; on iOS the CLI `swipe` is
+A synthesized tap, long press, scroll, or planned gesture reports how far it got; on iOS the CLI `swipe` is
 a planned fling `gesture` that runs as a synthesized drag, so it reports the same way.
 `SYNTHESIZED_GESTURE_NOT_DISPATCHED` means the iOS event synthesis refused before its event record was
 handed to XCTest, so the command sent nothing. It also covers a planned gesture refused on iOS while
 its window or display is resolved (the window cannot be named, or the sole display cannot be
 measured), before any synthesis. Any other refusal keeps `UNSUPPORTED_OPERATION`. `SYNTHESIZED_GESTURE_OUTCOME_UNKNOWN` means it failed after its event
 record was handed to XCTest. That is not confirmed delivery: the record can still fail before its
-events run. The gesture may have run, so the runner does not fall back to an XCTest gesture that
-would repeat it. A sequence long-press step reports the same two codes as the step's `errorCode`. The runner does not
+events run. The gesture may have run, so the runner does not repeat it. A synthesized gesture that
+fails refuses: the runner never replaces it with an XCTest coordinate gesture. A sequence long-press step reports the same two codes as the step's `errorCode`. The runner does not
 report a dispatch for the whole sequence: the daemon derives it from the step code when
 `completedSteps` is 0, and reports `dispatched: unknown` once an earlier step completed.
 
@@ -367,15 +391,17 @@ declaration for the current rules.
   [`RunnerTests+Snapshot.swift`](AgentDeviceRunner/AgentDeviceRunnerUITests/RunnerTests+Snapshot.swift) sets it. The daemon reads it in
   `resolveRunnerFatalReason` ([`runner-session.ts`](../../packages/apple-runner/src/runner-session.ts)).
 - **Runner error codes** (for example `RUNNER_BUSY`, `RUNNER_WEDGED`, `MAIN_THREAD_TIMEOUT`). On the runner
-  side, wire codes are declared in `RunnerWireErrorCode` ([`RunnerTests.swift`](AgentDeviceRunner/AgentDeviceRunnerUITests/RunnerTests.swift));
+  side, `RunnerWireErrorCode` and `RunnerPassThroughErrorCode` ([`RunnerErrorCodes.swift`](AgentDeviceRunner/AgentDeviceRunnerUITests/RunnerErrorCodes.swift))
+  hold the wire codes. `pnpm generate:runner-error-codes` writes that file from `RUNNER_ERROR_CODES` and
+  `RUNNER_PASS_THROUGH_CODES` in [`runner-contract.ts`](../../packages/apple-runner/src/runner-contract.ts). To add a code, edit the TypeScript declaration and run the generator.
   `RUNNER_BUSY` and `RUNNER_WEDGED` come from the busy gate in
   [`RunnerTests+CommandDispatch.swift`](AgentDeviceRunner/AgentDeviceRunnerUITests/RunnerTests+CommandDispatch.swift), and `MAIN_THREAD_TIMEOUT` from
   the main-thread watchdog in [`RunnerTests+Transport.swift`](AgentDeviceRunner/AgentDeviceRunnerUITests/RunnerTests+Transport.swift). The daemon
   classifies a runner-reported code in `classifyRunnerReportedError`
-  ([`runner-contract.ts`](../../packages/apple-runner/src/runner-contract.ts)): codes listed in `DIAGNOSTIC_ONLY_RUNNER_ERROR_CODES`
+  ([`runner-contract.ts`](../../packages/apple-runner/src/runner-contract.ts)): codes whose `RUNNER_ERROR_CODES` row is `diagnosticOnly`
   arrive as `COMMAND_FAILED` with `details.runnerErrorCode`, unless their row names the wire code the
-  caller already reads that family under. Other codes pass through as typed codes. A code with a
-  `RUNNER_REPORTED_ERROR_REASONS` row also publishes `details.reason`, so a caller never reads the
+  caller already reads that family under. Other codes pass through as typed codes. A code whose row
+  (`runnerErrorCodeRow`) names a `reason` also publishes `details.reason`, so a caller never reads the
   refusal off `message`. How the daemon reacts to a failure (retry, resend, session-fatal) is declared in
   `RUNNER_ERROR_RULES` and the helpers beside it
   ([`runner-error-classification.ts`](../../packages/apple-runner/src/runner-error-classification.ts)).

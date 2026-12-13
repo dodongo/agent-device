@@ -7,6 +7,8 @@ const SENSITIVE_ASSIGNMENT_RE =
 const URL_RE = /https?:\/\/[^\s"'<>]+/gi;
 const REDACTED_STRING_MAX_LENGTH = 400;
 const REDACTED_STDERR_MAX_LENGTH = 8192;
+/** Tool-authored recovery prose keeps the head of the final hint inside a bounded diagnostic. */
+const REDACTED_HINT_MAX_LENGTH = 8192;
 const TRUNCATION_SUFFIX = '...<truncated>';
 
 export function redactDiagnosticData<T>(input: T): T {
@@ -97,8 +99,11 @@ function boundRedactedString(value: string, keyHint?: string): string {
     const headLength = Math.ceil(retainedLength / 2);
     return `${value.slice(0, headLength)}${marker}${value.slice(-(retainedLength - headLength))}`;
   }
-  if (value.length <= REDACTED_STRING_MAX_LENGTH) return value;
-  return `${value.slice(0, REDACTED_STRING_MAX_LENGTH - TRUNCATION_SUFFIX.length)}${TRUNCATION_SUFFIX}`;
+  // `hint` is tool-authored recovery prose: the 400-character payload cap would hide the step the
+  // caller must take next, so it keeps a larger budget instead of passing through unbounded.
+  const maxLength = keyHint === 'hint' ? REDACTED_HINT_MAX_LENGTH : REDACTED_STRING_MAX_LENGTH;
+  if (value.length <= maxLength) return value;
+  return `${value.slice(0, maxLength - TRUNCATION_SUFFIX.length)}${TRUNCATION_SUFFIX}`;
 }
 
 function redactUrls(value: string): string {
@@ -139,4 +144,37 @@ function redactUrl(value: string): string | null {
   } catch {
     return null;
   }
+}
+
+// Terminal-safe output: text the CLI writes can name values a peer or a device chose (paths, labels,
+// messages), so C0, DEL and C1 characters are shown as escapes instead of reaching the terminal raw.
+
+/** C0 except newline and tab, DEL, and C1. Newline and tab are layout; every other one is escaped. */
+function isEscapedControl(code: number): boolean {
+  return (code < 0x20 && code !== 0x0a && code !== 0x09) || (code >= 0x7f && code <= 0x9f);
+}
+
+/** Replaces each character `escape` matches with its `render`ing, returning the input itself when none does. */
+function replaceCodes(
+  text: string,
+  escape: (code: number) => boolean,
+  render: (code: number) => string,
+): string {
+  let out = '';
+  let start = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (!escape(code)) continue;
+    out += text.slice(start, index) + render(code);
+    start = index + 1;
+  }
+  return start === 0 ? text : out + text.slice(start);
+}
+
+/**
+ * Text with C0 (except newline and tab), DEL and C1 characters shown as `\u00NN`. That is a JSON string escape too, so
+ * JSON text written through it still parses to the exact values. Text with nothing to escape is returned as is.
+ */
+export function escapeTerminalText(text: string): string {
+  return replaceCodes(text, isEscapedControl, (code) => `\\u${code.toString(16).padStart(4, '0')}`);
 }

@@ -1,6 +1,10 @@
 import type { HostEnvironment } from '@agent-device/kernel/source-value';
 import type { CliFlags } from '@agent-device/contracts/command';
-import type { LeaseDevice } from '@agent-device/contracts/client';
+import type { AgentDeviceClientConfig, LeaseDevice } from '@agent-device/contracts/client';
+import type {
+  CloudSessionBinding,
+  RemoteConnectionState,
+} from '@agent-device/remote/remote-connection-state';
 import type { AgentDeviceClient } from '@agent-device/command-surface';
 import type { CliCommandName } from '@agent-device/command-registry/catalog';
 import type { CommandProgressState } from '@agent-device/command-output';
@@ -18,6 +22,16 @@ export type ClientCommandParams = {
   commandProgress?: CommandProgressState;
   /** The device a proxy backend granted for the lease's device spec; `open` reports it. */
   leaseDevice?: LeaseDevice;
+  /** The record `disconnect` claimed before its client was built, or `null` when it claimed none. */
+  claimedConnection?: RemoteConnectionState | null;
+  /** The state root that supplied the claim, even when its profile selects another daemon root. */
+  claimedConnectionStateDir?: string;
+  /** Builds a client on this run's daemon transport for another daemon or host environment. */
+  clientFor?: (
+    config: AgentDeviceClientConfig,
+    host: HostEnvironment,
+    attachment?: { token: string; cloudSession: CloudSessionBinding },
+  ) => AgentDeviceClient;
 };
 
 /**

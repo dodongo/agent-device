@@ -5,7 +5,11 @@ import type { SessionSurface } from '@agent-device/contracts/session';
 import type { DeviceBootObservation } from '@agent-device/contracts/device-boot';
 import type { DaemonPlatformServices } from '../../core/platform-services.ts';
 import { unavailableDeviceRuntimeGateway } from './unavailable-device-runtime-gateway.ts';
-
+import {
+  checkLaunchedProcessFixture,
+  confirmLaunchedProcessStoppedFixture,
+  stopLaunchedDeviceProcessFixture,
+} from './launched-process-owner-fixture.ts';
 /**
  * The `DaemonPlatformServices` port as the daemon suites answer it: every member is a plain
  * `vi.fn` spy with a canned answer, never a re-implementation of a root platform rule. A suite
@@ -27,6 +31,12 @@ export function daemonPlatformServicesFixture(
     deviceBootObservation: Object.freeze({
       observeBootTimeMs: observeBootTimeMsFixture,
     }),
+    observeLocalAndroidAdbSerials: observeLocalAndroidAdbSerialsFixture,
+    launchedDeviceProcess: Object.freeze({
+      checkLaunchedProcess: checkLaunchedProcessFixture,
+      confirmLaunchedProcessStopped: confirmLaunchedProcessStoppedFixture,
+      stopLaunchedDeviceProcess: stopLaunchedDeviceProcessFixture,
+    }),
     ensureLocalDeviceReady: ensureLocalDeviceReadyFixture,
     resolveRequestedOpenSurface: resolveRequestedOpenSurfaceFixture,
     validateOpenRelaunchTarget: validateOpenRelaunchTargetFixture,
@@ -37,9 +47,10 @@ export function daemonPlatformServicesFixture(
 
 /** The canned runner-session observation: no live runner on any device. */
 const observeRunnerSessionFixture = vi.fn(async (_deviceId: string) => undefined);
+const observeLocalAndroidAdbSerialsFixture = vi.fn(async () => undefined);
 /** The canned foreground answer: nothing observable to name a sole foreground app. */
 const resolveSoleForegroundAppFixture = vi.fn(
-  async (_params: Readonly<{ simulatorSetPath?: string }>) => undefined,
+  async (_params: Readonly<{ deviceId: string; simulatorSetPath?: string }>) => undefined,
 );
 
 /**

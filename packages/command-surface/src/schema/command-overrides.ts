@@ -4,24 +4,76 @@ import type { LocalCliCommandName } from '@agent-device/command-registry/catalog
 import type { CommandSchema } from '@agent-device/command-registry/command-schema';
 import {
   COMMON_COMMAND_SUPPORTED_FLAG_KEYS,
+  CONNECT_METRO_HINT_FLAGS,
   LEASE_DEVICE_SPEC_FLAGS,
   METRO_PREPARE_FLAGS,
 } from '@agent-device/command-registry/flag-groups';
 
 type SchemaOnlyCliCommandName = Exclude<LocalCliCommandName, CommandName>;
 
+const CONNECT_ALLOWED_FLAGS = [
+  'target',
+  'remoteConfig',
+  'daemonBaseUrl',
+  'tenant',
+  'runId',
+  'leaseId',
+  'leaseBackend',
+  'providerApp',
+  'providerOsVersion',
+  'providerDeviceType',
+  'providerProject',
+  'providerBuild',
+  'providerSessionName',
+  'providerDeviceOrientation',
+  'providerGeoLocation',
+  'providerTimezone',
+  'providerAppiumVersion',
+  'providerLanguage',
+  'providerLocale',
+  'providerNetworkProfile',
+  'providerCustomNetwork',
+  'providerNoResignApp',
+  'providerNetworkLogs',
+  'providerNetworkHosts',
+  'awsProjectArn',
+  'awsDeviceArn',
+  'awsAppArn',
+  'awsRegion',
+  'awsInteractionMode',
+  ...LEASE_DEVICE_SPEC_FLAGS,
+  'force',
+  'noLogin',
+  'vendor',
+  'maxMinutes',
+  'maxUsd',
+  'appUrl',
+  'needs',
+  'showViewer',
+] as const;
+
+const CONNECT_SUPPORTED_FLAGS = [
+  'stateDir',
+  'daemonAuthToken',
+  'session',
+  'platform',
+  'device',
+  ...METRO_PREPARE_FLAGS,
+  ...CONNECT_METRO_HINT_FLAGS,
+  'launchUrl',
+] as const;
+
 const SCHEMA_ONLY_CLI_COMMAND_SCHEMAS = {
   plugins: {
     text: {
       summary: 'Manage installed provider plugins',
       description:
-        'Install, list, update, or remove npm provider plugins in AGENT_DEVICE_HOME (default ~/.agent-device). Changes take effect after restarting the local daemon. list works offline and, when a daemon is running for --state-dir, also reports the providers it registered. Use --json for structured results.',
+        'Install, list, update, or remove plugins in AGENT_DEVICE_HOME (default ~/.agent-device). A bare first-party package name selects the running CLI version. Use @version or @tag to choose a release explicitly. Changes take effect after restarting the local daemon. list works offline. If a daemon is running for --state-dir, every action also reports its plugins, including dormant and failed claims. Use --json for the full inventory. For a local tarball, use a path starting with ./ or ../, or an absolute path.',
     },
     usageOverride:
-      'plugins list [--state-dir <path>]|add <package[@version]>|update <package>|remove <package>',
+      'plugins list|add <package[@version]|path.tgz>|update <package>|remove <package> [--state-dir <path>]',
     listUsageOverride: 'plugins',
-    positionalArgs: ['list|add|update|remove', 'package?'],
-    flagsByAction: { list: ['stateDir'], add: [], update: [], remove: [] },
+    positionalArgs: ['list|add|update|remove', 'package-or-path?'],
     supportedFlags: ['stateDir'],
   },
   cdp: {
@@ -39,12 +91,21 @@ const SCHEMA_ONLY_CLI_COMMAND_SCHEMAS = {
   auth: {
     text: {
       summary: 'Manage cloud login state',
-      description: 'Manage cloud login state used by remote daemon and cloud device workflows.',
+      description:
+        'Manage cloud login state used by remote daemon and cloud device workflows. login keeps a stored, unexpired CLI session for the configured cloud and reports it; use --force to sign in again.',
     },
-    usageOverride: 'auth status|login|logout',
+    usageOverride: 'auth status|login [--force]|logout',
     listUsageOverride: 'auth',
     positionalArgs: ['status|login|logout'],
-    supportedFlags: ['remoteConfig', 'stateDir'],
+    allowedFlags: ['force'],
+    usageFlags: [],
+    flagsByAction: { status: [], login: ['force'], logout: [] },
+    flagDescriptionOverrides: {
+      force: 'Sign in again over a valid CLI session',
+    },
+    supportedFlags: ['stateDir'],
+    // A config or env default must not skip a stored session: only a typed --force signs in again.
+    explicitOnlyFlags: ['force'],
   },
   daemon: {
     text: {
@@ -65,7 +126,7 @@ const SCHEMA_ONLY_CLI_COMMAND_SCHEMAS = {
     text: {
       summary: 'Inspect and recover enforced local device ownership without a daemon',
       description:
-        'Inspect enforced host-local device ownership claims without starting or contacting a daemon; status --stale only inspects proven-stale claims. release --stale settles a provably dead owner through exact-owner resource reconciliation and clears its claim last — live and uncertain owners always fail closed. Automatic reclamation still occurs during open and daemon startup.',
+        'Inspect enforced host-local device ownership claims without starting or contacting a daemon; status --stale only inspects proven-stale claims. release --stale settles a reclaimable owner (its process exited, or a newer daemon replaced it, even if the replaced daemon still runs) through exact-owner resource reconciliation and clears its claim last — every other owner is refused. An Android screen recording that owner left also settles once its device has completed a later boot, with credential storage unlocked, and no longer holds it. Automatic reclamation still occurs during open and daemon startup.',
     },
     usageOverride:
       'device status|release [--platform <platform>] [--udid <udid>] [--serial <serial>]',
@@ -79,55 +140,17 @@ const SCHEMA_ONLY_CLI_COMMAND_SCHEMAS = {
     text: {
       summary: 'Configure remote or provider state',
       description:
-        'Configure remote access without allocating a device. Direct providers validate credentials/resources before saving state and print the exact device/app preparation needed before open. AGENT_DEVICE_CLOUD_BASE_URL is the bridge/control-plane API origin; use AGENT_DEVICE_DAEMON_AUTH_TOKEN=adc_live_... for CI/service-token automation.',
+        'List cloud offerings or start a hosted session with a CLI login or AGENT_DEVICE_CLOUD_API_KEY. For a custom cloud API, set AGENT_DEVICE_CLOUD_API_KEY_ORIGIN to the same origin as AGENT_DEVICE_CLOUD_BASE_URL. Use AGENT_DEVICE_DAEMON_AUTH_TOKEN for direct remote daemon connections. Direct providers validate credentials and resources before saving state and print any preparation needed before open.',
     },
     usageOverride:
-      'connect [provider] [--remote-config <path>] [--daemon-base-url <url>] [--tenant <id>] [--run-id <id>] [--lease-id <id>] [--lease-backend <backend>] [--force] [--no-login]',
+      'connect [cloud] list [--platform ios|android] [--form <form>] [--device <model>] [--os <version>] [--vendor <id>] [--live] [--json] | connect cloud [--platform ios|android] [--vendor <id>] [--max-minutes <minutes>] [--max-usd <decimal>] [--app-url <url>] [--needs <capability,...>] [--device <model>] [--os <version>] [--show-viewer] | connect [provider] [--target <target>] [--remote-config <path>] [--daemon-base-url <url>] [--tenant <id>] [--run-id <id>] [--lease-id <id>] [--lease-backend <backend>] [--force] [--no-login]',
     usageFlags: [],
     listUsageOverride: 'connect',
-    positionalArgs: ['provider?'],
-    allowedFlags: [
-      'remoteConfig',
-      'daemonBaseUrl',
-      'tenant',
-      'runId',
-      'leaseId',
-      'leaseBackend',
-      'providerApp',
-      'providerOsVersion',
-      'providerDeviceType',
-      'providerProject',
-      'providerBuild',
-      'providerSessionName',
-      'providerDeviceOrientation',
-      'providerGeoLocation',
-      'providerTimezone',
-      'providerAppiumVersion',
-      'providerLanguage',
-      'providerLocale',
-      'providerNetworkProfile',
-      'providerCustomNetwork',
-      'providerNoResignApp',
-      'providerNetworkLogs',
-      'providerNetworkHosts',
-      'awsProjectArn',
-      'awsDeviceArn',
-      'awsAppArn',
-      'awsRegion',
-      'awsInteractionMode',
-      ...LEASE_DEVICE_SPEC_FLAGS,
-      'force',
-      'noLogin',
-    ],
-    supportedFlags: [
-      'stateDir',
-      'daemonAuthToken',
-      'session',
-      'platform',
-      'device',
-      ...METRO_PREPARE_FLAGS,
-      'launchUrl',
-    ],
+    positionalArgs: ['provider?|list'],
+    allowedFlags: CONNECT_ALLOWED_FLAGS,
+    supportedFlags: [...CONNECT_SUPPORTED_FLAGS, 'live', 'form'],
+    explicitOnlyFlags: ['target'],
+    flagDescriptionOverrides: { force: 'Replace an active connection' },
   },
   connection: {
     text: {
@@ -145,8 +168,9 @@ const SCHEMA_ONLY_CLI_COMMAND_SCHEMAS = {
       description: 'Disconnect remote daemon state, stop owned Metro companion, and release lease',
     },
     listUsageOverride: 'disconnect',
-    allowedFlags: ['shutdown'],
-    supportedFlags: ['remoteConfig', 'stateDir', 'session'],
+    allowedFlags: ['shutdown', 'forget'],
+    explicitOnlyFlags: ['forget'],
+    supportedFlags: ['remoteConfig', 'stateDir', 'session', 'daemonAuthToken'],
   },
   mcp: {
     text: {
@@ -160,7 +184,7 @@ const SCHEMA_ONLY_CLI_COMMAND_SCHEMAS = {
     text: {
       summary: 'Expose a local daemon through an HTTP tunnel',
       description:
-        'Expose the local daemon HTTP contract through a tunnel-friendly reverse proxy.\n\nRun this on the host that has access to simulators/devices, expose the printed local proxy URL through a tunnel, then point another machine at the tunnel URL with connect proxy.\n\nThe proxy starts or reuses a local HTTP daemon, accepts /health, /rpc, /upload and resumable /upload/* routes, and /artifacts plus /artifacts/*, and also accepts the same routes under /agent-device/*. Health is unauthenticated for reachability probes. Other routes require the generated bearer token printed at startup, or the explicit --daemon-auth-token value when provided. The proxy rewrites authorized client requests to the upstream daemon token instead of exposing the local daemon token.\n\nFor a TLS-terminated tunnel, set --public-origin to the public HTTP(S) origin, for example --public-origin https://public.example:8443. Forwarded and X-Forwarded-* headers do not select upload ticket origins. For an ephemeral tunnel, obtain its public name first, then configure and restart the proxy. Without a fixed origin, Node uses the actual socket scheme and validated Host.\n\nUse the /agent-device base path when connecting through cloudflared, ngrok, or another shared origin. Treat the bearer token as a secret; anyone with it can control the proxied daemon. This direct proxy flow does not use agent-device auth.\n\nRemote captures write generated artifacts on the daemon. Screenshot, recording, performance, and trace paths select downloads on the client; they never select host files. Direct RPC callers download returned artifact IDs through /artifacts/<id>. Remote requests ignore client cwd and refuse host tooling paths and --launch-console. A fresh open --save-script=<path> arms recording; after each recorded action the client refreshes that caller file, and close writes the final script there. Remote session save-script, close/replay --save-script, and --save-script in batch steps remain refused.\n\nExamples:\n  cloudflared tunnel --url http://127.0.0.1:4310\n  agent-device proxy --port 4310 --public-origin https://example.trycloudflare.com\n  agent-device connect proxy --daemon-base-url https://example.trycloudflare.com/agent-device --daemon-auth-token <token>',
+        'Expose the local daemon HTTP contract through a tunnel-friendly reverse proxy.\n\nRun this on the host that has access to simulators/devices, expose the printed local proxy URL through a tunnel, then point another machine at the tunnel URL with connect proxy.\n\nThe proxy starts or reuses a local HTTP daemon, accepts /health, /rpc, /upload and resumable /upload/* routes, and /artifacts plus /artifacts/*, and also accepts the same routes under /agent-device/*. Health is unauthenticated for reachability probes. Other routes require the generated bearer token printed at startup, or the explicit --daemon-auth-token value when provided. The proxy rewrites authorized client requests to the upstream daemon token instead of exposing the local daemon token.\n\nFor a TLS-terminated tunnel, set --public-origin to the public HTTP(S) origin, for example --public-origin https://public.example:8443. Forwarded and X-Forwarded-* headers do not select upload ticket origins. For an ephemeral tunnel, obtain its public name first, then configure and restart the proxy. Without a fixed origin, Node uses the actual socket scheme and validated Host.\n\nUse the /agent-device base path when connecting through cloudflared, ngrok, or another shared origin. Treat the bearer token as a secret; anyone with it can control the proxied daemon. This direct proxy flow does not use agent-device auth.\n\nRemote captures write generated artifacts on the daemon. Screenshot, performance, and trace paths select downloads on the client; they never select host files. A remote recording downloads to the path named by the record stop request, or otherwise to the working directory with a warning. Direct RPC callers download returned artifact IDs through /artifacts/<id>. Remote requests ignore client cwd and refuse host tooling paths and --launch-console. A fresh open --save-script=<path> arms recording; after each recorded action the client refreshes that caller file, and close writes the final script there. Remote session save-script, close/replay --save-script, and --save-script in batch steps remain refused.\n\nExamples:\n  cloudflared tunnel --url http://127.0.0.1:4310\n  agent-device proxy --port 4310 --public-origin https://example.trycloudflare.com\n  agent-device connect proxy --daemon-base-url https://example.trycloudflare.com/agent-device --daemon-auth-token <token>',
     },
     listUsageOverride: 'proxy',
     allowedFlags: ['proxyHost', 'proxyPort', 'publicOrigin', 'daemonAuthToken', 'stateDir'],
@@ -169,11 +193,16 @@ const SCHEMA_ONLY_CLI_COMMAND_SCHEMAS = {
     text: {
       summary: 'Pause agent interactions while a person controls a device',
       description:
-        'Temporarily hand control of the active remote lease device to a person. The foreground command pauses state-changing agent commands, renews the hold until Ctrl+C, and then releases it. Read-only diagnostics remain available. Uses the active connection and --session, with normal tenant and lease admission. status lists holds on that device; release removes a hold owned by the admitted lease. The host-only /admin/human-control/holds API uses the separate local daemon token. Holds do not survive daemon restart. Local takeover without a remote device lease is not supported.',
+        'Temporarily hand control of a device to a person. The foreground command pauses state-changing agent commands on the active remote lease device, renews the hold until Ctrl+C, and then releases it. Read-only diagnostics remain available. It uses the active connection and --session, with normal tenant and lease admission. status lists the holds the admitted lease can see. release removes a hold owned by the admitted lease. hold pins the device of the admitted lease for a script: device mutations served by that lease refuse with DEVICE_IN_USE until the TTL passes or release removes the hold, and reads keep working. The hold takes backend, provider and device identity only from the admitted lease. While it is active, device mutations and allocation from any device-scoped lease this daemon serves for that device refuse with DEVICE_IN_USE (human_control_active), and reads keep working. Holds do not survive daemon restart; re-establish them after reconnecting. Local takeover without a remote device lease is not supported.',
     },
-    usageOverride: 'takeover [status | release <hold-id>] [--session <name>]',
-    listUsageOverride: 'takeover [status|release]',
-    positionalArgs: ['status|release?', 'hold-id?'],
+    usageOverride: 'takeover [status | hold | release <hold-id>] [--session <name>]',
+    listUsageOverride: 'takeover [status|hold|release]',
+    positionalArgs: ['status|hold|release?', 'hold-id?'],
+    flagsByAction: {
+      hold: ['reason', 'ttlMs', 'session', 'tenant', 'runId', 'leaseId'],
+      status: ['session', 'tenant', 'runId', 'leaseId', 'sessionIsolation', 'daemonTransport'],
+      release: ['session', 'tenant', 'runId', 'leaseId', 'sessionIsolation', 'daemonTransport'],
+    },
     supportedFlags: [
       'stateDir',
       'session',
@@ -186,6 +215,8 @@ const SCHEMA_ONLY_CLI_COMMAND_SCHEMAS = {
       'leaseId',
       'leaseBackend',
       'sessionIsolation',
+      'reason',
+      'ttlMs',
     ],
   },
   'react-devtools': {
@@ -205,7 +236,7 @@ const SCHEMA_ONLY_CLI_COMMAND_SCHEMAS = {
     text: {
       summary: 'Manage web automation backend',
       description:
-        'Install and inspect the managed web automation backend used by --platform web.\n\nFirst-run flow:\n  agent-device web setup\n  agent-device open "https://example.com" --platform web\n  agent-device snapshot -i --platform web\n  agent-device close --platform web\n\nRuntime web commands do not install the backend implicitly. If the managed backend is missing, run agent-device web setup. The backend is resolved only from the managed install in the effective agent-device state dir.\n\nUse web setup to install or reuse the pinned backend. Use web doctor after setup to verify browser backend health.',
+        'Install and inspect the managed web automation backend used by --platform web.\n\nFirst-run flow:\n  agent-device web setup\n  agent-device open "https://example.com" --platform web\n  agent-device snapshot -i --platform web\n  agent-device close --platform web\n\nRuntime web commands do not install the backend implicitly. If the managed backend is missing, run agent-device web setup. The backend is resolved only from the managed install in the effective agent-device state dir.\n\nUse web setup to install or reuse the pinned backend. Use web doctor after setup to verify browser backend health. Set AGENT_BROWSER_CDP to a browser port or WebSocket URL before setup to install only the backend for an existing browser. Set it in the daemon environment for web commands too. Run setup with AGENT_BROWSER_CDP unset to add Chrome later. In attach-only mode, web doctor checks the backend executable and that AGENT_BROWSER_CDP is set.',
     },
     usageOverride: 'web setup | web doctor',
     listUsageOverride: 'web setup|doctor',
