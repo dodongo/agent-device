@@ -5,13 +5,13 @@ import {
   registerRequestAbort,
 } from '@agent-device/host-kit/request';
 import { createLiveTestHostEnvironment, mkdtempForTestSync } from '@agent-device/test-kit';
-import { makeIosSession } from '../../../__tests__/support/session-factories.ts';
-import type { DaemonInvokeFn } from '../../../core/daemon-request.ts';
-import { SessionStore } from '../../../core/session-store.ts';
-import { runReplayForTest } from './replay-command-fixture.ts';
-import { baseReplayRequest, writeReplayFile } from './session-replay-runtime.fixtures.ts';
+import { makeIosSession } from '../../__tests__/support/session-factories.ts';
+import type { DaemonInvokeFn } from '../../core/daemon-request.ts';
+import { SessionStore } from '../../core/session-store.ts';
+import { runReplayForTest } from './replay-runtime/replay-command-fixture.ts';
+import { baseReplayRequest, writeReplayFile } from './replay-runtime/session-replay-runtime.fixtures.ts';
 
-vi.mock('../../../core/snapshot-interactor-capture.ts', () => ({
+vi.mock('../../core/snapshot-interactor-capture.ts', () => ({
   captureSnapshotWithInteractor: vi.fn().mockRejectedValue(new Error('capture unavailable')),
 }));
 
