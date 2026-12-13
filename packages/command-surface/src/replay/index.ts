@@ -182,6 +182,7 @@ const replayCliSchema = {
     'replayMaestro',
     ...REPLAY_FLAGS,
     ...METRO_RELOAD_FLAGS,
+    'replayEnvStdin',
     'replayFrom',
     'replayPlanDigest',
     'replayKeepSession',

@@ -372,6 +372,43 @@ test('an open that prepares Metro replaces an ended lease before the bridge setu
   fs.rmSync(ws.root, { recursive: true, force: true });
 });
 
+test.each([true, false])(
+  'replay --env-stdin reads once only after the heartbeat succeeds (%s)',
+  async (heartbeatSucceeds) => {
+    const ws = workspace();
+    fs.writeFileSync(path.join(ws.project, 'flow.ad'), 'fill id="field" "${TOKEN}"\n');
+    const pipe = Readable.from([Buffer.from('{"TOKEN":"synthetic-secret"}')]);
+    const stdin = vi.spyOn(process, 'stdin', 'get').mockReturnValue(pipe as typeof process.stdin);
+
+    try {
+      const result = await run(ws, ['replay', 'flow.ad', '--env-stdin'], async (request) => {
+        if (request.command === 'lease_heartbeat') {
+          assert.equal(pipe.readableDidRead, false);
+          if (heartbeatSucceeds) return leaseAnswer(request);
+          throw new AppError('UNAUTHORIZED', 'Lease scope mismatch', {
+            reason: 'LEASE_SCOPE_MISMATCH',
+          });
+        }
+        assert.equal(request.command, 'replay');
+        assert.deepEqual(request.flags?.replayEnv, ['TOKEN=synthetic-secret']);
+        throw admissionRefusal('no');
+      });
+
+      assert.equal(result.code, 1, result.stdout);
+      assert.deepEqual(
+        commandsOf(result),
+        heartbeatSucceeds ? ['lease_heartbeat', 'replay'] : ['lease_heartbeat'],
+      );
+      assert.equal(stdin.mock.calls.length, heartbeatSucceeds ? 1 : 0);
+      assert.equal(pipe.readableDidRead, heartbeatSucceeds);
+      assert.doesNotMatch(result.stdout + result.stderr, /synthetic-secret/);
+    } finally {
+      stdin.mockRestore();
+      fs.rmSync(ws.root, { recursive: true, force: true });
+    }
+  },
+);
+
 test('a lease scope refusal arrives before fill --text-stdin reads the pipe', async () => {
   const pipe = Readable.from(['piped-secret']);
   const stdin = vi.spyOn(process, 'stdin', 'get').mockReturnValue(pipe as typeof process.stdin);

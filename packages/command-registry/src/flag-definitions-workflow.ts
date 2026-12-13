@@ -69,6 +69,16 @@ export const WORKFLOW_FLAG_DEFINITIONS: readonly FlagDefinition[] = [
     recorded: false,
   },
   {
+    key: 'replayEnvStdin',
+    names: ['--env-stdin'],
+    type: 'boolean',
+    usageLabel: '--env-stdin',
+    usageDescription:
+      'Replay: read a piped UTF-8 JSON object of native variables (up to 64 KiB); use sensitive values only as the entire fill text, e.g. ${PASSWORD}',
+    projectConfig: false,
+    recorded: false,
+  },
+  {
     key: 'failFast',
     names: ['--fail-fast'],
     type: 'boolean',
