@@ -199,6 +199,8 @@ test.each([
   'predates mutation',
   'ambiguous',
   'no probe',
+  'windowed',
+  'windowed close',
   'old resolution',
   'wrong identity',
 ] as const)(
@@ -214,10 +216,18 @@ test.each([
       captureMs: 60,
       simulatorPair: () => ({
         previous,
-        previousAt: reason === 'predates mutation' ? -100 : reason === 'too close' ? 11 : -50,
+        previousAt:
+          reason === 'predates mutation'
+            ? -100
+            : reason === 'too close' || reason === 'windowed close'
+              ? 11
+              : -50,
         currentAt: reason === 'old resolution' ? 10 : 60,
       }),
-      receiver: reason === 'no probe' ? undefined : async () => ({ kind: 'target' }),
+      receiver:
+        reason === 'no probe'
+          ? undefined
+          : async () => ({ kind: reason.startsWith('windowed') ? 'inapplicable' : 'target' }),
     });
     await harness.device.interactions.press(selector('label="Slide target"'), {
       session: 'default',

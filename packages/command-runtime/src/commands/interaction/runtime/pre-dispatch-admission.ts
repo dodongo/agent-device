@@ -76,10 +76,22 @@ export async function admitResolvedTarget(
     const pair = observation && runtime.backend.simulatorMotionPair?.(observation);
     return screenMotion(runtime, options, resolved, pair);
   });
-  const admitted =
-    screening.kind === 'pass'
-      ? resolved
-      : await awaitRest(runtime, options, params, resolved, screening.wait, budget);
+  let admitted: ResolvedInteractionTarget = resolved;
+  if (screening.kind === 'wait') {
+    let wait = screening.wait;
+    if (
+      wait.stationaryMs !== undefined &&
+      (await refuseUnreachedTarget(runtime, options, params.action, resolved, budget.read)) ===
+        'target'
+    ) {
+      if (wait.stationaryMs >= wait.policy.quietMs) {
+        assertWithinBudget(budget);
+        return resolved;
+      }
+      wait = { ...wait, firstLookAtMs: budget.clock.now() };
+    }
+    admitted = await awaitRest(runtime, options, params, resolved, wait, budget);
+  }
   await refuseUnreachedTarget(runtime, options, params.action, admitted, budget.read);
   assertWithinBudget(budget);
   return admitted;
@@ -253,7 +265,7 @@ async function refuseUnreachedTarget(
     read: (signal: AbortSignal | undefined) => Promise<T>,
     until?: 'deadline',
   ) => Promise<T>,
-): Promise<void> {
+): Promise<'target' | undefined> {
   const probe = runtime.backend.probeTouchReceiver;
   if (options.allowNonHittableCoordinateFallback === true || !probe) return;
   if (resolved.kind === 'point') return;
@@ -270,6 +282,7 @@ async function refuseUnreachedTarget(
   );
   switch (verdict.kind) {
     case 'target':
+      return 'target';
     case 'inapplicable':
       return;
     case 'other': {

@@ -72,8 +72,8 @@ export async function screenMotion(
     windowMs: policy.windowMs,
   });
   if (decision.kind !== 'recheck') return { kind: 'pass' };
-  let firstLookAtMs = policy.firstLook === 'after-window' ? nowMs + decision.waitMs : nowMs;
-  if (
+  const firstLookAtMs = policy.firstLook === 'after-window' ? nowMs + decision.waitMs : nowMs;
+  const stationaryMs =
     pair &&
     resolved.preAction &&
     pair.previousAt > baseline.finishedAt &&
@@ -85,14 +85,13 @@ export async function screenMotion(
       nodeRectByIdentity(pair.previous, resolved.node),
       resolved.node.rect,
     )
-  ) {
-    if (pair.currentAt - pair.previousAt >= policy.quietMs) return { kind: 'pass' };
-    firstLookAtMs = nowMs;
-  }
+      ? pair.currentAt - pair.previousAt
+      : undefined;
   return {
     kind: 'wait',
     wait: {
       policy,
+      stationaryMs,
       initial:
         policy.firstLook === 'immediately'
           ? freshSelectorLook(runtime, resolved, baseline.finishedAt)
@@ -166,6 +165,7 @@ const MOTION_POLICIES = {
 export type MotionWait = Readonly<{
   policy: (typeof MOTION_POLICIES)[keyof typeof MOTION_POLICIES];
   initial?: MovingTargetObservation;
+  stationaryMs?: number;
   firstLookAtMs: number;
   giveUpAtMs: number;
 }>;
