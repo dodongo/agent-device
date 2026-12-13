@@ -56,7 +56,7 @@ export async function screenMotion(
   runtime: AgentDeviceRuntime,
   options: CommandContext,
   resolved: Exclude<ResolvedInteractionTarget, { kind: 'point' }>,
-  checksReceiver: boolean,
+  pair?: ReturnType<NonNullable<AgentDeviceRuntime['backend']['simulatorMotionPair']>>,
 ): Promise<{ kind: 'pass' } | { kind: 'wait'; wait: MotionWait }> {
   // A session store that carries no baseline is the non-daemon case: an in-process runtime owns no
   // mutation history, and a check with no history has nothing to worry about.
@@ -74,29 +74,20 @@ export async function screenMotion(
   if (decision.kind !== 'recheck') return { kind: 'pass' };
   let firstLookAtMs = policy.firstLook === 'after-window' ? nowMs + decision.waitMs : nowMs;
   if (
-    checksReceiver &&
-    resolved.kind === 'selector' &&
-    runtime.backend.platform === 'ios' &&
-    runtime.backend.probeTouchReceiver &&
-    (resolved.node.label || resolved.node.identifier)
+    pair &&
+    resolved.preAction &&
+    pair.previousAt > baseline.finishedAt &&
+    pair.currentAt > pair.previousAt &&
+    pair.currentAt <= nowMs &&
+    nowMs - pair.currentAt < MOVING_TARGET_GATE_SAMPLE_GAP_MS &&
+    nodeRectByIdentity(resolved.preAction.nodes, resolved.node) &&
+    areCapturedRectsAtSamePosition(
+      nodeRectByIdentity(pair.previous, resolved.node),
+      resolved.node.rect,
+    )
   ) {
-    const observation = pointObservationOf(resolved);
-    const pair = observation && runtime.backend.simulatorMotionPair?.(observation);
-    if (
-      pair &&
-      pair.previousAt > baseline.finishedAt &&
-      pair.currentAt > pair.previousAt &&
-      pair.currentAt <= nowMs &&
-      nowMs - pair.currentAt < MOVING_TARGET_GATE_SAMPLE_GAP_MS &&
-      nodeRectByIdentity(observation.nodes, resolved.node) &&
-      areCapturedRectsAtSamePosition(
-        nodeRectByIdentity(pair.previous, resolved.node),
-        resolved.node.rect,
-      )
-    ) {
-      if (pair.currentAt - pair.previousAt >= policy.quietMs) return { kind: 'pass' };
-      firstLookAtMs = nowMs;
-    }
+    if (pair.currentAt - pair.previousAt >= policy.quietMs) return { kind: 'pass' };
+    firstLookAtMs = nowMs;
   }
   return {
     kind: 'wait',

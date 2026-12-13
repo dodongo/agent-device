@@ -42,7 +42,7 @@ import {
   type MovingTargetObservation,
 } from './moving-target-gate.ts';
 import type { ResolveInteractionTargetParams } from './interaction-resolution-request.ts';
-import { buildCoveredInteractionError } from './target-visibility-stages.ts';
+import { buildCoveredInteractionError, pointObservationOf } from './target-visibility-stages.ts';
 
 /**
  * `allowNonHittableCoordinateFallback` is the Maestro replay policy: replay taps resolved bounds even
@@ -64,9 +64,18 @@ export async function admitResolvedTarget(
   if (!node?.rect) return resolved;
   if (params.expectedResolvedTarget || params.preresolvedTarget) return resolved;
   const budget = requestBudget(runtime, options);
-  const screening = await budget.read(() =>
-    screenMotion(runtime, options, resolved, options.allowNonHittableCoordinateFallback !== true),
-  );
+  const screening = await budget.read(() => {
+    const observation =
+      runtime.backend.platform === 'ios' &&
+      runtime.backend.probeTouchReceiver &&
+      !options.allowNonHittableCoordinateFallback &&
+      resolved.kind === 'selector' &&
+      (node.label || node.identifier)
+        ? pointObservationOf(resolved)
+        : undefined;
+    const pair = observation && runtime.backend.simulatorMotionPair?.(observation);
+    return screenMotion(runtime, options, resolved, pair);
+  });
   const admitted =
     screening.kind === 'pass'
       ? resolved
