@@ -94,6 +94,28 @@ test('diagnostics scrubs caller-declared recorded input literals regardless of f
   assert.match(diagnostics, /Backend echoed \[REDACTED\]/);
 });
 
+test('diagnostics hide registered literals before trimming, truncating, or normalizing URLs', async () => {
+  const logPath = path.join(mkdtempForTestSync('agent-device-diag-literal-'), 'request.ndjson');
+  const spaced = '  opaque-literal\n';
+  const long = 'long-literal'.repeat(100);
+  const url = 'https://example.test?key=literal';
+  const evidence = { spaced, long, nested: [url], ordinary: '  safe  ' };
+
+  await withDiagnosticsScope({ logPath }, async () => {
+    for (const literal of [spaced, long, url]) registerDiagnosticSensitiveValue(literal);
+    emitDiagnostic({ phase: 'platform_failure', data: evidence });
+    flushDiagnosticsToSessionFile({ force: true });
+  });
+
+  const row = JSON.parse(fs.readFileSync(logPath, 'utf8'));
+  assert.deepEqual(row.data, {
+    spaced: '[REDACTED]',
+    long: '[REDACTED]',
+    nested: ['[REDACTED]'],
+    ordinary: 'safe',
+  });
+});
+
 test('overlapping sensitive values replace longest-first even when registered out of order', async () => {
   const outputPath = path.join(mkdtempForTestSync('agent-device-diag-overlap-'), 'request.ndjson');
   const shortLiteral = 'secret-value';
