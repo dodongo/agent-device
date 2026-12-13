@@ -62,7 +62,12 @@ test('parseReplayScriptDetailed preserves quoted launch arguments until interpol
   );
   const [action] = actions;
   assert.ok(action);
-  assert.deepEqual(action.flags.launchArgs, ['-SomeKey', '${VALUE}', 'two words', '  three words  ']);
+  assert.deepEqual(action.flags.launchArgs, [
+    '-SomeKey',
+    '${VALUE}',
+    'two words',
+    '  three words  ',
+  ]);
 
   const loc = { file: 'test.ad', line: 1 };
   const scope = buildReplayVarScope({ fileEnv: { VALUE: '--relaunch --platform ios' } });
