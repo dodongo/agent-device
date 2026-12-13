@@ -1510,6 +1510,7 @@ agent-device replay <path> | replay export <file.ad> [--out <path>]
 | `--keep-session` | Replay: leave the session active by suppressing exactly an authored terminal close in a native .ad script; replay only, not test or Maestro YAML |
 | `--maestro` | Replay: treat input as a supported Maestro YAML subset; unsupported syntax fails loudly. Requires the @agent-device/maestro plugin, install separately. See agent-device help maestro for commands and boundaries |
 | `-e KEY=VALUE, --env KEY=VALUE` | Replay/Test: inject or override a ${KEY} variable for the script (repeatable) |
+| `--env-stdin` | Replay: read a piped UTF-8 JSON object of native variables (up to 64 KiB); use sensitive values only as the entire fill text, e.g. ${PASSWORD} |
 
 Also accepts: [common options](#common-options): `--timeout <ms>`, `--out <path>`.
 

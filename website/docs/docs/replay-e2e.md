@@ -125,7 +125,8 @@ close
 
 - A token quoted with `"` or `'` is one argument. Single quotes keep a `"` literal, so `'id="far-button"'` and `"id=\"far-button\""` are the same selector — write whichever matches how you typed the command at the shell.
 - Values in double quotes are JSON strings, so escape `\\`, `\"`, `\t`, and `\n`. Values in single quotes are literal, as at the shell: a backslash keeps its own character, and the only escape is `\'` for an apostrophe.
-- A script line keeps only the flags that command records; CLI-only spellings and per-request options are not part of a step. The common flags a script does not carry are `--settle`, `--verify`, `scroll --duration-ms`, and the device-selection flags (`--platform`, `--serial`, `--device`).
+- A hand-written `open` step can pass one launch argument per `--launch-args` in order. Use `open com.example.app --launch-args=-Mode --launch-args "two words"` for two arguments. Use `=` when a value looks like an `open` flag. Recordings omit launch arguments.
+- For other flags, a script line keeps only the flags that command records; CLI-only spellings and per-request options are not part of a step. The common flags a script does not carry are `--settle`, `--verify`, `scroll --duration-ms`, and the device-selection flags (`--platform`, `--serial`, `--device`).
 - `help <command>` prints the flags each command accepts. `help scripting` prints this grammar.
 
 To reach an off-screen element, use a stop condition rather than a fixed scroll amount. A fixed amount passes on one screen size and fails on another:
@@ -313,6 +314,23 @@ click "label=${APP_ID}"
 | Shell env prefixed `AD_VAR_` |          | `AD_VAR_APP_ID=demo agent-device test flow.ad` (imported as `APP_ID`)   |
 | Script `env KEY=VALUE`       |          | `env APP_ID=settings` in header                                         |
 | Built-ins                    | runtime  | `AD_PLATFORM`, `AD_SESSION`, `AD_FILENAME`, `AD_DEVICE`, `AD_ARTIFACTS` |
+
+### Pipe variables into native replay
+
+Use `--env-stdin` to keep values out of the shell arguments and environment. Pipe a UTF-8 JSON object (up to 64 KiB) with nonempty string values into `replay`. For example, if your fixture provider writes JSON with a `PASSWORD` key:
+
+```sh
+fixture-provider | agent-device replay login.ad --env-stdin -e APP_ID=demo
+```
+
+In `login.ad`, use the variable as the entire fill value:
+
+```sh
+open ${APP_ID}
+fill 'id="password"' "${PASSWORD}"
+```
+
+Piped variables have the same priority as `-e`. Supplying the same key through both is an error. The CLI sends these values to the daemon. Only an exact variable reference as the fill value gets replay's input masking. Other uses, including selectors and launch arguments, can appear in traces or recordings. Device tools, screenshots, and video may expose input. Use disposable test credentials.
 
 ### Built-ins
 
