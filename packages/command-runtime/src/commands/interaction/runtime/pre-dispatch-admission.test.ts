@@ -193,6 +193,62 @@ test.each([true, false])(
   },
 );
 
+test.each(['target', 'unknown', 'other', 'inapplicable'] as const)(
+  'short simulator pair waits for rest before probing (%s)',
+  async (kind) => {
+    const probes: number[] = [];
+    let captures = 0;
+    const harness = createAdmissionDevice({
+      platform: 'ios',
+      trees: [slideTree(10)],
+      baselineAgeMs: 100,
+      captureMs: 40,
+      onCapture: () => {
+        captures++;
+      },
+      simulatorPair: () => ({
+        previous: slideTree(10).nodes,
+        previousAt: 0,
+        currentAt: captures === 1 ? 40 : 130,
+      }),
+      receiver: async () => {
+        probes.push(captures);
+        if (captures === 1 && kind === 'other')
+          return {
+            kind,
+            receiver: { label: 'Overlay', rect: { x: 0, y: 0, width: 400, height: 800 } },
+          };
+        return {
+          kind:
+            kind === 'inapplicable' ? kind : captures === 1 && kind === 'unknown' ? kind : 'target',
+        };
+      },
+    });
+    await harness.device.interactions.press(selector('label="Slide target"'), {
+      session: 'default',
+    });
+    assert.deepEqual(harness.captureStarts, kind === 'inapplicable' ? [0, 90, 400, 490] : [0, 90]);
+    assert.deepEqual(probes, kind === 'inapplicable' ? [2, 4] : [2]);
+    assert.equal(harness.taps.length, 1);
+  },
+);
+
+test('whitespace does not name a simulator control', async () => {
+  const blank = slideTree(10);
+  blank.nodes[1]!.label = ' ';
+  blank.nodes[1]!.identifier = ' ';
+  const harness = createAdmissionDevice({
+    platform: 'ios',
+    trees: [blank],
+    baselineAgeMs: 100,
+    captureMs: 60,
+    simulatorPair: () => ({ previous: blank.nodes, previousAt: 0, currentAt: 60 }),
+    receiver: async () => ({ kind: 'target' }),
+  });
+  await harness.device.interactions.press(selector('role=button'), { session: 'default' });
+  assert.deepEqual(harness.captureStarts, [0, 400, 510]);
+});
+
 test.each([
   'moved',
   'too close',
@@ -200,12 +256,12 @@ test.each([
   'ambiguous',
   'no probe',
   'windowed',
-  'windowed close',
   'old resolution',
   'wrong identity',
 ] as const)(
   'a simulator pair that cannot prove rest (%s) still waits and re-resolves',
   async (reason) => {
+    let captures = 0;
     const previous = slideTree(reason === 'moved' ? 240 : 10).nodes;
     if (reason === 'ambiguous') previous.push({ ...previous[1]!, index: 2 });
     if (reason === 'wrong identity') previous[1]!.identifier = 'other';
@@ -214,15 +270,13 @@ test.each([
       trees: [slideTree(10), slideTree(100)],
       baselineAgeMs: 100,
       captureMs: 60,
+      onCapture: () => {
+        captures++;
+      },
       simulatorPair: () => ({
         previous,
-        previousAt:
-          reason === 'predates mutation'
-            ? -100
-            : reason === 'too close' || reason === 'windowed close'
-              ? 11
-              : -50,
-        currentAt: reason === 'old resolution' ? 10 : 60,
+        previousAt: reason === 'predates mutation' ? -100 : reason === 'too close' ? 11 : -50,
+        currentAt: reason === 'old resolution' ? 10 : 60 + (captures - 1) * 110,
       }),
       receiver:
         reason === 'no probe'
@@ -232,7 +286,7 @@ test.each([
     await harness.device.interactions.press(selector('label="Slide target"'), {
       session: 'default',
     });
-    assert.deepEqual(harness.captureStarts, reason === 'too close' ? [0, 60, 170] : [0, 400, 510]);
+    assert.deepEqual(harness.captureStarts, reason === 'too close' ? [0, 110, 220] : [0, 400, 510]);
     assert.deepEqual(harness.taps, [{ x: 160, y: BUTTON_Y + 25 }]);
   },
 );

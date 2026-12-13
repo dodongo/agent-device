@@ -57,7 +57,7 @@ export async function screenMotion(
   options: CommandContext,
   resolved: Exclude<ResolvedInteractionTarget, { kind: 'point' }>,
   pair?: ReturnType<NonNullable<AgentDeviceRuntime['backend']['simulatorMotionPair']>>,
-): Promise<{ kind: 'pass' } | { kind: 'wait'; wait: MotionWait }> {
+): Promise<{ kind: 'pass' } | { kind: 'wait'; wait: MotionWait; simulator?: MotionWait }> {
   // A session store that carries no baseline is the non-daemon case: an in-process runtime owns no
   // mutation history, and a check with no history has nothing to worry about.
   const session = await runtime.sessions.get(options.session ?? 'default');
@@ -73,25 +73,24 @@ export async function screenMotion(
   });
   if (decision.kind !== 'recheck') return { kind: 'pass' };
   const firstLookAtMs = policy.firstLook === 'after-window' ? nowMs + decision.waitMs : nowMs;
-  const stationaryMs =
+  const initial = pair && freshSelectorLook(runtime, resolved, pair.previousAt, pair.currentAt);
+  const simulator =
     pair &&
-    resolved.preAction &&
+    initial?.measured &&
     pair.previousAt > baseline.finishedAt &&
-    pair.currentAt > pair.previousAt &&
-    pair.currentAt <= nowMs &&
-    nowMs - pair.currentAt < MOVING_TARGET_GATE_SAMPLE_GAP_MS &&
-    nodeRectByIdentity(resolved.preAction.nodes, resolved.node) &&
-    areCapturedRectsAtSamePosition(
-      nodeRectByIdentity(pair.previous, resolved.node),
-      resolved.node.rect,
-    )
-      ? pair.currentAt - pair.previousAt
+    areCapturedRectsAtSamePosition(nodeRectByIdentity(pair.previous, resolved.node), initial.rect)
+      ? {
+          policy,
+          firstLookAtMs: nowMs,
+          giveUpAtMs: nowMs + decision.waitMs,
+          initial: pair.currentAt - pair.previousAt < policy.quietMs ? initial : undefined,
+        }
       : undefined;
   return {
     kind: 'wait',
+    simulator,
     wait: {
       policy,
-      stationaryMs,
       initial:
         policy.firstLook === 'immediately'
           ? freshSelectorLook(runtime, resolved, baseline.finishedAt)
@@ -165,7 +164,6 @@ const MOTION_POLICIES = {
 export type MotionWait = Readonly<{
   policy: (typeof MOTION_POLICIES)[keyof typeof MOTION_POLICIES];
   initial?: MovingTargetObservation;
-  stationaryMs?: number;
   firstLookAtMs: number;
   giveUpAtMs: number;
 }>;
@@ -263,16 +261,16 @@ function freshSelectorLook(
   runtime: AgentDeviceRuntime,
   resolved: ResolvedInteractionTarget,
   afterMs: number,
+  simulatorAtMs?: number,
 ): MovingTargetObservation | undefined {
-  if (
-    resolved.kind !== 'selector' ||
-    !resolved.node.bundleId ||
-    !runtime.backend.currentAndroidTraversalTime
-  )
-    return undefined;
+  if (resolved.kind !== 'selector') return undefined;
   const observation = pointObservationOf(resolved);
   if (!observation) return undefined;
-  const acquiredAtMs = runtime.backend.currentAndroidTraversalTime(observation);
+  const ios = runtime.backend.platform === 'ios';
+  if (!ios && !resolved.node.bundleId) return undefined;
+  const acquiredAtMs = ios
+    ? (simulatorAtMs ?? runtime.backend.simulatorMotionPair?.(observation)?.currentAt)
+    : runtime.backend.currentAndroidTraversalTime?.(observation);
   if (acquiredAtMs === undefined || !(acquiredAtMs > afterMs)) return undefined;
   const ageMs = now(runtime) - acquiredAtMs;
   if (!(ageMs >= 0 && ageMs < MOVING_TARGET_GATE_SAMPLE_GAP_MS)) return undefined;
@@ -282,7 +280,7 @@ function freshSelectorLook(
     measured: true,
     resolved,
     rect,
-    surfaceBundleId: resolved.node.bundleId,
+    surfaceBundleId: ios ? observation.surfaceBundleId : resolved.node.bundleId,
     observedAtMs: acquiredAtMs,
   };
 }

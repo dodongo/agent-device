@@ -102,6 +102,7 @@ export async function createInteractionRuntimeForRoute(
         current !== params.sessionStore.requireCurrent(ref).snapshot ||
         current.nodes === previous.nodes ||
         current.producer !== previous.producer ||
+        (current.presentedSurface !== 'absent' && current.presentedSurface !== 'presented') ||
         current.presentedSurface !== previous.presentedSurface ||
         !current.motionComparisonKey ||
         current.motionComparisonKey !== previous.motionComparisonKey ||

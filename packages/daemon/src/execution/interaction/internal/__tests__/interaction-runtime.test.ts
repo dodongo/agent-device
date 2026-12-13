@@ -74,6 +74,8 @@ test.each([
   'truncated',
   'no lineage',
   'presented',
+  'unknown presentation',
+  'missing presentation',
   'unhealthy',
   'device',
   'replaced',
@@ -93,6 +95,8 @@ test.each([
     presentedSurface: 'absent',
     snapshotQuality: { backend: 'tree', state: 'healthy' },
   };
+  if (scenario === 'unknown presentation') previous.presentedSurface = 'unknown';
+  if (scenario === 'missing presentation') previous.presentedSurface = undefined;
   session.snapshot = previous;
   const ref = sessionStore.publish(sessionName, session);
   if (scenario === 'outdated') markSessionSnapshotOutdated(sessionStore.requireCurrent(ref));

@@ -70,7 +70,7 @@ export async function admitResolvedTarget(
       runtime.backend.probeTouchReceiver &&
       !options.allowNonHittableCoordinateFallback &&
       resolved.kind === 'selector' &&
-      (node.label || node.identifier)
+      (node.label?.trim() || node.identifier?.trim())
         ? pointObservationOf(resolved)
         : undefined;
     const pair = observation && runtime.backend.simulatorMotionPair?.(observation);
@@ -78,17 +78,18 @@ export async function admitResolvedTarget(
   });
   let admitted: ResolvedInteractionTarget = resolved;
   if (screening.kind === 'wait') {
-    let wait = screening.wait;
-    if (
-      wait.stationaryMs !== undefined &&
-      (await refuseUnreachedTarget(runtime, options, params.action, resolved, budget.read)) ===
+    const { wait, simulator } = screening;
+    if (simulator) {
+      const candidate = simulator.initial
+        ? await awaitRest(runtime, options, params, resolved, simulator, budget)
+        : resolved;
+      if (
+        (await refuseUnreachedTarget(runtime, options, params.action, candidate, budget.read)) ===
         'target'
-    ) {
-      if (wait.stationaryMs >= wait.policy.quietMs) {
+      ) {
         assertWithinBudget(budget);
-        return resolved;
+        return candidate;
       }
-      wait = { ...wait, firstLookAtMs: budget.clock.now() };
     }
     admitted = await awaitRest(runtime, options, params, resolved, wait, budget);
   }
