@@ -116,6 +116,30 @@ test('diagnostics hide registered literals before trimming, truncating, or norma
   });
 });
 
+test.each([true, false])(
+  'diagnostic replacements are not expanded again (debug=%s)',
+  async (debug) => {
+    const logPath = path.join(mkdtempForTestSync('agent-device-diag-short-'), 'request.ndjson');
+    await withDiagnosticsScope({ debug, logPath }, () => {
+      for (const literal of ['R', 'E', 'D', '.*', 'D]tail', 'x'.repeat(65000)]) {
+        registerDiagnosticSensitiveValue(literal);
+      }
+      emitDiagnostic({
+        phase: 'failure',
+        data: { message: 'R.*x', long: 'x'.repeat(65000), edge: '[REDACTED]tail' },
+      });
+      flushDiagnosticsToSessionFile({ force: true });
+    });
+    const row = JSON.parse(fs.readFileSync(logPath, 'utf8'));
+    assert.equal(row.data.message.length, 21);
+    assert.deepEqual(row.data, {
+      message: '[REDACTED][REDACTED]x',
+      long: '[REDACTED]',
+      edge: '[REDACTED]',
+    });
+  },
+);
+
 test('overlapping sensitive values replace longest-first even when registered out of order', async () => {
   const outputPath = path.join(mkdtempForTestSync('agent-device-diag-overlap-'), 'request.ndjson');
   const shortLiteral = 'secret-value';

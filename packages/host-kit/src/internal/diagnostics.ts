@@ -57,6 +57,8 @@ type DiagnosticsScopeOptions = {
   runnerTraceLogWritable?: () => boolean;
 };
 
+type SensitiveLiterals = ReadonlyMap<string, readonly string[]>;
+
 type DiagnosticsScope = DiagnosticsScopeOptions & {
   diagnosticId: string;
   flushedLogPath?: string;
@@ -72,7 +74,7 @@ type DiagnosticsScope = DiagnosticsScopeOptions & {
   traceLogClosed?: true;
   // Sorted-longest-first view of `sensitiveValues`, recomputed lazily after a
   // registration invalidates it so replacement order stays deterministic.
-  sortedSensitiveValues?: string[];
+  sortedSensitiveValues?: SensitiveLiterals;
 };
 
 /** Prefixes each diagnostic event that a `--debug` client without a log file writes to stderr. */
@@ -204,17 +206,18 @@ export function toDiagnosticJson(value: unknown): JsonValue {
   return JSON.parse(stringifyDiagnosticValue(value));
 }
 
-function stringifyDiagnosticValue(value: unknown, sensitiveValues: readonly string[] = []): string {
-  return JSON.stringify(value, (_key, entry) =>
-    typeof entry === 'bigint' || typeof entry === 'string'
-      ? replaceSensitiveValues(entry, sensitiveValues)
-      : entry,
-  );
+function stringifyDiagnosticValue(value: unknown, sensitiveValues?: SensitiveLiterals): string {
+  return JSON.stringify(value, (_key, entry) => {
+    const scalar = typeof entry === 'bigint' ? entry.toString() : entry;
+    return typeof scalar === 'string' && sensitiveValues
+      ? redactSensitiveString(scalar, sensitiveValues)
+      : scalar;
+  });
 }
 
 function stringifyDiagnosticEvent(
   event: DiagnosticEvent,
-  sensitiveValues: readonly string[] = [],
+  sensitiveValues?: SensitiveLiterals,
 ): string {
   try {
     return stringifyDiagnosticValue(event, sensitiveValues);
@@ -355,11 +358,18 @@ export function flushDiagnosticsToSessionFile(
 }
 
 /** Longest-first so an overlapping shorter literal cannot truncate a longer one. */
-function sortedScopeSensitiveValues(scope: DiagnosticsScope): readonly string[] {
-  scope.sortedSensitiveValues ??= [...scope.sensitiveValues].sort(
-    (left, right) => right.length - left.length,
-  );
-  return scope.sortedSensitiveValues;
+function sortedScopeSensitiveValues(scope: DiagnosticsScope): SensitiveLiterals {
+  if (scope.sortedSensitiveValues) return scope.sortedSensitiveValues;
+  const byFirst = new Map<string, string[]>();
+  for (const literal of scope.sensitiveValues) {
+    const key = literal.charAt(0);
+    const bucket = byFirst.get(key);
+    if (bucket) bucket.push(literal);
+    else byFirst.set(key, [literal]);
+  }
+  for (const bucket of byFirst.values()) bucket.sort((a, b) => b.length - a.length);
+  scope.sortedSensitiveValues = byFirst;
+  return byFirst;
 }
 
 function redactScopeData(
@@ -370,42 +380,35 @@ function redactScopeData(
   try {
     const redacted = redactDiagnosticData(
       input,
-      values.length ? (value) => redactSensitiveString(value, values) : undefined,
+      values.size ? (value) => redactSensitiveString(value, values) : undefined,
     );
-    return replaceSensitiveValues(
-      scope.operatorLog ? redacted : fingerprintLeaseIds(redacted),
-      values,
-    ) as Record<string, unknown>;
-  } catch {
-    return replaceSensitiveValues({ reason: 'diagnostic-data-unserializable' }, values) as Record<
+    return (scope.operatorLog ? redacted : fingerprintLeaseIds(redacted)) as Record<
       string,
       unknown
     >;
+  } catch {
+    return { reason: 'diagnostic-data-unserializable' };
   }
 }
 
-function redactSensitiveString(value: string, sensitiveValues: readonly string[]): string {
-  return sensitiveValues.reduce(
-    (output, sensitive) => output.replaceAll(sensitive, '[REDACTED]'),
-    value,
-  );
-}
-
-function replaceSensitiveValues(value: unknown, sensitiveValues: readonly string[]): unknown {
-  if (typeof value === 'bigint') value = value.toString();
-  if (typeof value === 'string') {
-    return redactSensitiveString(value, sensitiveValues);
+function redactSensitiveString(value: string, literals: SensitiveLiterals): string {
+  if (!literals.size) return value;
+  const marker = '[REDACTED]';
+  let output = '';
+  let start = 0;
+  let markerEnd = 0;
+  for (let index = 0; index < value.length; index++) {
+    if (value.startsWith(marker, index)) markerEnd = index + marker.length;
+    const candidates = literals.get(value.charAt(index));
+    const match = candidates?.find((literal) => value.startsWith(literal, index));
+    if (match && index + match.length > markerEnd) {
+      const end = index < markerEnd ? markerEnd - marker.length : index;
+      output += value.slice(start, end) + marker;
+      start = index + match.length;
+      index = start - 1;
+    }
   }
-  if (Array.isArray(value)) {
-    return value.map((entry) => replaceSensitiveValues(entry, sensitiveValues));
-  }
-  if (!value || typeof value !== 'object') return value;
-  return Object.fromEntries(
-    Object.entries(value).map(([key, entry]) => [
-      key,
-      replaceSensitiveValues(entry, sensitiveValues),
-    ]),
-  );
+  return output + value.slice(start);
 }
 
 // `leaseId`, `releasedLeaseIds`, `lease_id`; never `releaseId`.
