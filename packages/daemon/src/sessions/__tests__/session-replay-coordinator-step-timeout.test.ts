@@ -130,7 +130,12 @@ test.each([true, false])(
       .mockClear()
       .mockImplementationOnce(async () => {
         captured.resolve();
-        return { nodes: [], quality: { state: 'sparse', backend: 'tree' } };
+        return {
+          backend: 'xctest',
+          producer: 'apple-runner',
+          nodes: [],
+          quality: { state: 'sparse', backend: 'tree' },
+        };
       });
     try {
       const scene = replayScriptScene('replay-backoff-', [
