@@ -17,6 +17,7 @@ import {
   UNVERIFIED_HITTABILITY_WRAPPER_CHAIN_NODES,
 } from '@agent-device/test-kit';
 import {
+  compileSelectorPresence,
   listSelectorPipelineMatches,
   resolveActionSelectorPipeline,
   resolveSelectorPipeline,
@@ -52,6 +53,24 @@ const NODE_STAGE_ROWS = [
  */
 
 const MATCH = { platform: 'ios' as const };
+
+test('compileSelectorPresence: stops at the first hit and checks each new tree independently', () => {
+  const firstMissing = compileSelectorPresence(
+    SELECTOR_PIPELINE_POLICIES.wait,
+    ['label=Back', 'id=submit || label=Save'],
+    MATCH,
+  );
+  const { nodes } = makeSnapshotState([
+    { index: 0, depth: 0, type: 'Button', label: 'Back' },
+    { index: 1, depth: 0, type: 'Button', label: 'Save', identifier: 'submit' },
+    { index: 2, depth: 0, type: 'Button', label: 'Save' },
+  ]);
+  const firstTwo = nodes.slice(0, 2);
+  Object.defineProperty(nodes[2]!, 'label', { get: () => assert.fail('read past first match') });
+  assert.equal(firstMissing(nodes), undefined);
+  assert.equal(firstMissing(firstTwo.slice(0, 1)), 'id=submit || label=Save');
+  assert.equal(firstMissing(firstTwo.slice(1)), 'label=Back');
+});
 
 /** A covered button beside an uncovered twin, under a full-screen root. */
 const COVERED_TREE: RawSnapshotNode[] = [

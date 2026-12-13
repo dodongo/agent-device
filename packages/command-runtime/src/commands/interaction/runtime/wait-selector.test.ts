@@ -86,6 +86,7 @@ function recordedLandmarkFor(snapshot: ReturnType<typeof landmarkScreen>) {
 function landmarkWaitDevice(
   captures: Array<ReturnType<typeof landmarkScreen>>,
   onCapture?: () => void,
+  clock = createFakeClock(),
 ) {
   let call = 0;
   const initial = captures[0]!;
@@ -102,7 +103,7 @@ function landmarkWaitDevice(
     artifacts: createLocalArtifactAdapter({ cwd: process.cwd() }),
     sessions: createMemorySessionStore([{ name: 'default', snapshot: initial }]),
     policy: localCommandPolicy(),
-    clock: createFakeClock(),
+    clock,
   });
   return device;
 }
@@ -373,6 +374,46 @@ test('wait all resolves fallback chains and multiple matches on one fresh captur
   assert.deepEqual(result, { kind: 'all', waitedMs: 0, captures: 1 });
   assert.equal(captures, 1);
 });
+
+test.each([true, false])(
+  'wait all counts an on-time capture when matching crosses the deadline (present=%s)',
+  async (present) => {
+    const snapshot = twoCandidateScreen();
+    let elapsed = 0;
+    Object.defineProperty(snapshot.nodes[0]!, 'checked', {
+      get() {
+        elapsed = 101;
+        return present;
+      },
+    });
+    const device = landmarkWaitDevice(
+      [snapshot],
+      () => {
+        elapsed = 99;
+      },
+      {
+        now: () => elapsed,
+        sleep: async (ms) => {
+          elapsed += ms;
+        },
+      },
+    );
+    const result = device.selectors.wait({
+      target: { kind: 'all', selectors: ['label="List Screen"', 'checked=true'], timeoutMs: 100 },
+    });
+    if (present) {
+      assert.deepEqual(await result, { kind: 'all', waitedMs: 101, captures: 1 });
+      return;
+    }
+    await assert.rejects(result, (error) => {
+      assert.ok(error instanceof AppError);
+      assert.equal(error.details?.reason, 'wait_target_absent');
+      assert.equal(error.details?.readableCaptures, 1);
+      assert.match(error.message, /checked=true/);
+      return true;
+    });
+  },
+);
 
 test('wait all starts each poll from scratch until all selectors coexist', async () => {
   let captures = 0;

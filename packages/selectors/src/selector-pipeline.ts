@@ -22,6 +22,8 @@ import {
   resolveElementReportedTwice,
 } from './interaction-targeting.ts';
 import { findBestMatchesByLocator } from './internal/find.ts';
+import { matchesSelector } from './internal/match.ts';
+import { parseSelectorChain } from './internal/parse.ts';
 import type {
   ActingPipelinePolicy,
   SELECTOR_PIPELINE_POLICIES,
@@ -106,6 +108,35 @@ export type SelectorPipelineOutcome<TNode extends SnapshotNode = SnapshotNode> =
       matches: number;
       matchedNodes: SnapshotNode[];
     };
+
+export function compileSelectorPresence(
+  policy: Extract<
+    SingleTargetPipelinePolicy,
+    {
+      resolution: { ambiguity: 'first-match' };
+      promotion: 'none';
+      offscreen: 'ignore';
+      occlusion: 'ignore';
+    }
+  >,
+  expressions: readonly string[],
+  match: SelectorMatchOptions,
+): (nodes: SnapshotNode[]) => string | undefined {
+  const chains = expressions.map((expression) => ({
+    expression,
+    alternatives: parseSelectorChain(expression).selectors,
+  }));
+  return (nodes) => {
+    const candidates = pipelineCandidates(policy, nodes);
+    for (const { expression, alternatives } of chains) {
+      const found = alternatives.some((selector) =>
+        candidates.some((node) => matchesSelector(node, selector, match.platform)),
+      );
+      if (!found) return expression;
+    }
+    return undefined;
+  };
+}
 
 /** Rows that resolve one target: candidacy, ambiguity, then every node stage. */
 export async function resolveSelectorPipeline<const TPolicy extends SingleTargetPipelinePolicy>(

@@ -13,7 +13,10 @@ import {
   type WaitLandmarkMismatchEvidence,
 } from '@agent-device/contracts/replay';
 import type { SelectorChainMatchList } from '@agent-device/selectors';
-import { resolveSelectorPipeline } from '@agent-device/selectors/selector-pipeline';
+import {
+  compileSelectorPresence,
+  resolveSelectorPipeline,
+} from '@agent-device/selectors/selector-pipeline';
 import { SELECTOR_PIPELINE_POLICIES } from '@agent-device/selectors/selector-pipeline-policy';
 import { deriveSelectorCapturePolicy } from './selector-capture-policy.ts';
 import type {
@@ -24,20 +27,55 @@ import type {
 } from './selector-wait.ts';
 import { createWaitPolling, type WaitPollDeadline, waitTimeoutError } from './wait-polling.ts';
 
+function selectorPolling<Runtime extends SelectorWaitRuntime>(
+  operations: SelectorWaitOperations<Runtime>,
+  runtime: Runtime,
+  options: WaitCommandOptions,
+  timeoutMs: number | null | undefined,
+) {
+  const polling = createWaitPolling(runtime, options, timeoutMs, SELECTOR_PIPELINE_POLICIES.wait);
+  const capturePolicy = deriveSelectorCapturePolicy();
+  const capture = () =>
+    polling.capture((signal) =>
+      operations.captureSnapshot(
+        runtime,
+        { ...options, signal },
+        { updateSession: true, includeHiddenContentHints: false, ...capturePolicy },
+      ),
+    );
+  return { polling, capture };
+}
+
+export async function waitForAll<Runtime extends SelectorWaitRuntime>(
+  operations: SelectorWaitOperations<Runtime>,
+  runtime: Runtime,
+  options: WaitCommandOptions,
+  target: Extract<WaitCommandOptions['target'], { kind: 'all' }>,
+): Promise<Extract<WaitCommandResult, { kind: 'all' }>> {
+  const { polling, capture } = selectorPolling(operations, runtime, options, target.timeoutMs);
+  const firstMissing = compileSelectorPresence(SELECTOR_PIPELINE_POLICIES.wait, target.selectors, {
+    platform: runtime.backend.platform,
+  });
+  let failure = 'wait all timed out';
+  for (; polling.hasTimeRemaining(); await polling.sleepUntilNextPoll()) {
+    const poll = await capture();
+    if (poll.timedOut) throw waitTimeoutError(failure, polling, poll.deadline);
+    if (!poll.value) continue;
+    const missing = firstMissing(poll.value.snapshot.nodes);
+    if (!missing)
+      return { kind: 'all', waitedMs: polling.waitedMs(), captures: polling.captureCount() };
+    failure = `wait all timed out, missing selector: ${missing}`;
+  }
+  throw waitTimeoutError(failure, polling, undefined);
+}
+
 export async function waitForSelector<Runtime extends SelectorWaitRuntime>(
   operations: SelectorWaitOperations<Runtime>,
   runtime: Runtime,
   options: WaitCommandOptions,
-  target: Extract<WaitCommandOptions['target'], { kind: 'selector' | 'all' }>,
-): Promise<Extract<WaitCommandResult, { kind: 'selector' | 'all' }>> {
-  const polling = createWaitPolling(
-    runtime,
-    options,
-    target.timeoutMs,
-    SELECTOR_PIPELINE_POLICIES.wait,
-  );
-  const capturePolicy = deriveSelectorCapturePolicy();
-  let groupFailure = 'wait all timed out';
+  target: Extract<WaitCommandOptions['target'], { kind: 'selector' }>,
+): Promise<Extract<WaitCommandResult, { kind: 'selector' }>> {
+  const { polling, capture } = selectorPolling(operations, runtime, options, target.timeoutMs);
   // ADR 0012 / #1349: the LAST poll whose capture matched the recorded
   // selector without any match carrying the recorded landmark identity. A
   // transient same-selector impostor (the previous screen mid-transition)
@@ -46,39 +84,13 @@ export async function waitForSelector<Runtime extends SelectorWaitRuntime>(
   let landmarkMismatch: WaitLandmarkMismatchEvidence | undefined;
   let deadline: WaitPollDeadline | undefined;
   for (; polling.hasTimeRemaining(); await polling.sleepUntilNextPoll()) {
-    // Presence-only poll: skip scroll-hint derivation (#1270), same as waitForFindMatch.
-    const poll = await polling.capture(async (signal) => {
-      const {
-        snapshot: { nodes },
-      } = await operations.captureSnapshot(
-        runtime,
-        { ...options, signal },
-        { updateSession: true, includeHiddenContentHints: false, ...capturePolicy },
-      );
-      if (target.kind === 'all') {
-        for (const selector of target.selectors) {
-          const outcome = await resolveSelectorPipeline(
-            SELECTOR_PIPELINE_POLICIES.wait,
-            nodes,
-            selector,
-            { platform: runtime.backend.platform },
-          );
-          if (!('matchedNodes' in outcome))
-            return { failure: `wait all timed out, missing selector: ${selector}` };
-        }
-      }
-      return { nodes };
-    });
+    const poll = await capture();
     if (poll.timedOut) {
       deadline = poll.deadline;
       break;
     }
-    groupFailure = poll.value?.failure ?? groupFailure;
-    if (!poll.value?.nodes) continue;
-    const { nodes } = poll.value;
-    if (target.kind === 'all') {
-      return { kind: 'all', waitedMs: polling.waitedMs(), captures: polling.captureCount() };
-    }
+    if (!poll.value) continue;
+    const { nodes } = poll.value.snapshot;
     const matchList = await resolveSelectorPipeline(
       SELECTOR_PIPELINE_POLICIES.wait,
       nodes,
@@ -98,7 +110,6 @@ export async function waitForSelector<Runtime extends SelectorWaitRuntime>(
     }
     landmarkMismatch = landmark.evidence;
   }
-  if (target.kind === 'all') throw waitTimeoutError(groupFailure, polling, deadline);
   if (deadline !== 'capture-stalled' && landmarkMismatch) {
     // The refusal keeps the poll evidence a plain timeout would carry, including a runner
     // restart on the final poll: the mismatch is the verdict, not the whole story of the wait.

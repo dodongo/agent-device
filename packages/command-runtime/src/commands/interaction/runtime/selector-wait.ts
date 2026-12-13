@@ -8,7 +8,7 @@ import { INTERACTION_ERROR_REASONS } from '@agent-device/selectors/interaction-e
 import { resolveRefLabel } from './selector-read-utils.ts';
 import { sleepWithWaitCancellation } from './wait-polling.ts';
 import { waitForAbsent } from './wait-absent.ts';
-import { waitForSelector } from './wait-selector.ts';
+import { waitForAll, waitForSelector } from './wait-selector.ts';
 import { waitForStable } from './wait-stable.ts';
 import { waitForText } from './wait-text.ts';
 
@@ -129,7 +129,7 @@ export function createSelectorWaitCommands<Runtime extends SelectorWaitRuntime>(
       case 'all': {
         const selectors = readSelectorGroup(options.target.selectors);
         if (!selectors) throw new AppError('INVALID_ARGS', 'wait all requires 2 to 32 selectors.');
-        return await waitForSelector(operations, runtime, options, {
+        return await waitForAll(operations, runtime, options, {
           ...options.target,
           selectors,
         });
