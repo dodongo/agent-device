@@ -89,6 +89,7 @@ These commands take a selector:
 
 - `press`, `click`, `fill`, `longpress`, `hover`, `get`, `is`, and `wait`, as the target
 - `gesture drag`, as its source and destination
+- `wait all`, as 2 to 32 separately quoted selectors that must match in one snapshot
 - `gesture pinch`, as the element to pinch
 - `find`, as its query
 - `scroll --until` and `screenshot --crop-on`, as the flag value

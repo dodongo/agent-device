@@ -104,6 +104,7 @@ test('both texts list exactly the commands whose input has a selector target', (
 
 // The other inputs that take a selector, each with the CLI spelling the texts use for it.
 const OTHER_SELECTOR_INPUTS = [
+  { spelling: 'wait all', field: 'all', argv: ['wait', 'all', SELECTOR, 'id="bin"'] },
   { spelling: 'find', field: 'query', argv: ['find', SELECTOR, 'exists'] },
   { spelling: 'scroll --until', field: 'until', argv: ['scroll', 'down', '--until', SELECTOR] },
   {
@@ -126,7 +127,7 @@ test.each(OTHER_SELECTOR_INPUTS)(
     const parsed = parseArgs([...argv], { strictFlags: true });
     assert.ok(parsed.command && isCommandName(parsed.command));
     const input = readInputFromCli(parsed.command, parsed.positionals, parsed.flags);
-    assert.equal(input[field], SELECTOR);
+    assert.deepEqual(input[field], field === 'all' ? [SELECTOR, 'id="bin"'] : SELECTOR);
     for (const [source, text] of Object.entries(SOURCES)) {
       assert.ok(text.includes(spelling), `${source} does not name ${spelling}`);
     }

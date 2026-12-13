@@ -935,10 +935,10 @@ Exact behavior: `agent-device help audit`.
 
 <!-- generated:command wait -->
 
-Wait for a duration, text, selector, strict absence, or stable UI.
+Wait for a duration, text, selectors, strict absence, or stable UI.
 
 ```bash
-agent-device wait <ms>|text <text>|@ref|<selector>|absent <selector> [timeoutMs]|stable [quietMs] [timeoutMs]
+agent-device wait <ms>|text <text>|@ref|<selector>|all <selector> <selector> [<selector>...] [timeoutMs]|absent <selector> [timeoutMs]|stable [quietMs] [timeoutMs]
 ```
 
 Also accepts: [common options](#common-options): `--depth, -d <depth>`, `--scope, -s <scope>`, `--raw`.

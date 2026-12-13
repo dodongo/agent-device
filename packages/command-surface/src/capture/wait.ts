@@ -63,7 +63,7 @@ export const WAIT_COMMAND_OUTPUT_SCHEMAS = {
 } satisfies Pick<Record<keyof CommandResultMap, JsonSchema>, 'wait'>;
 
 const waitCommandDescription =
-  'Wait for a duration, text, snapshot ref, selector to appear, all selectors to match in the same snapshot, selector to be strictly absent, or stable UI. Text matches a label, identifier, or value; an editable field never matches by its current value or by a label that only repeats it, so text you typed does not satisfy it. Wait all uses one shared timeout. The strict absence target requires zero selector matches; stable waits until the UI stays quiet for the requested window. Use it to verify an expected result, such as text that appears after a network call, instead of polling with snapshot.';
+  'Wait for a duration, text, ref, selector, strict absence (zero selector matches), or a stable UI (quiet for the requested interval). With all, every selector must match in the same snapshot within one shared timeout. Text matches a label, identifier, or value, excluding editable values and labels that repeat them. Use wait instead of polling with snapshot.';
 
 const waitCommandMetadata = defineFieldCommandMetadata(WAIT_COMMAND_NAME, waitCommandDescription, {
   kind: enumField(WAIT_KIND_VALUES),
