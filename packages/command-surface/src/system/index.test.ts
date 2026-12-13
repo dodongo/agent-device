@@ -5,7 +5,9 @@ import type {
   BackCommandOptions,
   FoldCommandOptions,
   HomeCommandOptions,
+  LockScreenCommandOptions,
   OrientationCommandOptions,
+  ShakeCommandOptions,
   TelephonyCommandOptions,
   TvRemoteCommandOptions,
 } from '@agent-device/contracts/client';
@@ -14,25 +16,16 @@ import type { CommandResult } from '@agent-device/command-registry/command-resul
 import { readInputFromCli } from '../cli-grammar/registry.ts';
 import { findCommandMetadata } from '../command-metadata.ts';
 import type { CliFlags } from '@agent-device/contracts/command';
-import {
-  backCliReader,
-  backDaemonWriter,
-  clipboardCliReader,
-  clipboardDaemonWriter,
-  foldCliReader,
-  foldDaemonWriter,
-  hardwareButtonCliReader,
-  hardwareButtonDaemonWriter,
-  keyboardCliReader,
-  keyboardDaemonWriter,
-  orientationCliReader,
-  orientationDaemonWriter,
-  telephonyCliReader,
-  telephonyDaemonWriter,
-  tvRemoteCliReader,
-  tvRemoteDaemonWriter,
-  systemCommandFamily,
-} from './index.ts';
+import { backCliReader, backDaemonWriter } from './back.ts';
+import { clipboardCliReader, clipboardDaemonWriter } from './clipboard.ts';
+import { foldCliReader, foldDaemonWriter } from './fold.ts';
+import { hardwareButtonCliReader, hardwareButtonDaemonWriter } from './hardware-button.ts';
+import { keyboardCliReader, keyboardDaemonWriter } from './keyboard.ts';
+import { lockScreenCliReader, lockScreenDaemonWriter } from './lock-screen.ts';
+import { orientationCliReader, orientationDaemonWriter } from './orientation.ts';
+import { telephonyCliReader, telephonyDaemonWriter } from './telephony.ts';
+import { tvRemoteCliReader, tvRemoteDaemonWriter } from './tv-remote.ts';
+import { systemCommandFamily } from './index.ts';
 
 function flags(overrides: Partial<CliFlags> = {}): CliFlags {
   return overrides as CliFlags;
@@ -67,12 +60,18 @@ describe('system command interface', () => {
     expectTypeOf<AgentDeviceCommandClient['actionButton']>().toEqualTypeOf<
       (options?: ActionButtonCommandOptions) => Promise<CommandResult<'action-button'>>
     >();
+    expectTypeOf<AgentDeviceCommandClient['shake']>().toEqualTypeOf<
+      (options?: ShakeCommandOptions) => Promise<CommandResult<'shake'>>
+    >();
     expectTypeOf<AgentDeviceCommandClient['tvRemote']>().toEqualTypeOf<
       (options: TvRemoteCommandOptions) => Promise<CommandResult<'tv-remote'>>
     >();
+    expectTypeOf<AgentDeviceCommandClient['lockScreen']>().toEqualTypeOf<
+      (options: LockScreenCommandOptions) => Promise<CommandResult<'lock-screen'>>
+    >();
   });
 
-  const parameterless = ['appstate', 'home', 'app-switcher', 'action-button'] as const;
+  const parameterless = ['appstate', 'home', 'app-switcher', 'action-button', 'shake'] as const;
 
   test('parameterless readers project common selection flags through', () => {
     for (const command of parameterless) {
@@ -306,6 +305,27 @@ describe('system command interface', () => {
     expect(
       hardwareButtonDaemonWriter({ button: 'sleep' } as Record<string, unknown>).positionals,
     ).toEqual(['sleep']);
+  });
+
+  test('lock-screen reader and writer take exactly one lock, unlock, or status action', () => {
+    expect(lockScreenCliReader(['lock'], flags({ platform: 'android' }))).toEqual({
+      platform: 'android',
+      action: 'lock',
+    });
+    expect(lockScreenCliReader(['Unlock'], flags())).toEqual({ action: 'unlock' });
+    expect(lockScreenCliReader(['status'], flags())).toEqual({ action: 'status' });
+    expect(
+      lockScreenDaemonWriter({ action: 'status' } as Record<string, unknown>).positionals,
+    ).toEqual(['status']);
+    expect(
+      lockScreenDaemonWriter({ action: 'unlock' } as Record<string, unknown>).positionals,
+    ).toEqual(['unlock']);
+    for (const positionals of [[], ['lock', 'unlock'], ['locked'], ['sleep']]) {
+      expectInvalidArgs(
+        () => lockScreenCliReader(positionals, flags()),
+        'lock-screen requires exactly one action',
+      );
+    }
   });
 });
 

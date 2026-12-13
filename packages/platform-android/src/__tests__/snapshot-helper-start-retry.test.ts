@@ -106,7 +106,8 @@ function freshlyBootedHelper(
     provider: {
       exec: async (args) => {
         calls.push(args);
-        if (args.includes('--show-versioncode')) return ANDROID_HELPER_INSTALLED_VERSION_PROBE;
+        if (args.join(' ').includes('dumpsys package'))
+          return ANDROID_HELPER_INSTALLED_VERSION_PROBE;
         if (isAndroidHelperRuntimeProbe(args)) return androidHelperRuntimeProbeResult();
         if (!isOneShotRun(args)) return { exitCode: 0, stdout: '', stderr: '' };
         const run = runs.shift() ?? CAPTURED_RUN;
@@ -309,3 +310,25 @@ for (const cancelPoint of ['force-stop', 'settle delay'] as const) {
     assert.equal(calls.filter(isOneShotRun).length, 1);
   });
 }
+
+test('refusal shape preserves serialized key matching and rejects extra lines', () => {
+  const classify = (stdout: string) =>
+    isRefusedInstrumentationStart({ ...INSTRUMENTATION_FAILED_RUN, stdout });
+  const error = 'INSTRUMENTATION_STATUS: Error=missing';
+  const id = 'INSTRUMENTATION_STATUS: id=ActivityManagerService';
+  const code = 'INSTRUMENTATION_STATUS_CODE: -1';
+  assert.equal(classify([error, id, code].join('\n')), true);
+  assert.equal(classify([id, error, code, '', '  '].join('\n')), true);
+  assert.equal(
+    classify([id, 'INSTRUMENTATION_STATUS: Error,STATUS_CODE=missing'].join('\n') + '\n' + code),
+    false,
+  );
+  assert.equal(classify([error, id, code, 'extra'].join('\n')), false);
+  assert.equal(
+    classify([error, id, code, 'INSTRUMENTATION_STATUS: other=value'].join('\n')),
+    false,
+  );
+  const cappedError = error.padEnd(4096, 'x');
+  assert.equal(classify([cappedError, id, code].join('\n')), true);
+  assert.equal(classify([`${cappedError}x`, id, code].join('\n')), false);
+});

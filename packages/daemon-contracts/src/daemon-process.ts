@@ -67,6 +67,15 @@ export type DaemonExitWait = {
 const DAEMON_EXIT_POLL_MS = 100;
 
 /**
+ * How long a daemon that was asked to leave may take before anything forces it. A closing daemon
+ * stops listening first and removes its registration last, so until it exits it looks unreachable.
+ * This covers its own bounded teardown: about 23 s of fixed steps plus the largest session budget
+ * (46 s, a web session that also records).
+ * The unbudgeted steps are not measured. The wait ends as soon as the process exits.
+ */
+export const DAEMON_TEARDOWN_GRACE_MS = 75_000;
+
+/**
  * Confirms termination from a released pid, a verified zombie, or a different
  * readable process lifetime. An unreadable process observation is not proof.
  */
@@ -143,36 +152,41 @@ export async function stopDaemonProcess(
   if ((await waitForDaemonExit(identity, { timeoutMs: 0 })).exited) {
     return { status: 'exited', identity, mode: 'already-exited' };
   }
-  let previousSignal: 'SIGTERM' | undefined;
+  let previousExitMode: 'graceful' | 'forced' | undefined;
   if (options.mode === 'graceful') {
     const result = await signalAndWaitForDaemonExit(identity, {
       signal: 'SIGTERM',
       timeoutMs: options.termTimeoutMs,
     });
     if (result.status !== 'survived') return result;
-    previousSignal = 'SIGTERM';
+    previousExitMode = signalExitMode('SIGTERM');
   }
   const result = await signalAndWaitForDaemonExit(identity, {
     signal: 'SIGKILL',
     timeoutMs: options.killTimeoutMs,
-    previousSignal,
+    previousExitMode,
   });
   return result.status === 'survived' ? { status: 'retained', reason: 'exit-timeout' } : result;
 }
 
+function signalExitMode(signal: 'SIGTERM' | 'SIGKILL'): 'graceful' | 'forced' {
+  // Win32 TerminateProcess handles cross-process SIGTERM immediately without invoking Node handlers.
+  return signal === 'SIGTERM' && process.platform !== 'win32' ? 'graceful' : 'forced';
+}
+
 async function signalAndWaitForDaemonExit(
   identity: DaemonProcessIdentity,
-  options: { signal: 'SIGTERM' | 'SIGKILL'; timeoutMs: number; previousSignal?: 'SIGTERM' },
+  options: {
+    signal: 'SIGTERM' | 'SIGKILL';
+    timeoutMs: number;
+    previousExitMode?: 'graceful' | 'forced';
+  },
 ): Promise<DaemonTerminationResult | Readonly<{ status: 'survived' }>> {
   const verified = isAgentDeviceDaemonProcess(identity.pid, identity.startTime);
   const signaled = verified && trySignalProcess(identity.pid, options.signal);
   const mode = signaled
-    ? options.signal === 'SIGTERM'
-      ? 'graceful'
-      : 'forced'
-    : options.previousSignal
-      ? 'graceful'
-      : 'already-exited';
+    ? signalExitMode(options.signal)
+    : (options.previousExitMode ?? 'already-exited');
   const wait = await waitForDaemonExit(identity, {
     timeoutMs: mode === 'already-exited' ? 0 : options.timeoutMs,
   });

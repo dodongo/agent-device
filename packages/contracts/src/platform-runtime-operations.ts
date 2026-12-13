@@ -1,3 +1,4 @@
+import type { AccessibilityAuditRuntimeOperations } from './audit.ts';
 import type { AppLogRuntimeHost, AppLogRuntimeOperations } from './app-log-runtime.ts';
 import type { AppInventoryRuntimeOperations } from './app-inventory-runtime.ts';
 import type { HostEnvironment } from '@agent-device/kernel/source-value';
@@ -15,7 +16,7 @@ import type { SnapshotRuntimeHost, SnapshotRuntimeOperations } from './snapshot-
 import type { SelectorObservationRuntimeOperations } from './selector-observation-runtime.ts';
 import type { ViewportRuntimeOperations } from './viewport-runtime.ts';
 import type { FocusRuntimeOperations } from './focus-runtime.ts';
-import type { GestureCommandInput, GestureSemanticInput } from './gesture-plan-types.ts';
+import type { GestureCommandInput } from './gesture-plan-types.ts';
 import type { GestureRuntimeTier } from './gesture-tier.ts';
 import type { GestureRuntimeOperations } from './gesture-runtime.ts';
 import type { ScrollRuntimeOperations } from './scroll-runtime.ts';
@@ -28,7 +29,10 @@ import type { TelephonyRuntimeOperations } from './telephony-runtime.ts';
 import type { TvRemoteRuntimeOperations } from './tv-remote-runtime.ts';
 import type { KeyboardRuntimeOperations } from './keyboard-runtime.ts';
 import type { ClipboardRuntimeOperations } from './clipboard-runtime.ts';
-import type { SystemButtonRuntimeOperations } from './system-button-runtime.ts';
+import type {
+  LockScreenStatusRuntimeOperations,
+  SystemButtonRuntimeOperations,
+} from './system-button-runtime.ts';
 import type { AppEventRuntimeOperations } from './app-event-runtime.ts';
 import type { ReadableSetting } from './settings-catalog.ts';
 import type { SettingsRuntimeOperations } from './settings-runtime.ts';
@@ -61,7 +65,8 @@ import {
 import { runtimeUse } from './platform-runtime-use.ts';
 import type { AndroidToolHost } from './platform-runtime-host.ts';
 
-export type PlatformRuntimeOperations = AppLogRuntimeOperations &
+export type PlatformRuntimeOperations = AccessibilityAuditRuntimeOperations &
+  AppLogRuntimeOperations &
   AppInventoryRuntimeOperations &
   AppDeploymentRuntimeOperations &
   AppStateRuntimeOperations &
@@ -84,6 +89,7 @@ export type PlatformRuntimeOperations = AppLogRuntimeOperations &
   KeyboardRuntimeOperations &
   ClipboardRuntimeOperations &
   SystemButtonRuntimeOperations &
+  LockScreenStatusRuntimeOperations &
   AppEventRuntimeOperations &
   SettingsRuntimeOperations &
   AlertRuntimeOperations &
@@ -108,7 +114,16 @@ export const bootTargetHeadlessUse = defineUse({
   required: ['bootTargetHeadless'],
 });
 export const appsRuntimeUse = defineUse({ required: ['ensureReady', 'listApps'] });
-export const captureSnapshotUse = defineUse({ required: ['captureSnapshot'] });
+/**
+ * `keyboardEnter` and `keyboardDismiss` are CONDITIONAL on every `snapshot`/`diff` capture use
+ * (ADR 0019 §2): a text snapshot may fold the software keyboard into one notice only when its owner
+ * serves the routes that notice names. Otherwise every key line stays, Return included, as the only
+ * way to submit.
+ */
+export const captureSnapshotUse = defineUse({
+  required: ['captureSnapshot'],
+  conditional: ['keyboardEnter', 'keyboardDismiss'],
+});
 export const viewportRuntimeUse = defineUse({ required: ['setViewport'] });
 export const focusRuntimeUse = defineUse({ required: ['focusPoint'] });
 export const typeTextRuntimeUse = defineUse({ required: ['typeText'] });
@@ -128,6 +143,16 @@ export const keyboardDismissUse = defineUse({ required: ['keyboardDismiss'] });
 export const keyboardEnterUse = defineUse({ required: ['keyboardEnter'] });
 export const appSwitcherRuntimeUse = defineUse({ required: ['appSwitcher'] });
 export const actionButtonRuntimeUse = defineUse({ required: ['actionButton'] });
+export const shakeRuntimeUse = defineUse({ required: ['shake'] });
+// `lock-screen`'s cells: the parsed action names exactly one of them, as a hardware-button name does.
+export const lockScreenRuntimeUse = defineUse({ required: ['lockScreen'] });
+export const unlockScreenRuntimeUse = defineUse({ required: ['unlockScreen'] });
+export const lockScreenStatusRuntimeUse = defineUse({ required: ['lockScreenStatus'] });
+export const lockScreenRuntimePlanUses = Object.freeze([
+  lockScreenRuntimeUse,
+  unlockScreenRuntimeUse,
+  lockScreenStatusRuntimeUse,
+] as const);
 // `hardware-button`'s cells (ADR 0019 §9): the daemon admits and binds exactly the one the parsed
 // positional names, never all of them (#3848).
 export const volumeUpRuntimeUse = defineUse({ required: ['volumeUp'] });
@@ -300,6 +325,9 @@ const gestureTargetAuthoredDragUse = defineUse({
  */
 export const gestureViewportRuntimeUse = defineUse({ required: ['gestureViewport'] });
 
+/** The owner's own display density read, for converting dp at the coordinate boundary. */
+export const displayDensityRuntimeUse = defineUse({ required: ['readDisplayDensity'] });
+
 /**
  * `scroll <direction>` executes one pass, and the capture that lets it answer with the movement it
  * observed (#2714) is CONDITIONAL — not `preferred`, not `required` (ADR 0019 §2). Not preferred:
@@ -365,7 +393,7 @@ export type GestureRuntimePlan = {
 
 /** Selects the one owner-fact-backed gesture plan a normalized gesture input needs. */
 /** Pinch, rotate, transform, an explicit two-pointer pan, and a multi-finger tap hold several contacts. */
-function isMultiTouchGesture(input: GestureSemanticInput): boolean {
+function isMultiTouchGesture(input: Exclude<GestureCommandInput, { intent: 'drag' }>): boolean {
   if (input.intent === 'pan') return ('pointerCount' in input ? input.pointerCount : 1) === 2;
   return (
     input.intent === 'pinch' ||
@@ -378,6 +406,12 @@ function isMultiTouchGesture(input: GestureSemanticInput): boolean {
 /** Selects the one tier a gesture input needs, so its handler binds exactly once (ADR 0019 §9). */
 function gestureRuntimeTier(input: GestureCommandInput): GestureRuntimeTier {
   if (input.intent === 'drag') return 'target-authored-drag';
+  // A held pan carries its hold only in intermediate plan samples; endpoint-only plan lowering
+  // drops them, so admit it through the tier whose fact promises hold-preserving execution and let
+  // backends without that fact refuse before dispatch.
+  if (input.intent === 'pan' && (input.holdMs ?? 0) > 0) return 'target-authored-drag';
+  // An authored path lives in its intermediate samples for the same reason.
+  if (input.intent === 'path') return 'target-authored-drag';
   if (isMultiTouchGesture(input)) return 'multi-touch';
   // A direction-authored fling carries speed semantics a coordinate fling does not, which is the
   // one thing the Linux drag primitive cannot reproduce.
@@ -416,6 +450,7 @@ function gesturePlan<const Tier extends GestureRuntimeTier>(tier: Tier): Gesture
 export type ScrollRuntimePlan =
   | Readonly<{ kind: 'direction'; use: typeof scrollDirectionUse }>
   | Readonly<{ kind: 'edge'; edge: 'top' | 'bottom'; use: typeof scrollVerifiedPassUse }>
+  | Readonly<{ kind: 'refresh'; use: typeof scrollVerifiedPassUse }>
   | Readonly<{ kind: 'until'; until: string; use: typeof scrollVerifiedPassUse }>;
 
 /**
@@ -425,8 +460,10 @@ export type ScrollRuntimePlan =
  * before this resolves.
  */
 export function resolveScrollRuntimePlan(
-  input: Readonly<{ edge?: 'top' | 'bottom'; until?: string }>,
+  input: Readonly<{ edge?: 'top' | 'bottom'; until?: string; refresh?: boolean }>,
 ): ScrollRuntimePlan {
+  // `scroll refresh` reads the top edge off a fresh capture before its one pull.
+  if (input.refresh) return Object.freeze({ kind: 'refresh', use: scrollVerifiedPassUse } as const);
   if (input.until !== undefined) {
     return Object.freeze({
       kind: 'until',
@@ -440,9 +477,11 @@ export function resolveScrollRuntimePlan(
 }
 const captureSnapshotWithCustomActionsUse = defineUse({
   required: ['captureSnapshot', 'captureSnapshotWithCustomActions'],
+  conditional: ['keyboardEnter', 'keyboardDismiss'],
 });
 const captureSnapshotWithoutActiveAppUse = defineUse({
   required: ['captureSnapshot', 'captureSnapshotWithoutActiveApp'],
+  conditional: ['keyboardEnter', 'keyboardDismiss'],
 });
 const captureSnapshotWithCustomActionsWithoutActiveAppUse = defineUse({
   required: [
@@ -450,6 +489,7 @@ const captureSnapshotWithCustomActionsWithoutActiveAppUse = defineUse({
     'captureSnapshotWithCustomActions',
     'captureSnapshotWithoutActiveApp',
   ],
+  conditional: ['keyboardEnter', 'keyboardDismiss'],
 });
 
 const selectorCaptureUse = defineUse({
@@ -501,17 +541,25 @@ export const selectorTextCaptureRuntimePlanUses = Object.freeze([
  * `find`'s action-selected mutating uses (ADR 0019 §9: one bind per handler). A mutating find
  * resolves its target from a capture AND executes at most one direct leg, so each action's use
  * carries the complete requirement set and the handler binds exactly once. Click/fill legs
- * re-invoke their own commands, so their use is the plain capture pair.
+ * re-invoke their own commands, so their use is the plain capture pair. `querySelector` is the same
+ * CONDITIONAL off-screen rescue read the captured acting uses declare (#1542), because the focus leg
+ * applies the same off-screen rule.
  */
-const findFocusCaptureUse = defineUse({ required: ['captureSnapshot', 'focusPoint'] });
+const findFocusCaptureUse = defineUse({
+  required: ['captureSnapshot', 'focusPoint'],
+  conditional: ['querySelector'],
+});
 const findFocusCaptureWithoutActiveAppUse = defineUse({
   required: ['captureSnapshot', 'captureSnapshotWithoutActiveApp', 'focusPoint'],
+  conditional: ['querySelector'],
 });
 const findTypeCaptureUse = defineUse({
   required: ['captureSnapshot', 'focusPoint', 'typeText'],
+  conditional: ['querySelector'],
 });
 const findTypeCaptureWithoutActiveAppUse = defineUse({
   required: ['captureSnapshot', 'captureSnapshotWithoutActiveApp', 'focusPoint', 'typeText'],
+  conditional: ['querySelector'],
 });
 
 /**
@@ -542,7 +590,32 @@ export const snapshotRuntimePlanUses = Object.freeze([
   captureSnapshotWithCustomActionsWithoutActiveAppUse,
 ] as const);
 
+/**
+ * `audit` reports heuristic findings from one capture on every owner. The owner's native
+ * accessibility audit is CONDITIONAL (ADR 0019 §2): an owner that advertises it adds its findings
+ * to the same answer, and an owner that does not answers with the heuristic findings alone.
+ */
+const auditUse = defineUse({
+  required: ['captureSnapshot'],
+  conditional: ['accessibilityAudit'],
+});
+const auditWithoutActiveAppUse = defineUse({
+  required: ['captureSnapshot', 'captureSnapshotWithoutActiveApp'],
+  conditional: ['accessibilityAudit'],
+});
+export const auditRuntimePlanUses = Object.freeze([auditUse, auditWithoutActiveAppUse] as const);
+
 export type SnapshotRuntimePlan =
+  | Readonly<{
+      kind: 'audit-active-app';
+      operation: 'captureSnapshot';
+      use: typeof auditUse;
+    }>
+  | Readonly<{
+      kind: 'audit-without-active-app';
+      operation: 'captureSnapshotWithoutActiveApp';
+      use: typeof auditWithoutActiveAppUse;
+    }>
   | Readonly<{
       kind: 'active-app';
       operation: 'captureSnapshot';
@@ -676,8 +749,18 @@ function selectorCapturePlan<const Intent extends SelectorCaptureRuntimeIntent>(
 /** Selects one owner-fact-backed capture plan from normalized command/session intent. */
 export function resolveSnapshotRuntimePlan(input: {
   customActions: boolean;
+  audit?: boolean;
   hasActiveApp: boolean;
 }): SnapshotRuntimePlan {
+  if (input.audit) {
+    return input.hasActiveApp
+      ? Object.freeze({ kind: 'audit-active-app', operation: 'captureSnapshot', use: auditUse })
+      : Object.freeze({
+          kind: 'audit-without-active-app',
+          operation: 'captureSnapshotWithoutActiveApp',
+          use: auditWithoutActiveAppUse,
+        });
+  }
   if (!input.customActions) {
     return input.hasActiveApp
       ? Object.freeze({ kind: 'active-app', operation: 'captureSnapshot', use: captureSnapshotUse })

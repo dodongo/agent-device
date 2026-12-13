@@ -2,6 +2,7 @@ import {
   readPluginInventory,
   type PluginInventoryEntry,
 } from '@agent-device/contracts/plugin-inventory';
+import { isMacOsAppBackend, type MacOsAppBackend } from '@agent-device/contracts/session';
 import { resolveDaemonPaths } from '@agent-device/daemon-contracts/daemon-resolution';
 import type { DaemonPaths } from '@agent-device/daemon-contracts/daemon-resolution';
 import {
@@ -13,7 +14,7 @@ import {
   type DaemonStopIdentity,
 } from '@agent-device/daemon-contracts/daemon-registration';
 import { ownerRefusal, type DaemonStopResult } from '@agent-device/daemon-contracts/daemon-stop';
-import { AppError } from '@agent-device/kernel/errors';
+import { AppError, type ReasonTable } from '@agent-device/kernel/errors';
 import { shellQuoteIfNeeded } from '@agent-device/kernel/device-shell';
 import { writeCommandOutput } from './shared.ts';
 import type { ClientCommandHandler } from './router-types.ts';
@@ -32,7 +33,13 @@ export const daemonCommand: ClientCommandHandler = async ({ positionals, flags, 
   });
   if (subcommand === 'status') {
     const status = readDaemonStatus(paths);
-    const shown = { ...status, plugins: readPluginInventory(status.plugins) };
+    const shown = {
+      ...status,
+      macOsAppBackend: isMacOsAppBackend(status.macOsAppBackend)
+        ? status.macOsAppBackend
+        : undefined,
+      plugins: readPluginInventory(status.plugins),
+    };
     await writeCommandOutput(flags, shown, () => renderDaemonStatus(shown));
     return true;
   }
@@ -57,6 +64,12 @@ export const daemonCommand: ClientCommandHandler = async ({ positionals, flags, 
   return true;
 };
 
+// Why `daemon stop --clean` refuses to walk a process tree it cannot prove belongs to a daemon.
+const DAEMON_STOP_CLEAN_REASONS = {
+  // The record does not prove the process is a daemon of its own, so its process tree may be someone else's work.
+  ownerUnproven: { reason: 'daemon-clean-not-detached' },
+} as const satisfies ReasonTable<'daemon lifecycle'>;
+
 /** Refuses process-tree cleanup unless the record proves detached ownership. */
 function daemonCleanRefusedForUnprovenOwner(
   paths: DaemonPaths,
@@ -66,7 +79,7 @@ function daemonCleanRefusedForUnprovenOwner(
     'COMMAND_FAILED',
     'This daemon record does not prove the process is a daemon of its own, so its retained-runner cleanup cannot be run from here.',
     {
-      reason: 'daemon-clean-not-detached',
+      reason: DAEMON_STOP_CLEAN_REASONS.ownerUnproven.reason,
       stateDir: paths.baseDir,
       ownership: record.ownership,
       hint: daemonCleanRefusalHint(paths, record),
@@ -103,7 +116,10 @@ function renderDaemonStop(
 }
 
 function renderDaemonStatus(
-  status: Omit<DaemonStatus, 'plugins'> & { plugins: readonly PluginInventoryEntry[] },
+  status: Omit<DaemonStatus, 'plugins' | 'macOsAppBackend'> & {
+    macOsAppBackend: MacOsAppBackend | undefined;
+    plugins: readonly PluginInventoryEntry[];
+  },
 ): string {
   if (isUnusableRecord(status)) {
     return `The daemon record for ${status.stateDir} is ${status.state === 'invalid' ? 'not a valid record' : 'unreadable'}, so whether a daemon runs there is unknown.`;
@@ -120,6 +136,7 @@ function renderDaemonStatus(
         : null,
     status.version,
     status.transport,
+    status.macOsAppBackend ? `macOS app backend ${status.macOsAppBackend}` : null,
   ].filter(Boolean);
   return [
     `Daemon running (${details.join(', ')}) for ${status.stateDir}.`,
@@ -134,8 +151,10 @@ function renderDaemonStatus(
             const outcome =
               plugin.state === 'active'
                 ? 'active'
-                : `failed: ${plugin.error?.message ?? 'unknown'}`;
-            return `  ${plugin.provider ?? '(unknown provider)'} [${plugin.source}] ${origin} - ${outcome}`;
+                : plugin.state === 'dormant'
+                  ? `dormant (${plugin.dormant.reason}): ${plugin.dormant.message}`
+                  : `failed: ${plugin.error.message}`;
+            return `  ${plugin.provider ?? plugin.platform ?? (plugin.backend ? `replay backend ${plugin.backend}` : '(unknown plugin)')} [${plugin.source}] ${origin} - ${outcome}`;
           }),
         ]),
   ].join('\n');

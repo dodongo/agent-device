@@ -78,6 +78,25 @@ test('the same env default keeps filling doctor, which reads a configured app wi
   assert.equal(parsed.flags.targetApp, 'com.example.configured');
 });
 
+// auth login keeps a stored session unless --force is typed. A config or env default must not make
+// a CI caller with a valid session fall into an interactive login.
+test('auth login takes --force only from the command line', () => {
+  const configPath = `${mkdtempForTestSync('agent-device-cli-config-')}/config.json`;
+  fs.writeFileSync(configPath, JSON.stringify({ force: true }));
+  for (const [argv, env] of [
+    [['auth', 'login'], { AGENT_DEVICE_FORCE: 'true' }],
+    [['auth', 'login', '--config', configPath], {}],
+  ] as const) {
+    const parsed = resolveCliOptions([...argv], { cwd: process.cwd(), env: isolatedEnv(env) });
+    assert.equal(parsed.flags.force, undefined, argv.join(' '));
+  }
+  const typed = resolveCliOptions(['auth', 'login', '--force'], {
+    cwd: process.cwd(),
+    env: isolatedEnv({}),
+  });
+  assert.equal(typed.flags.force, true);
+});
+
 // #3260: --text-stdin makes fill block on stdin, so only a typed flag may turn it on.
 test('fill --text-stdin has no environment default', () => {
   const parsed = resolveCliOptions(['fill', '@e3', 'typed text'], {
@@ -194,4 +213,22 @@ test('a selector-less command inherits the pinned device', () => {
     selector: { platform: 'ios', device: 'iPad Pro' },
     source: { kind: 'project', path: path.join(cwd, 'agent-device.json') },
   });
+});
+
+test('commands that do not support --remote-config reject it before reading the file', () => {
+  const dir = mkdtempForTestSync('agent-device-cli-no-remote-config-');
+  const badPath = path.join(dir, 'bad.json');
+  const missingPath = path.join(dir, 'missing.json');
+  fs.writeFileSync(badPath, '{not-json');
+
+  for (const [argv, command] of [
+    [['auth', 'status', '--remote-config', badPath], 'auth'],
+    [['auth', 'status', '--remote-config', missingPath], 'auth'],
+    [['web', 'doctor', '--remote-config', missingPath], 'web'],
+  ] as const) {
+    assert.throws(
+      () => resolveCliOptions([...argv], { cwd: dir, env: isolatedEnv({}) }),
+      new RegExp(`Flag --remote-config is not supported for command ${command}\\.`),
+    );
+  }
 });

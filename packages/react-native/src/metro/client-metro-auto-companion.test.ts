@@ -2,7 +2,7 @@ import { afterEach, test, vi } from 'vitest';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { mkdtempForTestSync, createTestHostEnvironment } from '@agent-device/test-kit';
+import { createTestHostEnvironment, mkdtempForTestSync } from '@agent-device/test-kit';
 import { AppError } from '@agent-device/kernel/errors';
 
 vi.mock('../companion/client-metro-companion.ts', () => ({
@@ -549,4 +549,52 @@ test('prepareMetroRuntime retries malformed retryable bridge responses after com
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
+});
+
+test.each([
+  ['refuses', {}, false],
+  ['honors the host override for', { AGENT_DEVICE_ALLOW_INSECURE_TRANSPORT: '1' }, true],
+] as const)('prepareMetroRuntime %s a plain http bridge', async (_label, env, allowed) => {
+  const projectRoot = mkdtempForTestSync('agent-device-metro-transport-');
+  fs.writeFileSync(
+    path.join(projectRoot, 'package.json'),
+    JSON.stringify({ name: 'metro-transport-test', dependencies: { 'react-native': '0' } }),
+  );
+  const authorization: Array<string | null> = [];
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/status')) return new Response('packager-status:running');
+      authorization.push(new Headers(init?.headers).get('authorization'));
+      return new Response('{}', { status: 401 });
+    }),
+  );
+
+  try {
+    await assert.rejects(
+      prepareMetroRuntime(
+        {
+          projectRoot,
+          proxyBaseUrl: 'http://bridge.example.test',
+          proxyBearerToken: 'shared-token',
+          bridgeScope: TEST_BRIDGE_SCOPE,
+          reuseExisting: true,
+          installDependenciesIfNeeded: false,
+        },
+        createTestHostEnvironment({ env }),
+      ),
+      allowed
+        ? /401/
+        : (error: unknown) =>
+            error instanceof AppError &&
+            error.code === 'INVALID_ARGS' &&
+            error.message ===
+              'Refusing to send a credential in cleartext to http://bridge.example.test.' &&
+            error.details?.reason === 'insecure_credential_transport',
+    );
+  } finally {
+    vi.unstubAllGlobals();
+  }
+
+  assert.deepEqual(authorization, allowed ? ['Bearer shared-token'] : []);
 });

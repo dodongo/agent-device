@@ -7,13 +7,12 @@ import { isRecord } from '@agent-device/kernel/record';
 import { mergeDefinedFlags } from './merge-flags.ts';
 import { type FlagKey } from '@agent-device/command-registry/flag-types';
 import { projectConfigFlagKeys } from '@agent-device/command-registry/flag-registry';
-import { resolveUserConfigPath, resolveUserPath } from '@agent-device/host-kit/file';
+import { resolveUserConfigPath, resolveUserPath } from '@agent-device/host-kit/path-resolution';
 import {
   getConfigurableOptionSpecs,
   getOptionSpec,
   parseOptionValueFromSource,
 } from './option-schema.ts';
-import { parseInstallSourceConfig } from '@agent-device/provision-kit/install-source-config';
 import { RETIRED_SCREENSHOT_MAX_SIZE } from '@agent-device/contracts/capture';
 import { type EnvMap } from '@agent-device/kernel/source-value';
 import type { DaemonLockPolicy } from '@agent-device/kernel/contracts';
@@ -29,16 +28,20 @@ export function resolveConfigDefaults(options: {
   cwd: string;
   cliFlags: CliFlags;
   env: EnvMap;
-}): ConfigDefaults {
-  const defaults: ConfigDefaults = { flags: {} };
+}): ConfigDefaults & { configFileFlags: Partial<CliFlags> } {
+  const configFileFlags: Partial<CliFlags> = {};
+  let devicePin: DevicePin | undefined;
   for (const entry of resolveConfigPaths(options.cwd, options.cliFlags.config, options.env)) {
-    const parsed = loadSingleConfigFile(entry);
-    mergeDefinedFlags(defaults.flags, parsed.flags);
-    if (parsed.devicePin) defaults.devicePin = parsed.devicePin;
+    const parsed = loadSingleConfigFile(entry, options.command);
+    mergeDefinedFlags(configFileFlags, parsed.flags);
+    if (parsed.devicePin) devicePin = parsed.devicePin;
   }
-  mergeDefinedFlags(defaults.flags, readEnvFlagDefaults(options.env, options.command));
-  if (defaults.devicePin) mergeDefinedFlags(defaults.flags, defaults.devicePin.selector);
-  return defaults;
+  const flags = { ...configFileFlags };
+  if (options.command !== 'help' && !options.cliFlags.help) {
+    mergeDefinedFlags(flags, readEnvFlagDefaults(options.env, options.command));
+  }
+  if (devicePin) mergeDefinedFlags(flags, devicePin.selector);
+  return { flags, configFileFlags, ...(devicePin && { devicePin }) };
 }
 
 type ConfigFileSource = DevicePin['source']['kind'];
@@ -71,7 +74,7 @@ function resolveInputPath(inputPath: string, cwd: string, env: EnvMap): string {
   return resolveUserPath(inputPath, { cwd, env });
 }
 
-function loadSingleConfigFile(entry: ConfigPath): ConfigDefaults {
+function loadSingleConfigFile(entry: ConfigPath, command: string | null): ConfigDefaults {
   const { path: filePath, required } = entry;
   if (!fs.existsSync(filePath)) {
     if (required) {
@@ -103,6 +106,7 @@ function loadSingleConfigFile(entry: ConfigPath): ConfigDefaults {
   }
 
   const { devicePin, ...flagDefaults } = parsed;
+  if (command === 'connect') delete flagDefaults.target;
   const defaults: ConfigDefaults = {
     flags: parseConfigObject(flagDefaults, { source: entry.source, label: configFileLabel(entry) }),
   };
@@ -131,6 +135,15 @@ const RETIRED_RECORD_CONFIG_KEY = {
     '--record is per-invocation only: pass --record on the command, or record: true in the SDK/MCP call, to keep a corrective read in a healed script',
 } as const;
 
+// Removed config keys, each with the guidance that replaces it.
+const RETIRED_CONFIG_KEY_MIGRATIONS: Readonly<Record<string, string>> = {
+  [RETIRED_RECORD_CONFIG_KEY.flagKey]: `${RETIRED_RECORD_CONFIG_KEY.migration}.`,
+  [RETIRED_SCREENSHOT_MAX_SIZE.flagKey]:
+    'use "screenshotScale" (0.01-1) to downscale screenshots. Recordings capture at native resolution.',
+  installSource:
+    'pass a download URL to install-from-source <url>. For a GitHub Actions artifact, see agent-device help remote.',
+};
+
 function parseConfigObject(
   source: Record<string, unknown>,
   origin: { source: ConfigFileSource; label: string },
@@ -140,21 +153,18 @@ function parseConfigObject(
     ([key]) => key !== 'plugins' || origin.source !== 'user',
   );
   for (const [rawKey, rawValue] of entries) {
-    if (rawKey === RETIRED_RECORD_CONFIG_KEY.flagKey) {
+    const migration = Object.hasOwn(RETIRED_CONFIG_KEY_MIGRATIONS, rawKey)
+      ? RETIRED_CONFIG_KEY_MIGRATIONS[rawKey]
+      : undefined;
+    if (migration) {
       throw new AppError(
         'INVALID_ARGS',
-        `Config key "${rawKey}" in ${origin.label} was removed; ${RETIRED_RECORD_CONFIG_KEY.migration}.`,
+        `Config key "${rawKey}" in ${origin.label} was removed; ${migration}`,
       );
     }
     const key = rawKey as FlagKey;
     const spec = getOptionSpec(key);
     if (!spec) {
-      if (rawKey === RETIRED_SCREENSHOT_MAX_SIZE.flagKey) {
-        throw new AppError(
-          'INVALID_ARGS',
-          `Config key "${rawKey}" in ${origin.label} was removed; use "screenshotScale" (0.01-1) to downscale screenshots. Recordings capture at native resolution.`,
-        );
-      }
       throw new AppError('INVALID_ARGS', `Unknown config key "${rawKey}" in ${origin.label}.`);
     }
     if (!spec.configurable) {
@@ -168,10 +178,6 @@ function parseConfigObject(
         'INVALID_ARGS',
         `Config key "${rawKey}" is not allowed in ${origin.label}. Move it to ~/.agent-device/config.json, pass it with --config or AGENT_DEVICE_CONFIG, or provide it through CLI flags/environment variables.`,
       );
-    }
-    if (key === 'installSource') {
-      flags.installSource = parseInstallSourceConfig(rawValue, origin.label);
-      continue;
     }
     (flags as Record<string, unknown>)[key] = parseOptionValueFromSource(
       spec,
@@ -214,7 +220,7 @@ function readEnvFlagDefaults(env: EnvMap, command: string | null): Partial<CliFl
   }
   const flags: Partial<CliFlags> = {};
   for (const spec of getConfigurableOptionSpecs(command)) {
-    if (spec.key === 'installSource') continue;
+    if (command === 'connect' && spec.key === 'target') continue;
     const envValue = spec.env.names
       .map((name) => ({ name, value: env[name] }))
       .find((entry) => typeof entry.value === 'string' && entry.value.trim().length > 0);

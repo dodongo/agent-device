@@ -13,6 +13,7 @@
 
 #import <dlfcn.h>
 #import <signal.h>
+#import <sys/sysctl.h>
 #import <unistd.h>
 
 NSString *const kProtocolVersionKey = @"protocolVersion";
@@ -50,6 +51,8 @@ static NSDictionary *captureFailureResponse(NSString *requestId, SnapshotCapture
       return failureResponse(requestId, @"malformed_tree", @"snapshot-tree-changed", message);
     case SnapshotCaptureErrorForegroundOwnerChanged:
       return failureResponse(requestId, @"unsupported", @"foreground-owner-changed", message);
+    case SnapshotCaptureErrorWindowGeometryUnproven:
+      return failureResponse(requestId, @"unsupported", @"app-window-geometry-unproven", message);
     case SnapshotCaptureErrorMalformedContinuation:
     case SnapshotCaptureErrorContinuationElementUnavailable:
     case SnapshotCaptureErrorBoundaryChildCountUnavailable:
@@ -205,37 +208,60 @@ static void finishRequestWatchdog(dispatch_source_t watchdog, SnapshotWatchdogSt
   return _automationEnabled != NULL && _automationEnabled();
 }
 
-- (BOOL)isPrimaryForegroundProcess:(pid_t)pid
+- (nullable id<AgentDeviceForegroundElement>)primaryForegroundApplication
 {
   Class<AgentDeviceForegroundElement> elementClass = (Class<AgentDeviceForegroundElement>)objc_lookUpClass("AXElement");
-  if (![elementClass respondsToSelector:@selector(primaryApp)]) return NO;
-  id<AgentDeviceForegroundElement> application = [elementClass primaryApp];
-  return [application respondsToSelector:@selector(pid)] &&
-      [application pid] == pid;
+  if (![elementClass respondsToSelector:@selector(primaryApp)]) return nil;
+  return [elementClass primaryApp];
+}
+
+static BOOL AgentDeviceApplicationHasPid(id<AgentDeviceForegroundElement> application, pid_t pid)
+{
+  return [application respondsToSelector:@selector(pid)] && [application pid] == pid;
 }
 
 // The snapshot API reports the frames of an app that runs in an iPadOS window relative to that
 // window, so its tree cannot be placed on the screen. AXRuntime reports the primary app's window and
-// the system app, which spans the screen, in one native space. A window that differs from the screen
-// is refused; a runtime that cannot report either frame keeps the capture.
-- (BOOL)primaryAppWindowDiffersFromScreen
+// the system app, which spans the screen, in one native space: `fullScreen` and `windowed` are
+// measured, and `unknown` is a runtime that reported no usable frame for the window or the screen.
+// A windowed app is refused; an ordinary read keeps an unknown one.
+- (NSString *)windowGeometryOfApplication:(id<AgentDeviceForegroundElement>)application
 {
   Class<AgentDeviceForegroundElement> elementClass = (Class<AgentDeviceForegroundElement>)objc_lookUpClass("AXElement");
-  if (![elementClass respondsToSelector:@selector(primaryApp)] ||
-      ![elementClass respondsToSelector:@selector(systemApplication)]) {
-    return NO;
-  }
-  id<AgentDeviceForegroundElement> application = [elementClass primaryApp];
+  if (![elementClass respondsToSelector:@selector(systemApplication)]) return @"unknown";
   id<AgentDeviceForegroundElement> system = [elementClass systemApplication];
   if (![application respondsToSelector:@selector(frame)] || ![system respondsToSelector:@selector(frame)]) {
-    return NO;
+    return @"unknown";
   }
   CGRect window = [application frame];
   CGRect screen = [system frame];
-  // The documented unknown-frame fallback: a frame that is not a usable measurement is a runtime
-  // that reported nothing, not a window that differs from the screen, so the capture is kept.
-  if (!AgentDeviceForegroundFramesAreMeasurable(window, screen)) return NO;
-  return !AgentDeviceForegroundWindowFillsScreen(window, screen);
+  if (!AgentDeviceForegroundFramesAreMeasurable(window, screen)) return @"unknown";
+  return AgentDeviceForegroundWindowFillsScreen(window, screen) ? @"fullScreen" : @"windowed";
+}
+
+// Names the screen's owner without reading any tree: a caller with no app yet learns which process
+// to read, and the describe request that follows proves that process kept the screen.
+- (NSDictionary *)foregroundOwnerForRequestId:(NSString *)requestId
+{
+  @try {
+    // The primary app reads empty until automation mode is on, as it is for every describe request.
+    [self assertAutomationMode:YES];
+    id<AgentDeviceForegroundElement> application = [self primaryForegroundApplication];
+    pid_t pid = [application respondsToSelector:@selector(pid)] ? [application pid] : 0;
+    if (pid <= 0) {
+      return failureResponse(requestId, @"unsupported", @"foreground-owner-unavailable", @"no primary foreground accessibility owner");
+    }
+    return @{
+      kProtocolVersionKey : @(kProtocolVersion),
+      kSourceVersionKey : kSourceVersion,
+      kRequestIdKey : requestId ?: @"",
+      @"ok" : @YES,
+      @"pid" : @(pid),
+      @"windowGeometry" : [self windowGeometryOfApplication:application],
+    };
+  } @catch (NSException *exception) {
+    return failureResponse(requestId, @"reader_unavailable", @"private-api-exception", exception.reason ?: @"foreground owner read raised an exception");
+  }
 }
 
 - (nullable id)jsonValue:(id)value name:(NSString *)name
@@ -352,15 +378,33 @@ static void finishRequestWatchdog(dispatch_source_t watchdog, SnapshotWatchdogSt
   return node;
 }
 
-- (nullable NSDictionary *)snapshotForProcess:(pid_t)pid
-                                    maxDepth:(NSUInteger)maxDepth
-                                    maxNodes:(NSUInteger)maxNodes
-                            nativeLevelsHint:(NSUInteger)nativeLevelsHint
-                                  requestId:(NSString *)requestId
-                                generation:(NSString *)generation
-                              maxDurationMs:(NSUInteger)maxDurationMs
-                                      error:(NSDictionary *_Nullable *_Nonnull)error
+// Whether `pid` still owns the screen, with a window measured to fill it when the read requires that
+// proof: nil while the proof holds, otherwise the capture error that ends the read.
+- (nullable NSError *)proofFailureForProcess:(pid_t)pid requireFullScreenWindow:(BOOL)requireFullScreenWindow
 {
+  id<AgentDeviceForegroundElement> owner = [self primaryForegroundApplication];
+  if (!AgentDeviceApplicationHasPid(owner, pid)) {
+    return [NSError errorWithDomain:SnapshotCaptureErrorDomain code:SnapshotCaptureErrorForegroundOwnerChanged
+        userInfo:@{NSLocalizedDescriptionKey: @"foreground accessibility ownership changed during acquisition"}];
+  }
+  if (requireFullScreenWindow && ![[self windowGeometryOfApplication:owner] isEqualToString:@"fullScreen"]) {
+    return [NSError errorWithDomain:SnapshotCaptureErrorDomain code:SnapshotCaptureErrorWindowGeometryUnproven
+        userInfo:@{NSLocalizedDescriptionKey: @"target app window was not measured to fill the screen"}];
+  }
+  return nil;
+}
+
+- (nullable NSDictionary *)snapshotForProcess:(pid_t)pid
+                                         read:(SnapshotBridgeRead)read
+                                    requestId:(NSString *)requestId
+                                   generation:(NSString *)generation
+                                        error:(NSDictionary *_Nullable *_Nonnull)error
+{
+  NSUInteger maxDepth = read.maxDepth;
+  NSUInteger maxNodes = read.maxNodes;
+  NSUInteger nativeLevelsHint = read.nativeLevelsHint;
+  NSUInteger maxDurationMs = read.maxDurationMs;
+  BOOL requireFullScreenWindow = read.requireFullScreenWindow;
   SnapshotWatchdogState *watchdogState = [SnapshotWatchdogState new];
   dispatch_source_t watchdog = startRequestWatchdog(maxDurationMs, watchdogState);
   XCAccessibilityElement *root = [_elementClass elementWithProcessIdentifier:pid];
@@ -428,21 +472,36 @@ static void finishRequestWatchdog(dispatch_source_t watchdog, SnapshotWatchdogSt
   BOOL acquisitionTruncated = NO;
   SnapshotCaptureRecovery recovery = {0, 0, 0, 0};
   @try {
-    if (![self isPrimaryForegroundProcess:pid]) {
+    // One primary-app read answers both checks before acquisition.
+    id<AgentDeviceForegroundElement> application = [self primaryForegroundApplication];
+    if (!AgentDeviceApplicationHasPid(application, pid)) {
       if (error) *error = failureResponse(requestId, @"unsupported", @"foreground-owner-unverified", @"target app is not the primary foreground accessibility owner");
       finishRequestWatchdog(watchdog, watchdogState);
       return nil;
     }
-    if ([self primaryAppWindowDiffersFromScreen]) {
+    NSString *geometry = [self windowGeometryOfApplication:application];
+    if ([geometry isEqualToString:@"windowed"]) {
       if (error) *error = failureResponse(requestId, @"unsupported", @"app-window-not-full-screen", @"target app window does not fill the screen");
       finishRequestWatchdog(watchdog, watchdogState);
       return nil;
     }
+    // A proof-required read accepts only a window measured to fill the screen; ordinary reads keep
+    // the unknown-frame fallback above.
+    if (requireFullScreenWindow && ![geometry isEqualToString:@"fullScreen"]) {
+      if (error) *error = failureResponse(requestId, @"unsupported", @"app-window-geometry-unproven", @"target app window was not measured to fill the screen");
+      finishRequestWatchdog(watchdog, watchdogState);
+      return nil;
+    }
+    // The check above covers the first request; every later request checks again, and so does the
+    // read after acquisition.
+    __block BOOL ownershipChecked = YES;
     snapshot = captureSnapshotTree((__bridge id)raw, maxDepth, maxNodes, nativeLevelsHint,
         ^id(id element, NSUInteger depth, NSUInteger nodes, NSError **captureError) {
-          if (![self isPrimaryForegroundProcess:pid]) {
-            if (captureError) *captureError = [NSError errorWithDomain:SnapshotCaptureErrorDomain code:SnapshotCaptureErrorForegroundOwnerChanged
-                userInfo:@{NSLocalizedDescriptionKey: @"foreground owner changed during continuation"}];
+          BOOL checked = ownershipChecked;
+          ownershipChecked = NO;
+          NSError *proofFailure = checked ? nil : [self proofFailureForProcess:pid requireFullScreenWindow:requireFullScreenWindow];
+          if (proofFailure) {
+            if (captureError) *captureError = proofFailure;
             return nil;
           }
           NSMutableDictionary *bounded = [options mutableCopy];
@@ -451,8 +510,11 @@ static void finishRequestWatchdog(dispatch_source_t watchdog, SnapshotWatchdogSt
           bounded[@"maxArrayCount"] = @(nodes);
           return [_framework userTestingSnapshotForElement:element options:bounded error:captureError];
         }, &acquisitionTruncated, &recovery, &runtimeError);
-    if (![self isPrimaryForegroundProcess:pid]) {
-      if (error) *error = failureResponse(requestId, @"unsupported", @"foreground-owner-changed", @"foreground accessibility ownership changed during acquisition");
+    // Whatever the acquisition returned, a target that lost the screen during it is an ownership
+    // change, never a failed read, and nothing more is read from it.
+    NSError *ownerFailure = [self proofFailureForProcess:pid requireFullScreenWindow:requireFullScreenWindow];
+    if (ownerFailure) {
+      if (error) *error = captureFailureResponse(requestId, (SnapshotCaptureError)ownerFailure.code, ownerFailure.localizedDescription);
       finishRequestWatchdog(watchdog, watchdogState);
       return nil;
     }
@@ -492,6 +554,21 @@ static void finishRequestWatchdog(dispatch_source_t watchdog, SnapshotWatchdogSt
     finishRequestWatchdog(watchdog, watchdogState);
     return nil;
   }
+  // A proof-required read checks again after the last native read, the dimming views' interaction
+  // probe included.
+  NSError *finalProofFailure = nil;
+  @try {
+    if (requireFullScreenWindow) finalProofFailure = [self proofFailureForProcess:pid requireFullScreenWindow:YES];
+  } @catch (NSException *exception) {
+    if (error) *error = failureResponse(requestId, @"reader_unavailable", @"private-api-exception", exception.reason ?: @"AX snapshot raised an exception");
+    finishRequestWatchdog(watchdog, watchdogState);
+    return nil;
+  }
+  if (finalProofFailure) {
+    if (error) *error = captureFailureResponse(requestId, (SnapshotCaptureError)finalProofFailure.code, finalProofFailure.localizedDescription);
+    finishRequestWatchdog(watchdog, watchdogState);
+    return nil;
+  }
   finishRequestWatchdog(watchdog, watchdogState);
   return @{
     kProtocolVersionKey : @(kProtocolVersion),
@@ -524,4 +601,17 @@ BridgeRuntime *sharedRuntime(NSString **error)
   });
   if (!runtime && error) *error = setupError ?: @"AX bridge runtime is unavailable";
   return runtime;
+}
+
+NSString *_Nullable SnapshotBridgeProcessStartTime(pid_t pid)
+{
+  struct kinfo_proc info;
+  size_t size = sizeof(info);
+  int name[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+  if (sysctl(name, 4, &info, &size, NULL, 0) != 0 || size == 0 || info.kp_proc.p_pid != pid ||
+      info.kp_proc.p_stat == SZOMB) {
+    return nil;
+  }
+  struct timeval started = info.kp_proc.p_starttime;
+  return [NSString stringWithFormat:@"%ld.%06d", (long)started.tv_sec, (int)started.tv_usec];
 }

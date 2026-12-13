@@ -1,7 +1,7 @@
 import { sleep } from '@agent-device/host-kit/retry';
 import type { RemoteHealthRecovery } from './daemon-client-lifecycle.ts';
 import type { DaemonInfo } from './daemon-client-metadata.ts';
-import { cachedRemoteDaemonHealth, type RemoteDaemonHealth } from './daemon-client-transport.ts';
+import type { RemoteDaemonHealth } from './daemon-client-transport.ts';
 import { remoteDaemonUnavailableError } from './daemon-lifecycle-errors.ts';
 
 /** The pause between `/health` probes while a remote daemon is unavailable. */
@@ -31,11 +31,17 @@ export async function recoverRemoteDaemonHealth(params: {
   /** When the command's budget ends, on the `performance.now()` clock: it started with the first probe. */
   deadline: number;
   hint: string;
+  /** One `/health` probe within `probeTimeoutMs`. */
+  probe: (probeTimeoutMs: number, signal: AbortSignal | undefined) => Promise<RemoteDaemonHealth>;
 }): Promise<RemoteDaemonHealth> {
   const { info, recovery, deadline, hint } = params;
   let attempts = 1;
   let probe = params.failedProbe;
-  while (recovery && isTransientHealthFailure(probe) && !recovery.signal?.aborted) {
+  while (
+    recovery?.budgetMs !== undefined &&
+    isTransientHealthFailure(probe) &&
+    !recovery.signal?.aborted
+  ) {
     const remainingMs = deadline - performance.now();
     if (remainingMs <= 0) {
       throw remoteDaemonUnavailableError({
@@ -49,7 +55,7 @@ export async function recoverRemoteDaemonHealth(params: {
     const probeMs = deadline - performance.now();
     if (probeMs <= 0 || recovery.signal?.aborted) continue;
     attempts += 1;
-    probe = await cachedRemoteDaemonHealth(info, probeMs, recovery.signal);
+    probe = await params.probe(probeMs, recovery.signal);
     if (probe.reachable) return probe;
   }
   throw remoteDaemonUnavailableError({ daemonBaseUrl: info.baseUrl, attempts, hint });

@@ -65,7 +65,7 @@ struct EffectiveSnapshotCapturePlan {
 enum SnapshotCaptureTerminalPolicy {
   /// Return the best sparse payload; if the tree backend hit a real AX serialization failure
   /// on an interactive request, fail closed: invalidate the cached target and mark runnerFatal
-  /// (AX-unavailable target invalidation, CONTEXT.md).
+  /// (AX-unavailable target invalidation).
   case sparseWithFatalOnAXFailure
   /// Re-throw the tree backend's AX failure (raw diagnostics preserve errors, ADR 0004).
   case throwOnAXFailure
@@ -153,8 +153,9 @@ extension RunnerTests {
     let suppressXCTestPenalty = snapshotXCTestPenaltyWarmupExemption.consume()
     var xCTestTierRan = false
 
-    // Reorder is iOS-only: physical devices have no independent semantic backend, so a penalized
-    // channel there uses the bounded probe instead of deferral.
+    // Only iOS runners penalize the channel. Every iOS runner, Simulator or physical device, has
+    // the private-AX backend, so a penalized regular visible plan defers to it. Raw and lit-panel
+    // plans keep their order.
     var xCTestChannelPenalized = false
     var breakerPenalized = false
     var xCTestRecoveryProbeDue = false
@@ -301,7 +302,7 @@ extension RunnerTests {
       case .failClosed:
         // Fail closed on any interactive AX serialization failure that no backend recovered:
         // invalidate the cached target so the next command reacquires it (AX-unavailable target
-        // invalidation, CONTEXT.md). A sparse `best` from a later tier (e.g. the query sweep's
+        // invalidation). A sparse `best` from a later tier (e.g. the query sweep's
         // synthetic root) must NOT suppress this — reaching the terminal already means no backend
         // produced a usable tree.
         return snapshotAccessibilityUnavailable(failure: axFailure)
@@ -484,7 +485,7 @@ extension RunnerTests {
     acquired: CaptureHint.Projection
   ) -> SnapshotCaptureFailure {
     SnapshotCaptureFailure(
-      code: "IOS_SNAPSHOT_PROJECTION_MISMATCH",
+      code: RunnerPassThroughErrorCode.iosSnapshotProjectionMismatch,
       message:
         "the \(kind.rawValue) backend returned a \(acquired.rawValue) capture for a \(requested.rawValue) snapshot request",
       hint: "This is a runner bug: report it with the failing command and the app under test."

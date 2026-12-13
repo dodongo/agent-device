@@ -6,6 +6,7 @@ import type { RunnerLogicalLeaseContext } from './runner-lease-context.ts';
 import type { SessionSurface } from './session-surface.ts';
 import type { ProviderPortReverseOptions } from './provider-device-runtime.ts';
 import type { TargetShutdownResult } from './target-shutdown-contract.ts';
+import type { DeviceBootPerformance } from './device-boot.ts';
 
 /**
  * A deliberately neutral runtime-hint payload. Daemon policy owns parsing and
@@ -67,8 +68,6 @@ export type OpenTargetResolutionInput = Readonly<{
   target?: string;
   currentAppBundleId?: string;
   surface: SessionSurface;
-  /** `open --foreground` asks the admitted Apple binding to inspect its exact target. */
-  foreground?: boolean;
 }>;
 
 export type OpenTargetResolution = Readonly<{
@@ -84,6 +83,14 @@ export type OpenApplicationPreparationInput = Readonly<{
   surface: SessionSurface;
   prewarmRunnerOnColdBoot: boolean;
   execution: ApplicationLifecycleExecution;
+  /**
+   * #4791: an owner whose preparation contains the step that could boot the device reports what that
+   * step did with its own call: `performed: true` is positive proof this open booted the device, and
+   * a `performed: false` answer is positive proof it did not, whatever an earlier inventory snapshot
+   * said. An owner that performs no boot step in its preparation answers nothing — answering for a
+   * boot made elsewhere would misreport this call.
+   */
+  onBootPerformance?: (performance: DeviceBootPerformance) => void;
 }>;
 
 /**
@@ -96,6 +103,16 @@ export type OpenApplicationPreparationInput = Readonly<{
  * awaited by that step.
  */
 export type OpenApplicationRunnerDemand = 'none' | 'possible' | 'required';
+
+/**
+ * A runtime-hints request paired with the fact-admitted operation that applies it natively. The
+ * pair is one field, so a hints request cannot exist without its transport; `openApplication`
+ * never imports or falls back to a sibling implementation behind a false runtime-hints fact.
+ */
+export type OpenApplicationRuntimeHints = Readonly<{
+  values: RuntimeHintValues;
+  apply: (input: RuntimeHintsApplicationInput) => Promise<void>;
+}>;
 
 /** The normalized public application launch, independent of daemon request shape. */
 export type OpenApplicationInput = Readonly<{
@@ -110,13 +127,11 @@ export type OpenApplicationInput = Readonly<{
   prewarmRunnerBeforeOpen: boolean;
   enableTestIme: boolean;
   stateDir: string;
-  runtimeHints: RuntimeHintValues;
   /**
-   * The fact-admitted runtime-hint operation for this open. It is optional only when no
-   * transport hint is requested; `openApplication` never imports or falls back to a sibling
-   * implementation behind a false runtime-hints fact.
+   * The transport hints this open must apply natively, paired with their fact-admitted apply
+   * operation. Absent when the open requests no transport hint.
    */
-  applyRuntimeHints?: (input: RuntimeHintsApplicationInput) => Promise<void>;
+  runtimeHints?: OpenApplicationRuntimeHints;
   execution: ApplicationLifecycleExecution;
 }>;
 
@@ -136,7 +151,30 @@ export type OpenApplicationTiming = Readonly<{
   postOpenObservation?: PostOpenObservation;
   /** Why the observation could not run; present exactly when it is `probe-failed`. */
   postOpenObservationFailure?: PostOpenObservationFailure;
+  /**
+   * Present when the owner verified after its dispatch which app holds the foreground, and the
+   * launched app never did.
+   */
+  foregroundVerification?: OpenForegroundVerification;
 }>;
+
+/**
+ * What an owner learned when it verified after its dispatch which app holds the foreground, and
+ * the launched app never held it. A launch dispatch can report success while a system surface (a
+ * lock screen is the typical one) keeps the launched app behind it, so the verification is a
+ * bounded poll of the platform's own foreground read. It is present only when unconfirmed, and
+ * its state names what the probe actually saw:
+ *
+ * - `other-foreground`: a read succeeded and named another app in the foreground.
+ * - `no-foreground`: a read succeeded and no mission is foreground. A lock screen is the typical
+ *   cause; unlock the device and retry.
+ * - `probe-failed`: no read in the budget produced a parsed mission list. Check the device
+ *   connection; this claims nothing about the launched app.
+ */
+export type OpenForegroundVerification =
+  | Readonly<{ state: 'other-foreground'; foregroundPackage: string }>
+  | Readonly<{ state: 'no-foreground' }>
+  | Readonly<{ state: 'probe-failed' }>;
 
 /**
  * What an app open learned about the launched app before it returned. A local iOS Simulator asks
@@ -224,7 +262,15 @@ export type LaunchConfirmationAbsent = Readonly<{
 }>;
 
 type OpenApplicationOutcomeBase = Readonly<{
+  /** The app the open reached. The daemon reads it only when the input carried no `appBundleId`. */
   appBundleId?: string;
+  /**
+   * The app target already held the foreground when the open dispatched, so the platform's launch
+   * is a re-activation of the running app, not a restart. The open keeps its idempotent semantics;
+   * `open --relaunch` stays the caller's restart path. Present only when an owner read the
+   * foreground before its dispatch; an unreadable read claims nothing.
+   */
+  alreadyForeground?: true;
   timing: OpenApplicationTiming;
 }>;
 

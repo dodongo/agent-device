@@ -61,6 +61,7 @@ test('preserves Android clickability evidence through the interactor snapshot ad
     kind: 'exact' as const,
     provider: 'android-helper' as const,
     clickableByNodeIndex: new Map<number, boolean | undefined>([[0, true]]),
+    longClickableByNodeIndex: new Map<number, boolean | undefined>([[0, undefined]]),
   };
   const occlusionContext = {
     nodes,
@@ -89,9 +90,15 @@ test('an app-backed session keeps the helper warm across fill and scroll', async
   await interactor.fill(10, 20, 'chips');
   await interactor.scroll('down', { amount: 1 });
 
-  expect(fillAndroidMock).toHaveBeenCalledWith(device, 10, 20, 'chips', undefined, {
-    helperSessionScope: 'daemon-session',
-  });
+  expect(fillAndroidMock).toHaveBeenCalledWith(
+    device,
+    10,
+    20,
+    'chips',
+    undefined,
+    { helperSessionScope: 'daemon-session' },
+    undefined,
+  );
   expect(scrollAndroidMock).toHaveBeenCalledWith(device, 'down', {
     amount: 1,
     helperSessionScope: 'daemon-session',
@@ -104,9 +111,15 @@ test('a device-only session releases the helper after fill and scroll', async ()
   await interactor.fill(10, 20, 'chips');
   await interactor.scroll('down');
 
-  expect(fillAndroidMock).toHaveBeenCalledWith(device, 10, 20, 'chips', undefined, {
-    helperSessionScope: 'command',
-  });
+  expect(fillAndroidMock).toHaveBeenCalledWith(
+    device,
+    10,
+    20,
+    'chips',
+    undefined,
+    { helperSessionScope: 'command' },
+    undefined,
+  );
   expect(scrollAndroidMock).toHaveBeenCalledWith(device, 'down', {
     helperSessionScope: 'command',
   });

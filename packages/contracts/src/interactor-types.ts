@@ -4,12 +4,12 @@ import type { KeyboardReturnKey } from './keyboard.ts';
 import type { ElementTextTarget } from './element-text-target.ts';
 import type { BackMode } from './back-mode.ts';
 import type { IosSystemSurfaceProvenance } from './ios-system-surface.ts';
-import type { DeviceRotation } from './device-rotation.ts';
-import type { FillUnconfirmedVerification } from './fill-evidence.ts';
+import type { DeviceRotation, LockScreenState } from './device-rotation.ts';
+import type { FillTargetIdentityEvidence, FillUnconfirmedVerification } from './fill-evidence.ts';
 import type { ScrollDirection } from './scroll-gesture.ts';
 import type { ScrollExecutionOptions } from './scroll-command.ts';
 import type { TvRemoteButton } from './tv-remote.ts';
-import type { GesturePlan } from './gesture-plan-types.ts';
+import type { GesturePlan, GestureViewportScope } from './gesture-plan-types.ts';
 import type { ReadSettingResult, SettingOptions } from './settings.ts';
 import type { ReadableSetting } from './settings-catalog.ts';
 import type { SessionSurface } from './session-surface.ts';
@@ -111,13 +111,6 @@ export type PressPointOptions = Readonly<{
 }>;
 
 /**
- * Legacy success text retained for compatibility when the XCTest runner used
- * the Maestro non-hittable coordinate fallback. Usage itself is carried by
- * the structured `maestroNonHittableCoordinateFallbackUsed` runner field.
- */
-export const MAESTRO_NON_HITTABLE_FALLBACK_MESSAGE = 'tapped via non-hittable coordinate fallback';
-
-/**
  * The channel the XCTest runner actually entered text through — the Swift
  * `TextEntryResult.textEntryRoute` (RunnerTests+TextTyping.swift,
  * RunnerTests+SynthesizedTextEntry.swift). Closed set, because the runner is
@@ -181,12 +174,14 @@ export type CloudTextEntryReadiness = (typeof CLOUD_TEXT_ENTRY_READINESS)[number
  * an accessibility value that does not echo the entry). The Apple runner
  * carries its own readiness equivalent in Swift.
  */
-export type FillBackendResult =
-  | {
-      textEntryReadiness?: CloudTextEntryReadiness;
-      verification?: never;
-    }
-  | ({ textEntryReadiness?: CloudTextEntryReadiness } & FillUnconfirmedVerification);
+export type FillBackendResult = FillTargetIdentityEvidence &
+  (
+    | {
+        textEntryReadiness?: CloudTextEntryReadiness;
+        verification?: never;
+      }
+    | ({ textEntryReadiness?: CloudTextEntryReadiness } & FillUnconfirmedVerification)
+  );
 
 export type SnapshotOptions = BaseSnapshotOptions & {
   appBundleId?: string;
@@ -204,6 +199,20 @@ export type SnapshotOptions = BaseSnapshotOptions & {
    * no re-capture after `settleBy` (epoch ms); only `signal` cancels work already started.
    */
   transient?: Readonly<{ settleBy: number }>;
+  /**
+   * The bridge read must prove that `pid`, the owner the caller already named, owns the screen for
+   * the whole capture: the read targets that exact process, requires measured full-screen window
+   * geometry before and after it, and refuses while a system surface host runs around it, whatever
+   * an earlier runner probe said. The caller's fallback refuses instead of reading.
+   */
+  foregroundOwnerProof?: Readonly<{ pid: number }>;
+  /**
+   * Capture whichever app owns the screen, with no `appBundleId` given: the source names the owner,
+   * reads it under `foregroundOwnerProof`, and reports it as `foregroundOwnerApp`. Nothing is
+   * activated; anything it cannot prove refuses with `foregroundOwnerUnprovenError`. It takes no
+   * `appBundleId`: a capture that names one refuses.
+   */
+  attachForegroundOwner?: true;
 };
 
 /**
@@ -317,6 +326,8 @@ export type SnapshotResult = Omit<InteractorSnapshotCapture, 'backend' | 'nodes'
    * something else held it and an earlier observation described that instead (#2682).
    */
   targetActivation?: IosTargetActivation;
+  /** The app an `attachForegroundOwner` capture proved owned the screen for the whole read. */
+  foregroundOwnerApp?: Readonly<{ bundleId: string }>;
 } & SnapshotProvenance;
 
 export type SnapshotRuntimeAcquiredResult = Readonly<{
@@ -329,7 +340,35 @@ export type SnapshotRuntimeResult = SnapshotResult | SnapshotRuntimeAcquiredResu
 /** The application an owner's launch reports it started, when the launch names one. */
 export type ApplicationLaunchReport = Readonly<{ launchedAppBundleId?: string }>;
 
-export type Interactor = {
+export type InteractorAppActions = {
+  tap(x: number, y: number): Promise<Record<string, unknown> | void>;
+  /** Complete point-press semantics for owners with fused series, alternate buttons, or surfaces. */
+  pressPoint?(point: Point, options: PressPointOptions): Promise<Record<string, unknown> | void>;
+  longPress(x: number, y: number, durationMs?: number): Promise<Record<string, unknown> | void>;
+  focus(x: number, y: number): Promise<Record<string, unknown> | void>;
+  type(text: string, delayMs?: number): Promise<TypeTextBackendResult | void>;
+  /**
+   * Replace the target's text with `text`. The empty string is the clear request (#2063), not a
+   * no-op: an implementation must empty the field or fail — never report success over an
+   * untouched value. A backend with no clear mechanism refuses the empty text up front (see the
+   * webdriver interactor).
+   */
+  fill(
+    x: number,
+    y: number,
+    text: string,
+    delayMs?: number,
+    options?: { allowNonHittableCoordinateFallback?: boolean; target?: ElementTextTarget },
+  ): Promise<Record<string, unknown> | void>;
+  scroll(
+    direction: ScrollDirection,
+    options?: ScrollExecutionOptions,
+  ): Promise<Record<string, unknown> | void>;
+  back(mode?: BackMode): Promise<void>;
+  setOrientation(orientation: DeviceRotation): Promise<{ orientation?: DeviceRotation } | void>;
+};
+
+export type Interactor = InteractorAppActions & {
   open(
     app: string,
     options?: {
@@ -343,9 +382,6 @@ export type Interactor = {
   ): Promise<ApplicationLaunchReport | void>;
   openDevice(): Promise<void>;
   close(app: string): Promise<void>;
-  tap(x: number, y: number): Promise<Record<string, unknown> | void>;
-  /** Complete point-press semantics for owners with fused series, alternate buttons, or surfaces. */
-  pressPoint?(point: Point, options: PressPointOptions): Promise<Record<string, unknown> | void>;
   /** Alternate mouse buttons for owners that otherwise use the shared point-press series. */
   alternateClick?(
     point: Point,
@@ -361,7 +397,6 @@ export type Interactor = {
    * gap instead of resolving a denial.
    */
   doubleTap?(x: number, y: number): Promise<Record<string, unknown> | void>;
-  longPress(x: number, y: number, durationMs?: number): Promise<Record<string, unknown> | void>;
   /**
    * How the app the runner context names is running, as the platform reports it. The Apple runner
    * reads `XCUIApplication.state`; owners that read the foreground elsewhere leave it undefined.
@@ -374,26 +409,7 @@ export type Interactor = {
    */
   hover?(x: number, y: number): Promise<Record<string, unknown> | void>;
   hoverRef?(ref: string): Promise<Record<string, unknown> | void>;
-  focus(x: number, y: number): Promise<Record<string, unknown> | void>;
-  type(text: string, delayMs?: number): Promise<TypeTextBackendResult | void>;
-  /**
-   * Replace the target's text with `text`. The empty string is the clear request (#2063), not a
-   * no-op: an implementation must empty the field or fail — never report success over an
-   * untouched value. A backend with no clear mechanism refuses the empty text up front (see the
-   * webdriver interactor).
-   */
-  fill(
-    x: number,
-    y: number,
-    text: string,
-    delayMs?: number,
-    options?: { allowNonHittableCoordinateFallback?: boolean },
-  ): Promise<Record<string, unknown> | void>;
   fillRef?(ref: string, text: string, delayMs?: number): Promise<Record<string, unknown> | void>;
-  scroll(
-    direction: ScrollDirection,
-    options?: ScrollExecutionOptions,
-  ): Promise<Record<string, unknown> | void>;
   screenshot(outPath: string, options?: ScreenshotOptions): Promise<ScreenshotCaptureFacts | void>;
   setViewport?(width: number, height: number): Promise<Record<string, unknown> | void>;
   snapshot(options?: SnapshotOptions): Promise<SnapshotRuntimeResult>;
@@ -423,7 +439,13 @@ export type Interactor = {
   ): Promise<{
     found: boolean;
   }>;
-  gestureViewport?(includesKeyboard?: true): Promise<Rect>;
+  gestureViewport?(scope?: GestureViewportScope): Promise<Rect>;
+  /**
+   * Physical pixels per density-independent pixel of the display the gesture frame is measured
+   * on, read from the device now; `undefined` when the owner could not read one. The owner bounds
+   * the read and stops it when `signal` aborts.
+   */
+  readDisplayDensity?(options?: { signal?: AbortSignal }): Promise<number | undefined>;
   back(mode?: BackMode): Promise<void>;
   /**
    * Optional (parity with `actionButton`): opens the springboard, a control not every owner
@@ -432,7 +454,6 @@ export type Interactor = {
    * successful no-op.
    */
   home?(): Promise<void>;
-  setOrientation(orientation: DeviceRotation): Promise<{ orientation?: DeviceRotation } | void>;
   /** Hands rotation back to the sensor; only an owner whose `setOrientation` locks it carries this. */
   unlockOrientation?(): Promise<void>;
   performGesture?(plan: GesturePlan): Promise<Record<string, unknown> | void>;
@@ -457,6 +478,31 @@ export type Interactor = {
    * absent member as a successful no-op.
    */
   actionButton?(): Promise<void>;
+  /**
+   * Optional (parity with `actionButton`): sends one shake motion event to the device, which only
+   * an owner with a host control for it carries. An owner without it leaves it undefined; its fact
+   * refuses the shake before binding, and the system-button binder fails closed rather than
+   * resolving an absent member as a successful no-op.
+   */
+  shake?(): Promise<void>;
+  /**
+   * Optional (parity with `shake`): shows the lock screen and returns once the device reports it
+   * locked; a device already locked returns without a dispatch. An owner without a lock control
+   * leaves it undefined, and its fact refuses `lock-screen lock` before binding.
+   */
+  lockScreen?(): Promise<void>;
+  /**
+   * Optional (parity with `lockScreen`): dismisses the lock screen back to whatever was in front
+   * and returns once the device reports it unlocked. It never enters a credential: a lock that
+   * asks for a PIN, pattern, password, or passcode is refused with `lock-screen-secure`.
+   */
+  unlockScreen?(): Promise<void>;
+  /**
+   * Optional (parity with `lockScreen`): reads whether the device shows its lock screen, through
+   * the same state the owner's `lockScreen` and `unlockScreen` verify against, and changes nothing.
+   * A state the owner cannot read throws; it is never guessed as unlocked.
+   */
+  lockScreenStatus?(): Promise<LockScreenState>;
   /**
    * Optional (parity with `home`): presses the physical volume-up key once, a control phone
    * owners with a volume button carry. An owner without it leaves it undefined; its fact refuses

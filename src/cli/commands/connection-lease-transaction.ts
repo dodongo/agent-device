@@ -2,6 +2,9 @@ import { PUBLIC_COMMANDS } from '@agent-device/command-registry/catalog';
 import {
   isInactiveLeaseError,
   LEASE_DEVICE_SPEC_KEYS,
+  CONNECTION_SCOPE_REASONS,
+  deviceSpecUnsupportedError,
+  LEASE_REASONS,
   readLeaseAllocateProviderFlags,
   requireLeaseDeviceSpec,
 } from '@agent-device/contracts/lease-scope';
@@ -11,27 +14,46 @@ import {
   narrowConnectionPlatform,
   type RemoteConnectionState,
 } from '@agent-device/remote/remote-connection-state';
-import { AppError, asAppError, errorMessage } from '@agent-device/kernel/errors';
+import { AppError, asAppError, errorMessage, type ReasonTable } from '@agent-device/kernel/errors';
 import { leaseBackendForPlatform, type LeaseBackend } from '@agent-device/kernel/contracts';
 import type { Lease } from '@agent-device/contracts/client';
 import type { CliFlags } from '@agent-device/contracts/command';
-import type { CloudProviderSessionResult } from '@agent-device/contracts/observability';
 import type { AgentDeviceClient } from '@agent-device/command-surface';
 import { connectionProviderCapabilities } from '../connection/provider-policy.ts';
 import {
   connectionLeasePolicyForState,
   type ConnectionLeasePolicy,
+  type HostedConnectionLease,
 } from './connection-lease-policy.ts';
 import { bindLeaseNamedDevice } from './proxy-lease-device.ts';
+import {
+  leaseCheckedByAdmission,
+  leaseOfConnection,
+  type AdmissionCheckedLease,
+  type ReusedLeaseCheck,
+} from './connection-lease-admission.ts';
+import {
+  recognizedReleaseFailure,
+  refuseOffTargetGrant,
+  withHostedLeaseReleaseCap,
+} from './hosted-lease-target.ts';
 
 type LeaseRelease = () => Promise<{ released: boolean }>;
 
 const LEASE_ROLLBACK_RELEASE_FAILED_REASON = 'LEASE_RELEASE_FAILED';
 
+const CONNECTION_LEASE_REASONS = {
+  // The CLI already tracks an allocated lease and must release or transfer it before it allocates
+  // another.
+  ledgerOverwrite: { reason: 'LEASE_LEDGER_OVERWRITE' },
+} as const satisfies ReasonTable<'leases'>;
+
 type TrackedLease = {
   leaseId: string;
   release: LeaseRelease;
   rollbackOnFailure: boolean;
+  /** A hosted front can echo the attachment credential in its text: a failure keeps its codes only. */
+  hosted: boolean;
 };
 
 /** One allocated lease awaits discard or transfer to a durable session record. */
@@ -51,9 +73,10 @@ export function createLeaseLedger(): LeaseLedger {
     leaseId: string,
     failure?: AppError,
   ): Promise<{ released: boolean } | undefined> {
-    if (owned?.leaseId !== leaseId) return undefined;
+    const tracked = owned;
+    if (tracked?.leaseId !== leaseId) return undefined;
     try {
-      const outcome = await owned.release();
+      const outcome = await tracked.release();
       owned = undefined;
       if (failure && failure.details?.leaseRollback !== undefined) {
         delete failure.details.leaseRollback;
@@ -61,14 +84,21 @@ export function createLeaseLedger(): LeaseLedger {
       }
       return outcome;
     } catch (error) {
-      const primary = failure ?? asAppError(error, 'COMMAND_FAILED');
+      const primary =
+        failure ??
+        (tracked.hosted
+          ? new AppError(
+              recognizedReleaseFailure(error).code ?? 'COMMAND_FAILED',
+              'Could not confirm the release of the hosted lease.',
+            )
+          : asAppError(error, 'COMMAND_FAILED'));
       primary.details = {
         ...primary.details,
         leaseRollback: {
           leaseId,
           released: false,
           reason: LEASE_ROLLBACK_RELEASE_FAILED_REASON,
-          error: errorMessage(error),
+          ...(tracked.hosted ? hostedReleaseCodes(error) : { error: errorMessage(error) }),
         },
       };
       throw primary;
@@ -82,7 +112,7 @@ export function createLeaseLedger(): LeaseLedger {
           'COMMAND_FAILED',
           'Release or transfer the tracked lease before another allocation.',
           {
-            reason: 'LEASE_LEDGER_OVERWRITE',
+            reason: CONNECTION_LEASE_REASONS.ledgerOverwrite.reason,
             leaseId: owned.leaseId,
             trackedLeaseId: lease.leaseId,
           },
@@ -106,6 +136,11 @@ export function createLeaseLedger(): LeaseLedger {
   };
 }
 
+function hostedReleaseCodes(error: unknown): { releaseCode?: string; releaseReason?: string } {
+  const { code, reason } = recognizedReleaseFailure(error);
+  return { ...(code ? { releaseCode: code } : {}), ...(reason ? { releaseReason: reason } : {}) };
+}
+
 /** Allocation enters the ledger before validation; only confirmed creation permits later rollback. */
 export async function acquireConnectionLease(options: {
   command: string;
@@ -114,20 +149,38 @@ export async function acquireConnectionLease(options: {
   nextFlags: CliFlags;
   positionals?: string[];
   leaseLedger: LeaseLedger;
-}): Promise<{ state: RemoteConnectionState; changed: boolean }> {
-  const { command, client, state, nextFlags, leaseLedger } = options;
+  env: NodeJS.ProcessEnv;
+  hostedLease?: HostedConnectionLease;
+  reusedLeaseCheck?: ReusedLeaseCheck;
+  savedState?: RemoteConnectionState;
+  /** Whether the command prepares a runtime under the lease; unknown counts as yes. */
+  preparesRuntime?: (flags: CliFlags) => boolean;
+}): Promise<{
+  state: RemoteConnectionState;
+  changed: boolean;
+  /** Set when the command's admission, not a heartbeat, checks this reused lease. */
+  admissionCheckedLease?: AdmissionCheckedLease;
+}> {
+  const { command, state, nextFlags, leaseLedger, hostedLease } = options;
+  const client = withHostedLeaseReleaseCap(options.client, state);
   const deferredAppSelection = connectionProviderCapabilities(
     state.leaseProvider,
+    options.env,
   ).supportsDeferredAppSelection;
   const initialApp =
     deferredAppSelection && command === PUBLIC_COMMANDS.open ? options.positionals?.[0] : undefined;
   if (deferredAppSelection) delete nextFlags.providerApp;
-  const leasePolicy = connectionLeasePolicyForState(state);
+  const policy = connectionLeasePolicyForState(state, options.env);
+  const leasePolicy = hostedLease
+    ? { ...policy, newLeaseId: () => hostedLease.id, replaceSettled: hostedLease.replaceSettled }
+    : policy;
   let nextState = state;
   let changed = false;
+  let admissionCheckedLease: AdmissionCheckedLease | undefined;
   if (leasePolicy.shouldAllocate(command)) {
     const materialized = await materializeLeaseForCommand({
       command,
+      positionals: options.positionals,
       client,
       state,
       nextState,
@@ -135,16 +188,21 @@ export async function acquireConnectionLease(options: {
       initialApp,
       policy: leasePolicy,
       leaseLedger,
+      reusedLeaseCheck: options.reusedLeaseCheck,
+      savedState: options.savedState,
+      preparesRuntime: options.preparesRuntime,
+      env: options.env,
     });
     nextState = materialized.state;
     changed = materialized.changed;
+    admissionCheckedLease = materialized.admissionCheckedLease;
   }
   nextState = {
     ...nextState,
     platform: carriedConnectionPlatform(state.session, nextState, nextFlags),
   };
   nextFlags.platform = nextState.platform;
-  return { state: nextState, changed };
+  return { state: nextState, changed, admissionCheckedLease };
 }
 
 /**
@@ -177,6 +235,7 @@ function carriedConnectionPlatform(
 
 async function materializeLeaseForCommand(options: {
   command: string;
+  positionals?: string[];
   client: AgentDeviceClient;
   state: RemoteConnectionState;
   nextState: RemoteConnectionState;
@@ -184,7 +243,15 @@ async function materializeLeaseForCommand(options: {
   initialApp?: string;
   policy: ConnectionLeasePolicy;
   leaseLedger: LeaseLedger;
-}): Promise<{ state: RemoteConnectionState; changed: boolean }> {
+  env: NodeJS.ProcessEnv;
+  reusedLeaseCheck?: ReusedLeaseCheck;
+  savedState?: RemoteConnectionState;
+  preparesRuntime?: (flags: CliFlags) => boolean;
+}): Promise<{
+  state: RemoteConnectionState;
+  changed: boolean;
+  admissionCheckedLease?: AdmissionCheckedLease;
+}> {
   const { command, client, state, nextFlags, policy, leaseLedger } = options;
   const preliminaryLeaseBackend = state.leaseBackend ?? resolveRequestedLeaseBackend(nextFlags);
   let nextState = options.nextState;
@@ -195,6 +262,13 @@ async function materializeLeaseForCommand(options: {
     flags: nextFlags,
     leaseBackend: preliminaryLeaseBackend,
   });
+  if (!resolvedLeaseState.allocateBySpec && nextFlags.deviceNeeds?.length) {
+    throw deviceSpecUnsupportedError(
+      ['deviceNeeds'],
+      '--device-needs requires a CLI proxy connection that allocates by device spec.',
+      { session: state.session },
+    );
+  }
   nextState = resolvedLeaseState.state;
   const leaseBackend =
     nextState.leaseBackend ??
@@ -209,16 +283,36 @@ async function materializeLeaseForCommand(options: {
   assertRequestedConnectionTarget(state, nextFlags);
   nextState = { ...nextState, platform };
   nextFlags.platform = platform;
-  let materializedLease = await allocateOrReuseLease(
-    client,
-    nextState,
+  const admissionCheckedLease = leaseCheckedByAdmission({
+    command,
+    positionals: options.positionals,
+    state: nextState,
+    flags: nextFlags,
     leaseBackend,
     policy,
-    nextFlags,
-    options.initialApp,
-    resolvedLeaseState.allocateBySpec,
-    leaseLedger,
-  );
+    env: options.env,
+    allocateBySpec: resolvedLeaseState.allocateBySpec,
+    savedState: options.savedState,
+    preparesRuntime: options.preparesRuntime?.(nextFlags) ?? true,
+    check: options.reusedLeaseCheck,
+  });
+  let materializedLease = admissionCheckedLease
+    ? {
+        lease: leaseOfConnection(nextState, admissionCheckedLease.leaseId, leaseBackend),
+        allocated: false,
+      }
+    : await allocateOrReuseLease(
+        client,
+        nextState,
+        leaseBackend,
+        policy,
+        nextFlags,
+        options.initialApp,
+        resolvedLeaseState.allocateBySpec,
+        leaseLedger,
+        options.env,
+        options.reusedLeaseCheck?.inactiveLeaseId,
+      );
   if (resolvedLeaseState.allocateBySpec) {
     const bound = await bindLeaseNamedDevice({
       client,
@@ -237,17 +331,27 @@ async function materializeLeaseForCommand(options: {
           options.initialApp,
           undefined,
           leaseLedger,
+          options.env,
         ),
     });
     nextState = bound.state;
     materializedLease = bound.materialized;
   }
   const lease = materializedLease.lease;
+  // Connect, revalidation and every command check the device of the final reply itself, before it
+  // merges with the saved metadata that could stand in for a key the reply left out.
+  await refuseOffTargetGrant({
+    state: nextState,
+    deviceKey: admissionCheckedLease ? nextState.deviceKey : lease.deviceKey,
+    granted: () => buildMaterializedLeaseState(nextState, lease, leaseBackend, nextFlags),
+    leaseId: lease.leaseId,
+    leaseLedger,
+  });
   nextFlags.leaseId = lease.leaseId;
   nextFlags.leaseBackend = leaseBackend;
   nextFlags.target = nextState.target ?? nextFlags.target;
   if (leaseStateMatches(nextState, lease, leaseBackend)) {
-    return { state: nextState, changed: false };
+    return { state: nextState, changed: false, admissionCheckedLease };
   }
   return {
     state: buildMaterializedLeaseState(nextState, lease, leaseBackend, nextFlags),
@@ -296,7 +400,7 @@ export async function releaseRemoteConnectionLease(
   // The daemon bearer token is never persisted on `state` (ADR 0007); callers
   // pass the token already resolved via the flag/env/CLI-session chain.
   daemonAuthToken?: string,
-): Promise<{ released: boolean; provider?: CloudProviderSessionResult }> {
+): ReturnType<AgentDeviceClient['leases']['release']> {
   if (!state.leaseId || isHostAllocatedLease(state)) return { released: false };
   const result = await client.leases.release({
     tenant: state.tenant,
@@ -310,6 +414,36 @@ export async function releaseRemoteConnectionLease(
     ...buildRemoteConnectionRequestMetadata(state),
   });
   return result;
+}
+
+/**
+ * Releases the lease of a proxy-front attachment through the hosted daemon that issued it. The
+ * attachment token authorizes the release, so the connection's own daemon settings are not used.
+ */
+export async function releaseProxyFrontConnectionLease(
+  client: AgentDeviceClient,
+  state: RemoteConnectionState,
+  attachment: { daemonBaseUrl: string; daemonAuthToken: string },
+  timeoutMs?: number,
+): ReturnType<AgentDeviceClient['leases']['release']> {
+  if (!state.leaseId || isHostAllocatedLease(state)) return { released: false };
+  try {
+    return await client.leases.release({
+      ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
+      tenant: state.tenant,
+      runId: state.runId,
+      leaseId: state.leaseId,
+      leaseBackend: state.leaseBackend,
+      daemonBaseUrl: attachment.daemonBaseUrl,
+      daemonAuthToken: attachment.daemonAuthToken,
+      daemonTransport: 'http',
+      ...buildRemoteConnectionRequestMetadata(state),
+    });
+  } catch (error) {
+    // An inactive lease is already gone, so the release has nothing left to do.
+    if (isInactiveLeaseError(error)) return { released: false, absent: true };
+    throw error;
+  }
 }
 
 /**
@@ -347,7 +481,7 @@ function requireRequestedLeaseBackend(flags: CliFlags, command: string): LeaseBa
   );
 }
 
-/** Omitted creation evidence permits discard, but not rollback after binding. */
+/** Legacy allocations enter the ledger for the device-key fallback but cannot be rolled back. */
 async function allocateOrReuseLease(
   client: AgentDeviceClient,
   state: RemoteConnectionState,
@@ -357,21 +491,23 @@ async function allocateOrReuseLease(
   initialApp: string | undefined,
   allocateBySpec: boolean | undefined,
   leaseLedger: LeaseLedger,
-): Promise<{ lease: Lease; acquired: boolean }> {
+  env: NodeJS.ProcessEnv,
+  inactiveLeaseId?: string,
+): Promise<{ lease: Lease; allocated: boolean }> {
   const connection = buildRemoteConnectionRequestMetadata(state);
-  if (state.leaseId && state.leaseBackend === leaseBackend) {
+  if (state.leaseId && state.leaseBackend === leaseBackend && state.leaseId !== inactiveLeaseId) {
     const existing = await heartbeatOrAllocateLease(client, state.leaseId, {
       tenant: state.tenant,
       runId: state.runId,
       leaseBackend,
       ...connection,
-      ttlMs: policy.ttlMs(state),
+      ttlMs: policy.ttlMs(state, env),
     });
-    if (existing) return { lease: existing, acquired: false };
+    if (existing) return { lease: existing, allocated: false };
   }
   if (leaseBackend === 'macos-app') {
     throw new AppError('UNAUTHORIZED', 'The host-allocated macos-app lease is no longer active.', {
-      reason: 'LEASE_NOT_FOUND',
+      reason: LEASE_REASONS.notFound.reason,
       leaseId: state.leaseId,
       hint: 'Ask the host for a new macos-app lease and update the remote config.',
     });
@@ -379,28 +515,51 @@ async function allocateOrReuseLease(
   // The spec rides only a by-spec allocate, so it is added below rather than taken from the flags.
   const providerFlags = readLeaseAllocateProviderFlags(flags);
   for (const key of LEASE_DEVICE_SPEC_KEYS) delete providerFlags[key];
-  const lease = await client.leases.allocate({
+  const allocation = {
     tenant: state.tenant,
     runId: state.runId,
     leaseId: policy.newLeaseId?.(),
     leaseBackend,
     ...connection,
     ...(allocateBySpec ? { deviceKey: undefined } : {}),
-    ttlMs: policy.ttlMs(state),
+    ttlMs: policy.ttlMs(state, env),
     ...providerFlags,
     platform: state.platform ?? flags.platform,
     target: state.target ?? flags.target,
     ...(allocateBySpec ? requireLeaseDeviceSpec(flags).spec : {}),
     providerApp: initialApp ?? flags.providerApp,
-  });
+  };
+  const lease = await allocateConnectionLease(client, allocation, policy.replaceSettled);
   if (lease.created !== false) {
     leaseLedger.track({
       leaseId: lease.leaseId,
       release: leaseAllocationRelease(client, state, leaseBackend, lease),
       rollbackOnFailure: lease.created === true,
+      hosted: state.cloudSession !== undefined,
     });
   }
-  return { lease, acquired: true };
+  return { lease, allocated: true };
+}
+
+async function allocateConnectionLease(
+  client: AgentDeviceClient,
+  input: Parameters<AgentDeviceClient['leases']['allocate']>[0],
+  replaceSettled?: HostedConnectionLease['replaceSettled'],
+): Promise<Lease> {
+  try {
+    return await client.leases.allocate(input);
+  } catch (error) {
+    const details = asAppError(error, 'COMMAND_FAILED').details;
+    if (
+      !replaceSettled ||
+      !input.leaseId ||
+      details?.reason !== LEASE_REASONS.idInUse.reason ||
+      details.settled !== true
+    ) {
+      throw error;
+    }
+    return await client.leases.allocate({ ...input, leaseId: await replaceSettled(input.leaseId) });
+  }
 }
 
 /**
@@ -428,7 +587,7 @@ export function connectionPlatformConflict(
       leaseBackend: options.leaseBackend,
       platform: options.boundPlatform,
       requestedPlatform: options.requestedPlatform,
-      reason: 'CONNECTION_PLATFORM_CONFLICT',
+      reason: CONNECTION_SCOPE_REASONS.platform.reason,
     },
   );
 }
@@ -450,7 +609,10 @@ function assertRequestedConnectionTarget(state: RemoteConnectionState, flags: Cl
   if (state.target && flags.target && state.target !== flags.target) {
     throw new AppError(
       'INVALID_ARGS',
-      'Active remote connection is already bound to a different target. Re-run connect --force to replace it.',
+      // A hosted connection never switches targets by replacement: connect --force refuses it.
+      state.cloudSession
+        ? 'Active hosted connection is bound to a different target. Run disconnect, then connect with --target.'
+        : 'Active remote connection is already bound to a different target. Re-run connect --force to replace it.',
       { session: state.session, target: state.target },
     );
   }

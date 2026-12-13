@@ -33,6 +33,8 @@ export type {
 } from './runner-physical-device.ts';
 export {
   mintRunnerToken,
+  RUNNER_ERROR_CODES,
+  RUNNER_PASS_THROUGH_CODES,
   RUNNER_READY_PREFLIGHT_TIMEOUT_MS,
   SCROLL_KEYBOARD_OCCLUDES_SURFACE_RUNNER_CODE,
   buildRunnerSequenceCommand,
@@ -43,6 +45,7 @@ export {
 } from './runner-contract.ts';
 export { runnerCommandSurfacePolicy } from './runner-command-traits.ts';
 export { isRunnerMainThreadTimeoutError } from './runner-error-classification.ts';
+export { isRunnerNativeAuditUnavailableError } from './runner-contract.ts';
 export {
   withAppleRunnerProvider,
   type AppleRunnerCommandExecutor,
@@ -69,8 +72,10 @@ export {
   shouldDeleteRunnerDerivedRootEntry,
   writeRunnerCacheMetadataForArtifacts,
 } from './runner-cache.ts';
-export { findXctestrun as findRunnerXctestrun } from './runner-artifact.ts';
-export { resolveExistingXctestrunProductPaths as resolveExistingRunnerProductPaths } from './runner-xctestrun-products.ts';
+export {
+  findXctestrun as findRunnerXctestrun,
+  resolveExistingXctestrunProductPaths as resolveExistingRunnerProductPaths,
+} from './runner-xctestrun-products.ts';
 export { hasCachedAppleRunnerArtifact, resolveRunnerAppBundleId } from './runner-xctestrun.ts';
 export { applyXctestRunnerAppIconFromDerivedPath } from './runner-icon.ts';
 export { runnerLeaseCleanupAdapter } from './runner-disposal.ts';

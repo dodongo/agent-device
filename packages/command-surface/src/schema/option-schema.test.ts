@@ -94,8 +94,6 @@ test('configurable option specs are filtered by command support', () => {
     getConfigurableOptionSpecs('install-from-source').map((spec) => spec.key),
   );
   assert.equal(installFromSourceSpecs.has('header'), true);
-  assert.equal(installFromSourceSpecs.has('installSource'), true);
-  assert.equal(installFromSourceSpecs.has('githubActionsArtifact'), false);
 });
 
 test('isFlagSupportedForCommand consults option schema support map', () => {
@@ -103,11 +101,15 @@ test('isFlagSupportedForCommand consults option schema support map', () => {
   assert.equal(isFlagSupportedForCommand('snapshotDepth', 'open'), false);
   assert.equal(isFlagSupportedForCommand('platform', 'open'), true);
   assert.equal(isFlagSupportedForCommand('platform', 'auth'), false);
+  assert.equal(isFlagSupportedForCommand('remoteConfig', 'auth'), false);
   assert.equal(isFlagSupportedForCommand('iosXctestrunFile', 'open'), true);
   assert.equal(isFlagSupportedForCommand('iosXctestrunFile', 'auth'), false);
   assert.equal(isFlagSupportedForCommand('delayMs', 'type'), true);
   assert.equal(isFlagSupportedForCommand('delayMs', 'fill'), true);
   assert.equal(isFlagSupportedForCommand('delayMs', 'press'), false);
+  // `metro prepare` reads --kind; --metro-kind belongs to connect's hint family only.
+  assert.equal(isFlagSupportedForCommand('metroKind', 'metro'), false);
+  assert.equal(isFlagSupportedForCommand('metroKind', 'connect'), true);
 });
 
 test('option schema parses enum options from env/config sources', () => {

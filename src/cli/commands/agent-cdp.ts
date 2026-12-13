@@ -3,6 +3,9 @@ import { AppError } from '@agent-device/kernel/errors';
 import { isRemoteBridgeBackend } from './remote-bridge.ts';
 import type { SessionRuntimeHints } from '@agent-device/kernel/contracts';
 import type { CliFlags } from '@agent-device/contracts/command';
+import type { HostEnvironment } from '@agent-device/kernel/source-value';
+import { resolveMetroAttachServer } from '@agent-device/react-native';
+import { writeStderr, writeStdout } from '../process-exit.ts';
 
 const AGENT_CDP_VERSION = '1.6.1';
 export const AGENT_CDP_PACKAGE = `agent-cdp@${AGENT_CDP_VERSION}`;
@@ -20,6 +23,8 @@ type AgentCdpCommandOptions = {
     | 'tenant'
   >;
   runtime?: SessionRuntimeHints;
+  /** The session whose dev server `target list` looks up, and the machine its app reports from. */
+  appServer?: { stateDir: string; session: string; host: HostEnvironment };
   cwd: string;
   env: NodeJS.ProcessEnv;
 };
@@ -78,20 +83,48 @@ export function buildAgentCdpPassthroughArgs(
   return [...args, '--url', cdpUrl];
 }
 
+/**
+ * Points `target list` at the dev server the session's app reports, so an app served from a
+ * non-default port needs no `--url`. Without that report, the tool keeps its own default scan, which
+ * also covers Chrome and Node targets.
+ */
+async function withAppReportedDevServer(
+  args: string[],
+  options: Pick<AgentCdpCommandOptions, 'appServer'>,
+): Promise<string[]> {
+  if (args[0] !== 'target' || args[1] !== 'list' || hasExplicitUrl(args)) return args;
+  const { appServer } = options;
+  if (!appServer) return args;
+  const resolved = await resolveMetroAttachServer(
+    { stateDir: appServer.stateDir, session: appServer.session },
+    appServer.host,
+  ).catch(() => undefined);
+  // Only the app's own address is host-reachable by construction. A binding can name an address the
+  // device dials, such as an emulator's 10.0.2.2, which this machine cannot reach.
+  return resolved?.resolvedBy === 'app-reported'
+    ? [...args, '--url', normalizeCdpBaseUrl(resolved.serverUrl.toString())]
+    : args;
+}
+
 export async function runAgentCdpCommand(
   args: string[],
   options: AgentCdpCommandOptions,
 ): Promise<number> {
-  const passthroughArgs = buildAgentCdpPassthroughArgs(args, options);
+  const passthroughArgs = await withAppReportedDevServer(
+    buildAgentCdpPassthroughArgs(args, options),
+    options,
+  );
   const result = await runCmdStreaming('npm', buildAgentCdpNpmExecArgs(passthroughArgs), {
     cwd: options.cwd,
     env: options.env,
     allowFailure: true,
+    // The child prints page-controlled text (target titles, console messages), so its output is escaped like every CLI
+    // write. Chunks arrive decoded by the stream's UTF-8 decoder, so a sequence split across chunks stays whole.
     onStdoutChunk: (chunk) => {
-      process.stdout.write(chunk);
+      writeStdout(chunk);
     },
     onStderrChunk: (chunk) => {
-      process.stderr.write(chunk);
+      writeStderr(chunk);
     },
   });
   return result.exitCode;

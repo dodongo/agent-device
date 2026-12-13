@@ -86,7 +86,9 @@ export const ALL_CHECKS = [
   'docs-links',
   'docs-prose',
   'agent-guidance',
+  'pr-body',
   'xctest-selection',
+  'runner-error-codes',
   'packaged-runner-swift',
   'maestro-conformance',
   'maestro-differential',
@@ -256,6 +258,38 @@ const vitestRelatedOwnership: OwnershipRule = ({ file, isTs, underSrc, underTest
           'vitest:related',
           'Vitest resolves affected tests through its static module graph',
         ),
+      ]
+    : [];
+
+const replayBackendOwnership: OwnershipRule = ({ file }) =>
+  (file.endsWith('.ts') &&
+    (file.startsWith('packages/maestro/src/') ||
+      file.startsWith('packages/maestro/test/conformance/') ||
+      file.startsWith('packages/replay-port/src/'))) ||
+  /^packages\/plugins\/src\/(?:registry|replay-backend|store|discovery|validate)\./.test(file)
+    ? [
+        reason(
+          'maestro-conformance',
+          file,
+          'own:replay-backend-conformance',
+          'managed replay backends retain the generated conformance oracle',
+        ),
+        reason(
+          'maestro-differential',
+          file,
+          'own:replay-backend-differential',
+          'installed replay backends retain live outcome and timing invariants',
+        ),
+        ...(file.startsWith('packages/maestro/test/conformance/')
+          ? [
+              reason(
+                'unit',
+                file,
+                'own:maestro-conformance-unit',
+                'the unit suite covers conformance selector projection and its shared helpers',
+              ),
+            ]
+          : []),
       ]
     : [];
 
@@ -444,6 +478,7 @@ const BUILD_OWNERSHIP: ReadonlyArray<{
     detail: 'the required macOS lane runs the Swift/TypeScript snapshot differential',
     owns: (file) =>
       file.startsWith('packages/capture-kit/src/ios-snapshot-engine/') ||
+      file === 'packages/capture-kit/test/ios-snapshot-differential.test.ts' ||
       file.startsWith('apple/snapshot-presentation/') ||
       file === 'packages/kernel/src/rect.ts' ||
       file === 'contracts/fixtures/ios-snapshot-engine-conformance.json' ||
@@ -490,6 +525,17 @@ const BUILD_OWNERSHIP: ReadonlyArray<{
     detail: 'runner test methods must stay selected in CI and stripped from the npm source bundle',
     owns: (file) => file.startsWith('apple/runner/AgentDeviceRunner/AgentDeviceRunnerUITests/'),
   },
+  // The Swift error-code enums are generated from the TypeScript declarations, so each of the
+  // three files that decide the result owns the drift check.
+  {
+    check: 'runner-error-codes',
+    rule: 'own:runner-error-codes',
+    detail: 'the Swift runner error-code enums are generated from runner-contract.ts',
+    owns: (file) =>
+      file === 'apple/runner/AgentDeviceRunner/AgentDeviceRunnerUITests/RunnerErrorCodes.swift' ||
+      file === 'packages/apple-runner/src/runner-contract.ts' ||
+      file === 'scripts/generate-runner-error-codes.ts',
+  },
   // The packager rewrites every runner Swift file on its way into the npm package, and nothing in
   // this repo reads the result — the first consumer is a user's `xcodebuild`. Both the source and
   // the two rewriting scripts own the check that the rewrite keeps the file parseable and keeps its
@@ -524,7 +570,7 @@ const BUILD_OWNERSHIP: ReadonlyArray<{
     check: 'macos-helper',
     rule: 'own:macos-helper',
     detail: 'macOS helper is a separate Swift package build',
-    owns: (file) => file.startsWith('apple/macos-helper/'),
+    owns: (file) => file.startsWith('packages/platform-macos/macos-helper/'),
   },
   {
     check: 'mcp-metadata',
@@ -607,7 +653,7 @@ const buildOwnership: OwnershipRule = ({ file }, input) => {
 // carry executable contracts and must reach their focused workflow even when the
 // main CI workflow ignores documentation.
 const COMMAND_DOCS = 'website/docs/docs/commands.md';
-const AGENT_GUIDANCE = new Set(['AGENTS.md', 'CONTEXT.md', 'docs/adr/FORMAT.md']);
+const AGENT_GUIDANCE = new Set(['AGENTS.md', 'docs/adr/FORMAT.md']);
 
 const ADR_RECORD = /^docs\/adr\/\d{4}-.*\.md$/;
 
@@ -710,6 +756,7 @@ const OWNERSHIP_RULES: readonly OwnershipRule[] = [
   macosCoverageOwnership,
   testAppOwnership,
   replayCompatOwnership,
+  replayBackendOwnership,
   daemonWireCompatOwnership,
   buildOwnership,
   nativeDupesOwnership,

@@ -8,7 +8,10 @@ import {
   registerDiagnosticSensitiveValue,
   withDiagnosticsScope,
   withDiagnosticTimer,
+  DIAGNOSTIC_STDERR_PREFIX,
+  getDiagnosticsMeta,
 } from './diagnostics.ts';
+import { escapeTerminalText } from '@agent-device/kernel/redaction';
 import { mkdtempForTestSync } from './tmp-dir.fixtures.ts';
 
 test('diagnostics redacts sensitive fields', async () => {
@@ -151,6 +154,40 @@ test('appendDiagnosticLine ensures the log directory once across appended lines'
   } finally {
     mkdirSpy.mockRestore();
   }
+});
+
+test('a record names a lease by its fingerprint, and a nested scope keeps the record of its parent', async () => {
+  const logPath = path.join(mkdtempForTestSync('agent-device-diag-lease-'), 'r1.ndjson');
+  const leaseId = 'A1B2C3D4E5F60718293A4B5C6D7E8F90';
+  const recordIds = await withDiagnosticsScope(
+    { session: 'leased', requestId: 'r1', debug: true, logPath, recordId: 'record-1' },
+    async () => {
+      emitDiagnostic({
+        phase: 'leased_session_ended',
+        data: {
+          leaseId,
+          endedLeases: [{ leaseId }],
+          releasedLeaseIds: [leaseId],
+          releaseId: 'r-1',
+        },
+      });
+      const nested = await withDiagnosticsScope(
+        { requestId: 'r1' },
+        () => getDiagnosticsMeta().recordId,
+      );
+      return [getDiagnosticsMeta().recordId, nested];
+    },
+  );
+
+  assert.deepEqual(recordIds, ['record-1', 'record-1']);
+  const record = fs.readFileSync(logPath, 'utf8');
+  assert.equal(record.toLowerCase().includes(leaseId.toLowerCase()), false);
+  assert.deepEqual(JSON.parse(record.split('\n')[0]!).data, {
+    leaseId: 'ff25d238',
+    endedLeases: [{ leaseId: 'ff25d238' }],
+    releasedLeaseIds: ['ff25d238'],
+    releaseId: 'r-1',
+  });
 });
 
 test('a later diagnostics scope recreates a removed log directory', async () => {
@@ -347,3 +384,29 @@ test.each([
     });
   },
 );
+
+test('a --debug diagnostic with no log path is written to stderr escaped and still parses', async () => {
+  let stderr = '';
+  const write = vi.spyOn(process.stderr, 'write').mockImplementation((chunk: unknown) => {
+    stderr += String(chunk);
+    return true;
+  });
+  try {
+    await withDiagnosticsScope({ debug: true }, () => {
+      emitDiagnostic({
+        level: 'warn',
+        phase: 'cli_parse_failed',
+        data: { argument: 'bad\u009b\u007f' },
+      });
+    });
+  } finally {
+    write.mockRestore();
+  }
+
+  const line = stderr.split('\n').find((candidate) => candidate.includes('cli_parse_failed')) ?? '';
+  assert.equal(escapeTerminalText(line), line);
+  const parsed = JSON.parse(line.slice(DIAGNOSTIC_STDERR_PREFIX.length)) as {
+    data?: { argument?: string };
+  };
+  assert.equal(parsed.data?.argument, 'bad\u009b\u007f');
+});

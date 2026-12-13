@@ -1,8 +1,10 @@
 import { describe, expect, test } from 'vitest';
 import type { AuditContext, AuditFinding } from '@agent-device/contracts/capture';
+import { attachSnapshotClickabilityEvidence } from '@agent-device/contracts/snapshot-private-evidence';
+import type { SnapshotState } from '@agent-device/contracts/snapshot-model';
 import type { RawSnapshotNode, SnapshotNode } from '@agent-device/kernel/snapshot';
 import { annotateCoveredSnapshotNodes } from '../../snapshot-occlusion.ts';
-import { auditSnapshot } from '../snapshot-audit.ts';
+import { auditSnapshot, auditSnapshotState } from '../snapshot-audit.ts';
 
 const IOS: AuditContext = { platform: 'ios', producer: 'apple-runner', truncated: false };
 const ANDROID: AuditContext = { platform: 'android', pixelDensity: 2, truncated: false };
@@ -167,6 +169,143 @@ describe('missing-name', () => {
   });
 });
 
+describe('ambiguous-name', () => {
+  test('reports each of three buttons that share one name with the label and the count', () => {
+    const { findings } = audit([
+      node(1, { label: 'Save' }),
+      node(2, { label: 'Save' }),
+      node(3, { label: 'Save' }),
+    ]);
+    expect(findings).toEqual([
+      expect.objectContaining({
+        kind: 'ambiguous-name',
+        severity: 'warning',
+        ref: '@e1',
+        role: 'button',
+        detail: { name: 'Save', count: 3 },
+      }),
+      expect.objectContaining({ ref: '@e2', detail: { name: 'Save', count: 3 } }),
+      expect.objectContaining({ ref: '@e3', detail: { name: 'Save', count: 3 } }),
+    ]);
+  });
+
+  test('accepts names that name their target', () => {
+    const { findings } = audit([
+      node(1, { label: 'Save Lemon Herb Rice' }),
+      node(2, { label: 'Save Tomato Pasta' }),
+    ]);
+    expect(findings).toEqual([]);
+  });
+
+  test('ignores controls that share one name through different roles', () => {
+    const { findings } = audit([
+      node(1, { label: 'Save' }),
+      node(2, { type: 'Link', label: 'Save' }),
+      node(3, { type: 'Switch', label: 'Save' }),
+    ]);
+    expect(findings).toEqual([]);
+  });
+
+  test('counts names that differ only by case or surrounding whitespace as one name', () => {
+    const { findings } = audit([
+      node(1, { label: 'Save' }),
+      node(2, { label: 'save' }),
+      node(3, { label: '  Save  ' }),
+    ]);
+    expect(findings).toEqual([
+      expect.objectContaining({ ref: '@e1', detail: { name: 'Save', count: 3 } }),
+      expect.objectContaining({ ref: '@e2', detail: { name: 'save', count: 3 } }),
+      expect.objectContaining({ ref: '@e3', detail: { name: 'Save', count: 3 } }),
+    ]);
+  });
+
+  test('counts a name the control takes from a child or a content description', () => {
+    const { findings } = audit([
+      node(1),
+      node(4, { parentIndex: 1, type: 'StaticText', label: 'Save' }),
+      node(2, { contentDescription: 'Save' }),
+    ]);
+    expect(summarize(findings)).toEqual(['ambiguous-name @e1', 'ambiguous-name @e2']);
+  });
+
+  test('excludes system bars, keyboard keys, and controls the audit does not evaluate', () => {
+    const { findings } = audit([
+      node(1, { label: 'Save', systemBar: 'navigation' }),
+      node(2, { label: 'Save', keyboardOwned: true }),
+      node(3, { label: 'Save', enabled: false }),
+      node(4, { label: 'Save', hittable: false }),
+      node(5, { label: 'Save', interactionBlocked: 'covered', hittable: false }),
+      node(6, { label: 'Save', ref: undefined }),
+    ]);
+    expect(findings.filter((finding) => finding.kind === 'ambiguous-name')).toEqual([]);
+  });
+
+  test('does not pair controls that have no accessible name', () => {
+    const { findings } = audit([
+      node(1, { identifier: 'save-1' }),
+      node(2, { identifier: 'save-2' }),
+    ]);
+    expect(summarize(findings)).toEqual(['missing-name @e1', 'missing-name @e2']);
+  });
+
+  test('counts one control exposed as a wrapper and its only child once', () => {
+    const { findings } = audit([
+      node(1, { label: 'Save' }),
+      node(2, { parentIndex: 1, label: 'Save' }),
+    ]);
+    expect(summarize(findings)).toEqual([]);
+  });
+
+  test.each([
+    ['disabled', { enabled: false }],
+    ['ref-less', { ref: undefined }],
+  ])('counts a control under a %s same-role wrapper as its own control', (_case, wrapper) => {
+    const { findings } = audit([
+      node(1, { label: 'Save', ...wrapper }),
+      node(2, { parentIndex: 1, label: 'Save' }),
+      node(3, { label: 'Save' }),
+    ]);
+    expect(summarize(findings)).toEqual(['ambiguous-name @e2', 'ambiguous-name @e3']);
+    expect(
+      findings.map((finding) => (finding.kind === 'ambiguous-name' ? finding.detail : undefined)),
+    ).toEqual([
+      { name: 'Save', count: 2 },
+      { name: 'Save', count: 2 },
+    ]);
+  });
+
+  test('counts three wrapped Save buttons as three controls', () => {
+    const { findings } = audit([
+      node(1, { label: 'Save' }),
+      node(2, { parentIndex: 1, label: 'Save' }),
+      node(3, { label: 'Save' }),
+      node(4, { parentIndex: 3, label: 'Save' }),
+      node(5, { label: 'Save' }),
+      node(6, { parentIndex: 5, label: 'Save' }),
+    ]);
+    expect(summarize(findings)).toEqual([
+      'ambiguous-name @e1',
+      'ambiguous-name @e3',
+      'ambiguous-name @e5',
+    ]);
+    expect(
+      findings.map((finding) => (finding.kind === 'ambiguous-name' ? finding.detail : undefined)),
+    ).toEqual([
+      { name: 'Save', count: 3 },
+      { name: 'Save', count: 3 },
+      { name: 'Save', count: 3 },
+    ]);
+  });
+
+  test('guides the caller to a unique label naming the target', () => {
+    const result = audit([node(1, { label: 'Save' }), node(2, { label: 'Save' })]);
+    expect(result.guidance).toEqual({
+      'ambiguous-name':
+        'Give each control a unique label that names its target, for example "Save Lemon Herb Rice".',
+    });
+  });
+});
+
 describe('duplicate wrappers', () => {
   const small = { x: 0, y: 0, width: 20, height: 20 };
 
@@ -222,6 +361,212 @@ describe('duplicate wrappers', () => {
   });
 });
 
+describe('android role-less clickables', () => {
+  // 30dp at the test density of 2: 60px against the 48dp (96px) recommendation.
+  const dp30 = { x: 0, y: 0, width: 60, height: 60 };
+  const dp48 = { x: 0, y: 0, width: 96, height: 96 };
+
+  test('reports a role-less clickable 30dp view as small-target', () => {
+    const { findings } = audit(
+      [node(1, { type: 'android.view.View', clickable: true, label: 'Custom action', rect: dp30 })],
+      ANDROID,
+    );
+    expect(findings).toEqual([
+      expect.objectContaining({
+        kind: 'small-target',
+        severity: 'warning',
+        ref: '@e1',
+        role: 'clickable',
+        detail: { unit: 'dp', width: 30, height: 30, recommendedSize: 48 },
+      }),
+    ]);
+  });
+
+  test('reports a role-less long-clickable view with no accessible name as missing-name', () => {
+    const { findings } = audit(
+      [node(1, { type: 'android.view.ViewGroup', longClickable: true, rect: dp48 })],
+      ANDROID,
+    );
+    expect(summarize(findings)).toEqual(['missing-name @e1']);
+  });
+
+  test('a clickable container wrapping a button reports once, on the container', () => {
+    const { findings } = audit(
+      [
+        node(1, { type: 'android.view.ViewGroup', clickable: true, rect: dp30 }),
+        node(2, { parentIndex: 1, type: 'Button', rect: dp30 }),
+      ],
+      ANDROID,
+    );
+    expect(summarize(findings)).toEqual(['small-target @e1', 'missing-name @e1']);
+  });
+
+  test('collapses a role-less clickable that is the only child of a clickable container', () => {
+    const { findings } = audit(
+      [
+        node(1, { type: 'android.view.ViewGroup', clickable: true, label: 'Outer', rect: dp30 }),
+        node(2, {
+          parentIndex: 1,
+          type: 'android.view.View',
+          clickable: true,
+          label: 'Inner',
+          rect: dp30,
+        }),
+      ],
+      ANDROID,
+    );
+    expect(summarize(findings)).toEqual(['small-target @e1']);
+  });
+
+  test('accepts a role-less clickable named by a text descendant, and keeps its size check', () => {
+    const { findings } = audit(
+      [
+        node(1, { type: 'android.view.ViewGroup', clickable: true, rect: dp48 }),
+        node(2, { parentIndex: 1, type: 'android.widget.TextView', label: 'Read more' }),
+      ],
+      ANDROID,
+    );
+    expect(findings).toEqual([]);
+  });
+
+  test('a clickable node with a control class keeps its class role', () => {
+    const { findings } = audit(
+      [
+        node(1, {
+          type: 'android.widget.Button',
+          clickable: true,
+          label: 'Go',
+          rect: dp30,
+        }),
+      ],
+      ANDROID,
+    );
+    expect(findings).toEqual([
+      expect.objectContaining({ kind: 'small-target', role: 'button', ref: '@e1' }),
+    ]);
+  });
+
+  test('a clickable container with two actionable descendants reports each control', () => {
+    const { findings } = audit(
+      [
+        node(1, { type: 'android.view.ViewGroup', clickable: true, label: 'Row', rect: dp30 }),
+        node(2, { parentIndex: 1, type: 'Button', label: 'A', rect: dp30 }),
+        node(3, { parentIndex: 1, type: 'Button', label: 'B', rect: dp30 }),
+      ],
+      ANDROID,
+    );
+    expect(summarize(findings)).toEqual([
+      'small-target @e1',
+      'small-target @e2',
+      'small-target @e3',
+    ]);
+  });
+
+  test('does not evaluate a role-less Android view that is not clickable', () => {
+    const { findings } = audit(
+      [node(1, { type: 'android.view.View', rect: { x: 0, y: 0, width: 20, height: 20 } })],
+      ANDROID,
+    );
+    expect(findings).toEqual([]);
+  });
+
+  test('keeps a clickable node without a role unevaluated on iOS', () => {
+    const { findings } = audit(
+      [node(1, { type: 'Other', clickable: true, rect: { x: 0, y: 0, width: 20, height: 20 } })],
+      IOS,
+    );
+    expect(findings).toEqual([]);
+  });
+
+  test('does not share-name two clickable containers that only match on their first child text', () => {
+    // TalkBack reads each row by joining its descendants, so these two announce different names
+    // even though `accessibleName` resolves both to "Sponsored".
+    const row = (index: number, body: string): SnapshotNode[] => [
+      node(index, {
+        type: 'android.view.ViewGroup',
+        clickable: true,
+        rect: dp48,
+      }),
+      node(index + 1, {
+        parentIndex: index,
+        type: 'android.widget.TextView',
+        label: 'Sponsored',
+      }),
+      node(index + 2, {
+        parentIndex: index,
+        type: 'android.widget.TextView',
+        label: body,
+      }),
+    ];
+    const { findings } = audit(
+      [...row(1, 'The quiet river'), ...row(4, 'Twelve ways to fold linen')],
+      ANDROID,
+    );
+    expect(findings).toEqual([]);
+  });
+
+  test('still share-names two icon-only touchables that carry the same name of their own', () => {
+    const { findings } = audit(
+      [
+        node(1, { type: 'android.view.View', clickable: true, label: 'Delete', rect: dp48 }),
+        node(2, { type: 'android.view.View', clickable: true, label: 'Delete', rect: dp48 }),
+      ],
+      ANDROID,
+    );
+    expect(summarize(findings)).toEqual(['ambiguous-name @e1', 'ambiguous-name @e2']);
+  });
+});
+
+describe('auditSnapshotState with retained tap facts', () => {
+  // 30dp at the test density of 2. The nodes carry no tap fact: a regular Android capture
+  // strips them, and only the retained helper evidence restores them for the audit.
+  const dp30 = { x: 0, y: 0, width: 60, height: 60 };
+
+  function stateWithoutTapFacts(nodes: SnapshotNode[]): SnapshotState {
+    return { nodes, createdAt: 0 };
+  }
+
+  test('restores exact android-helper evidence and reports the touchable as small-target', async () => {
+    const state = stateWithoutTapFacts([
+      node(1, { type: 'android.view.View', label: 'Custom action', rect: dp30 }),
+    ]);
+    attachSnapshotClickabilityEvidence(state, {
+      kind: 'exact',
+      provider: 'android-helper',
+      clickableByNodeIndex: new Map([[1, true]]),
+      longClickableByNodeIndex: new Map([[1, false]]),
+    });
+    const { findings } = await auditSnapshotState(state, ANDROID);
+    expect(findings).toEqual([
+      expect.objectContaining({
+        kind: 'small-target',
+        ref: '@e1',
+        role: 'clickable',
+        detail: { unit: 'dp', width: 30, height: 30, recommendedSize: 48 },
+      }),
+    ]);
+  });
+
+  test('reports nothing when the capture retained no clickability evidence', async () => {
+    const state = stateWithoutTapFacts([
+      node(1, { type: 'android.view.View', label: 'Custom action', rect: dp30 }),
+    ]);
+    expect((await auditSnapshotState(state, ANDROID)).findings).toEqual([]);
+  });
+
+  test('reports nothing on divergence evidence, which names no clickable node', async () => {
+    const state = stateWithoutTapFacts([
+      node(1, { type: 'android.view.View', label: 'Custom action', rect: dp30 }),
+    ]);
+    attachSnapshotClickabilityEvidence(state, {
+      kind: 'divergence',
+      provider: 'apple-xctest',
+      reason: 'maestro-clickable-not-exposed-by-provider',
+    });
+    expect((await auditSnapshotState(state, ANDROID)).findings).toEqual([]);
+  });
+});
+
 describe('covered-control', () => {
   const covered = { interactionBlocked: 'covered', hittable: false } as const;
 
@@ -238,6 +583,21 @@ describe('covered-control', () => {
       node(2, { type: 'StaticText', label: 'Title', ...covered }),
     ]);
     expect(findings).toEqual([]);
+  });
+
+  test('reports a covered role-less clickable Android view as a clickable control', () => {
+    const { findings } = audit(
+      [node(1, { type: 'android.view.View', label: 'Custom action', clickable: true, ...covered })],
+      ANDROID,
+    );
+    expect(findings).toEqual([
+      expect.objectContaining({
+        kind: 'covered-control',
+        severity: 'observation',
+        ref: '@e1',
+        role: 'clickable',
+      }),
+    ]);
   });
 
   test('collapses the only child of a covered row, but keeps a child that has siblings', () => {
@@ -321,6 +681,40 @@ describe('scope', () => {
     expect(summarize(result.findings)).toEqual(['missing-name @e1', 'covered-control @e3']);
     expect(result.limitations).toEqual([expect.stringContaining('web rects')]);
   });
+
+  test('reports web name issues without geometry and leaves geometry findings absent', () => {
+    const result = audit(
+      [
+        node(1, { type: 'button', rect: undefined }),
+        node(2, { type: 'button', label: 'Save', rect: undefined }),
+        node(3, { type: 'button', label: 'Save', rect: undefined }),
+        node(4, { type: 'link', rect: undefined }),
+      ],
+      { platform: 'web', truncated: false },
+    );
+
+    expect(summarize(result.findings)).toEqual([
+      'missing-name @e1',
+      'ambiguous-name @e2',
+      'ambiguous-name @e3',
+      'missing-name @e4',
+    ]);
+  });
+});
+
+test.each(['android', 'ios'] as const)('ignores zero-area controls on %s', (platform) => {
+  const emptyRect = { x: 0, y: 0, width: 0, height: 0 };
+  const result = audit(
+    [
+      node(1, { type: 'button', rect: emptyRect, hittable: undefined }),
+      node(2, { type: 'button', label: 'Save', rect: emptyRect, hittable: undefined }),
+      node(3, { type: 'button', label: 'Save' }),
+    ],
+    { platform, truncated: false },
+  );
+  expect(
+    result.findings.filter(({ kind }) => kind === 'missing-name' || kind === 'ambiguous-name'),
+  ).toEqual([]);
 });
 
 test('publishes the captured label and identifier but omits a missing-name label', () => {
@@ -414,59 +808,22 @@ test.for<CoverPublication>([
     name: 'Android bottom navigation',
     type: 'com.google.android.material.bottomnavigation.BottomNavigationView',
   },
-])('reports both covered controls under a scanned bar from the $name publication', (cover) => {
-  const nodes = scannedCoverTree(cover);
-  expect(nodes[3]).toMatchObject({
-    interactionBlocked: 'covered',
-    coveredBy: { persistentBar: true },
-  });
-  expect(nodes[4]?.coveredBy).toMatchObject({ persistentBar: true });
-  expect(summarize(audit(nodes).findings)).toEqual(['covered-control @e3', 'covered-control @e4']);
-});
-
-test('keeps the covered-control finding for a button in a horizontal scroller wholly behind a bottom bar', () => {
-  // The bar contains the scroller's whole usable viewport (400x65 inside the 400x75 bar), so no
-  // scroll can reveal the button: the audit keeps the finding instead of excluding it as scroll
-  // chrome. The occlusion scan produces the `coveredBy`, as in a real capture.
-  const raw: RawSnapshotNode[] = [
-    { index: 0, depth: 0, type: 'Window', rect: { x: 0, y: 0, width: 400, height: 800 } },
-    {
-      index: 1,
-      parentIndex: 0,
-      depth: 1,
-      type: 'android.widget.HorizontalScrollView',
-      rect: { x: 0, y: 725, width: 400, height: 65 },
-    },
-    {
-      index: 2,
-      parentIndex: 1,
-      depth: 2,
-      type: 'Button',
-      label: 'Buy now',
-      hittable: true,
-      rect: { x: 20, y: 735, width: 120, height: 50 },
-    },
-    {
-      index: 3,
-      parentIndex: 0,
-      depth: 1,
-      type: 'com.google.android.material.bottomnavigation.BottomNavigationView',
-      hittable: true,
-      rect: { x: 0, y: 725, width: 400, height: 75 },
-    },
-  ];
-  const nodes = annotateCoveredSnapshotNodes(raw, { producer: 'android-uiautomator' }).map(
-    (scanned) => ({
-      ...scanned,
-      ref: `e${scanned.index}`,
-    }),
-  );
-  expect(nodes[2]).toMatchObject({
-    interactionBlocked: 'covered',
-    coveredBy: { persistentBar: true },
-  });
-  expect(summarize(audit(nodes, ANDROID).findings)).toEqual(['covered-control @e2']);
-});
+])(
+  'reports the fixed control but not the scroll-revealed row under a scanned bar from the $name publication',
+  (cover) => {
+    const nodes = scannedCoverTree(cover);
+    // The row sits in a full-viewport scroll container the bar does not wholly contain, so a scroll
+    // can reveal it: the scan publishes `scrollCanReveal` on the cover and the audit drops the row.
+    expect(nodes[3]).toMatchObject({
+      interactionBlocked: 'covered',
+      coveredBy: { persistentBar: true, scrollCanReveal: true },
+    });
+    // The fixed control has no scrollable ancestor, so no scroll can reveal it: it stays reported.
+    expect(nodes[4]?.coveredBy).toMatchObject({ persistentBar: true });
+    expect(nodes[4]?.coveredBy?.scrollCanReveal).toBeUndefined();
+    expect(summarize(audit(nodes).findings)).toEqual(['covered-control @e4']);
+  },
+);
 
 test.for<CoverPublication>([
   { name: 'sheet', type: 'Sheet' },

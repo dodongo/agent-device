@@ -1,31 +1,47 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { AppError } from '@agent-device/kernel/errors';
+import { acquireProcessLock, publishFileSync } from '@agent-device/host-kit/file';
+import { readCurrentOwnerIdentity } from '@agent-device/host-kit/process';
+import { AppError, type ReasonTable } from '@agent-device/kernel/errors';
 import type { CliFlags } from '@agent-device/contracts/command';
 import { type EnvMap } from '@agent-device/kernel/source-value';
-import { readCloudJsonResponse } from './cloud-response.ts';
+import { parseCliSessionRecord, type CliSessionRecord } from './cli-session-format.ts';
+import { readDeviceAuthApproval, type DeviceAuthPollResponse } from './device-auth-approval.ts';
+import { writeStderrBestEffort } from './process-exit.ts';
 
-const DEFAULT_CLOUD_BASE_URL = 'https://cloud.agent-device.dev';
+// The transport loads when a request is made, so a command that reads no cloud auth stays off it.
+const postCloudAuthJson: typeof import('./cloud-auth-request.ts').postCloudAuthJson = async (o) =>
+  (await import('./cloud-auth-request.ts')).postCloudAuthJson(o);
+export const DEFAULT_CLOUD_BASE_URL = 'https://cloud.agent-device.dev';
 const DEVICE_AUTH_START_PATH = '/api/control-plane/device-auth/start';
 const DEVICE_AUTH_POLL_PATH = '/api/control-plane/device-auth/poll';
 const CLI_SESSION_REFRESH_PATH = '/api/control-plane/cli-session/refresh';
 const API_KEYS_PATH = '/api-keys';
 const DEVICE_POLL_TIMEOUT_MS = 10 * 60 * 1000;
-const HTTP_TIMEOUT_MS = 15_000;
 const MIN_POLL_INTERVAL_MS = 1_000;
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
+// The lock covers rotation and storage, including the two bounded refresh attempts.
+const CLI_SESSION_LOCK_TIMEOUT_MS = 60_000;
+// A response whose access token is already expired is asked again, and no further: a cloud that
+// keeps answering with an expired token must not keep a command refreshing.
+const MAX_CLI_SESSION_TOKEN_EXCHANGES = 2;
 
-export type CliSessionRecord = {
-  version: 1;
-  id: string;
-  cloudBaseUrl: string;
-  workspaceId?: string;
-  accountId?: string;
-  name?: string;
-  refreshCredential: string;
-  createdAt: string;
-  expiresAt?: string;
-};
+/** Every `details.reason` the CLI session store publishes. */
+const CLI_SESSION_REASONS = {
+  // The cloud answered a refresh by reporting the stored session revoked.
+  revoked: { reason: 'cli_session_revoked', commands: ['connect'] },
+  // The refresh answered without an access token, so the CLI has nothing to send.
+  tokenless: { reason: 'cli_session_refresh_unanswered', commands: ['connect'] },
+  // The directory holding the session file cannot be written, so its lock cannot be taken.
+  storeUnwritable: { reason: 'cli_session_store_unwritable', commands: ['connect'] },
+  // The cloud API origin named by AGENT_DEVICE_CLOUD_BASE_URL differs from the origin that issued
+  // the stored CLI session, so the stored credential is not sent. Log in with the named origin, or
+  // unset the override.
+  loginOriginMismatch: { reason: 'cloud_login_origin_mismatch', commands: ['connect'] },
+  // The stored CLI session does not record the cloud that issued its credential, as a session saved
+  // by an older CLI does not, so the credential is not sent. Run agent-device auth login.
+  issuerUnverified: { reason: 'cli_session_issuer_unverified', commands: ['connect'] },
+} as const satisfies ReasonTable<'auth'>;
 
 export type RemoteAuthResolution = {
   flags: CliFlags;
@@ -41,30 +57,21 @@ type DeviceAuthStartResponse = {
   interval?: number;
 };
 
-type DeviceAuthPollResponse = {
-  status?: string;
-  error?: string;
-  accessToken?: string;
-  expiresAt?: string;
-  cliSession?: {
-    id?: string;
-    refreshCredential?: string;
-    refreshToken?: string;
-    workspaceId?: string;
-    accountId?: string;
-    name?: string;
-    expiresAt?: string;
-  };
-};
-
 type CliSessionRefreshResponse = {
   accessToken?: string;
+  /** A replacement for the stored credential, when the cloud rotates it on refresh. */
+  refreshCredential?: string;
+  /** The access token's expiry. Not the session's: read `cliSession.expiresAt` for that. */
   expiresAt?: string;
+  cliSession?: {
+    /** The session expiry, which a cloud may slide with use. */
+    expiresAt?: string;
+  };
   status?: string;
   error?: string;
 };
 
-type AuthIo = {
+export type AuthIo = {
   stdinIsTTY?: boolean;
   stdoutIsTTY?: boolean;
   stderr?: Pick<NodeJS.WriteStream, 'write'>;
@@ -127,7 +134,7 @@ export async function resolveRemoteAuth(options: {
         hint: 'Run agent-device auth login, unset --no-login, or set AGENT_DEVICE_DAEMON_AUTH_TOKEN.',
       });
     }
-    throw buildNonInteractiveLoginError(options.command, env);
+    throw await buildNonInteractiveLoginError(options.command, env);
   }
 
   const login = await loginWithDeviceAuth({
@@ -135,62 +142,12 @@ export async function resolveRemoteAuth(options: {
     flags: options.flags,
     env,
     io: options.io,
+    // The command sends this token itself, so a failed exchange is the command's failure.
+    requiresLiveToken: true,
   });
   return {
     flags: { ...options.flags, daemonAuthToken: login.accessToken },
     source: 'login',
-  };
-}
-
-export async function resolveCloudAccessForConnect(options: {
-  stateDir: string;
-  flags: CliFlags;
-  env: EnvMap;
-  io?: AuthIo;
-}): Promise<{
-  accessToken: string;
-  cloudBaseUrl: string;
-}> {
-  const { env } = options;
-  if (hasToken(options.flags.daemonAuthToken)) {
-    return {
-      accessToken: options.flags.daemonAuthToken,
-      cloudBaseUrl: resolveCloudBaseUrl(env),
-    };
-  }
-  if (hasToken(env.AGENT_DEVICE_DAEMON_AUTH_TOKEN)) {
-    return {
-      accessToken: env.AGENT_DEVICE_DAEMON_AUTH_TOKEN,
-      cloudBaseUrl: resolveCloudBaseUrl(env),
-    };
-  }
-  const sessionAccess = await resolveCliSessionAccess({
-    stateDir: options.stateDir,
-    flags: options.flags,
-    env,
-    io: options.io,
-  });
-  if (sessionAccess) {
-    return {
-      accessToken: sessionAccess.accessToken,
-      cloudBaseUrl: sessionAccess.cloudBaseUrl,
-    };
-  }
-  if (options.flags.noLogin) {
-    throw new AppError('UNAUTHORIZED', 'Cloud connection profile authentication is required.', {
-      hint: 'Run agent-device auth login, unset --no-login, or set AGENT_DEVICE_DAEMON_AUTH_TOKEN.',
-    });
-  }
-  const login = await loginWithDeviceAuth({
-    stateDir: options.stateDir,
-    flags: options.flags,
-    env,
-    io: options.io,
-    commandLabel: 'agent-device connect',
-  });
-  return {
-    accessToken: login.accessToken,
-    cloudBaseUrl: login.session.cloudBaseUrl,
   };
 }
 
@@ -200,6 +157,9 @@ export async function loginWithDeviceAuth(options: {
   env: EnvMap;
   io?: AuthIo;
   commandLabel?: string;
+  // Whether the caller spends the returned access token itself. `connect` does, so a token exchange
+  // that fails is its failure. `auth login` only prints the session, so it keeps the approved pair.
+  requiresLiveToken?: boolean;
 }): Promise<{
   accessToken: string;
   expiresAt?: string;
@@ -208,10 +168,13 @@ export async function loginWithDeviceAuth(options: {
   const { env } = options;
   const authMode = detectAuthMode(env, options.io);
   if (authMode === 'non-interactive') {
-    throw buildNonInteractiveLoginError(options.commandLabel ?? 'agent-device connect', env);
+    throw await buildNonInteractiveLoginError(options.commandLabel ?? 'agent-device connect', env);
   }
-  const cloudBaseUrl = resolveCloudBaseUrl(env);
-  const start = await postJson<DeviceAuthStartResponse>({
+  const cloudBaseUrl = await resolveCloudBaseUrl(env);
+  const { admitCredentialDestination } =
+    await import('@agent-device/host-kit/credential-admission');
+  admitCredentialDestination(cloudBaseUrl, env);
+  const start = await postCloudAuthJson<DeviceAuthStartResponse>({
     baseUrl: cloudBaseUrl,
     pathName: DEVICE_AUTH_START_PATH,
     body: {
@@ -225,19 +188,7 @@ export async function loginWithDeviceAuth(options: {
   });
   await assertDeviceAuthStart(start);
 
-  const verificationUrl = hasToken(start.verificationUriComplete)
-    ? start.verificationUriComplete
-    : start.verificationUri;
-  if (authMode === 'local-browser') {
-    writeStderr(options.io, `Opening ${start.verificationUri}...\n`);
-    await openBrowser(verificationUrl, options.io);
-  } else {
-    const printableUrl = appendUserCode(start.verificationUri, start.userCode);
-    writeStderr(
-      options.io,
-      `Open this URL on your machine:\n${printableUrl}\n\nWaiting for approval for 10 minutes...\n`,
-    );
-  }
+  await presentVerificationUrl(start, authMode === 'local-browser', options.io);
 
   const approved = await pollDeviceAuth({
     cloudBaseUrl,
@@ -247,69 +198,188 @@ export async function loginWithDeviceAuth(options: {
     fetchImpl: options.io?.fetch,
     now: options.io?.now,
   });
-  const refreshCredential =
-    approved.cliSession?.refreshCredential ?? approved.cliSession?.refreshToken;
-  if (!hasToken(approved.accessToken) || !hasToken(refreshCredential)) {
-    throw new AppError('UNAUTHORIZED', 'Device authorization did not return CLI credentials.');
-  }
-  const nowIso = new Date(options.io?.now?.() ?? Date.now()).toISOString();
-  const session: CliSessionRecord = {
-    version: 1,
-    id: approved.cliSession?.id ?? `cli-${Date.now().toString(36)}`,
+  const approval = readDeviceAuthApproval({
+    approved,
     cloudBaseUrl,
-    workspaceId: approved.cliSession?.workspaceId,
-    accountId: approved.cliSession?.accountId,
-    name: approved.cliSession?.name,
-    refreshCredential,
-    createdAt: nowIso,
-    expiresAt: approved.cliSession?.expiresAt,
-  };
-  writeCliSession({ stateDir: options.stateDir, session });
-  return {
-    accessToken: approved.accessToken,
-    expiresAt: approved.expiresAt,
-    session,
-  };
+    nowIso: new Date(options.io?.now?.() ?? Date.now()).toISOString(),
+  });
+  const { session } = approval;
+  return await withCliSessionLock(
+    options.stateDir,
+    async (): Promise<{ accessToken: string; expiresAt?: string; session: CliSessionRecord }> => {
+      writeCliSession({ stateDir: options.stateDir, session });
+      if (!isExpired(approval.expiresAt, options.io?.now)) return approval;
+      // The approval's access token already expired: its expiry says nothing about the login's
+      // answer, so the transient-failure path below reports the approved pair without one.
+      try {
+        // The exchange runs on the record just saved, under the same acquisition that saved it:
+        // another login cannot write between the two and have its credential exchanged here.
+        return await exchangeCliSessionAccess({
+          stateDir: options.stateDir,
+          session,
+          flags: options.flags,
+          io: options.io,
+        });
+      } catch (error) {
+        // A session the cloud reported revoked is refused even to an explicit login. Every other
+        // failure is transient, and the approved session is already saved: a caller that spends the
+        // token itself needs the live one and propagates, while `auth login` only prints the session
+        // and succeeds. An exchange that stored anything returned rather than threw, so the record
+        // the file holds is still the approved one written above.
+        if (options.requiresLiveToken || isCliSessionRevoked(error)) throw error;
+        writeStderrBestEffort(
+          'Warning: the saved CLI session could not be exchanged for a live access token. ' +
+            'The next command will refresh it.\n',
+          options.io?.stderr,
+        );
+        // The approved pair, without the expiry of a token whose exchange never answered.
+        return { accessToken: approval.accessToken, session };
+      }
+    },
+    { io: options.io, keepWaiting: true },
+  );
 }
 
 export function readCliSession(options: { stateDir: string }): CliSessionRecord | null {
-  const filePath = resolveCliSessionPath(options.stateDir);
+  const stored = readStoredCliSession(options.stateDir);
+  return stored === 'unverified' ? null : stored;
+}
+
+/** Reads the session file. A missing or unreadable file answers `null`. */
+export function readStoredCliSession(stateDir: string): CliSessionRecord | 'unverified' | null {
+  const filePath = resolveCliSessionPath(stateDir);
   if (!fs.existsSync(filePath)) return null;
   try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Partial<CliSessionRecord>;
-    if (
-      parsed.version !== 1 ||
-      !hasToken(parsed.id) ||
-      !hasToken(parsed.cloudBaseUrl) ||
-      !hasToken(parsed.refreshCredential) ||
-      !hasToken(parsed.createdAt)
-    ) {
-      return null;
-    }
-    return parsed as CliSessionRecord;
+    return parseCliSessionRecord(fs.readFileSync(filePath, 'utf8'));
   } catch {
     return null;
   }
 }
 
+/**
+ * The stored session to exchange, or `null` when there is none. A session whose issuer the file does
+ * not establish is refused: its credential could belong to another cloud than its URL names.
+ */
+function readExchangeableCliSession(stateDir: string): CliSessionRecord | null {
+  const stored = readStoredCliSession(stateDir);
+  if (stored !== 'unverified') return stored;
+  throw new AppError(
+    'UNAUTHORIZED',
+    'The stored CLI session does not record the cloud that issued it, so it must be renewed.',
+    {
+      reason: CLI_SESSION_REASONS.issuerUnverified.reason,
+      hint: 'Run agent-device auth login, or set AGENT_DEVICE_DAEMON_AUTH_TOKEN.',
+    },
+  );
+}
+
 export function writeCliSession(options: { stateDir: string; session: CliSessionRecord }): void {
   const filePath = resolveCliSessionPath(options.stateDir);
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(filePath, `${JSON.stringify(options.session, null, 2)}\n`, {
+  publishFileSync({
+    destination: filePath,
+    contents: `${JSON.stringify(options.session, null, 2)}\n`,
     mode: 0o600,
+    exactMode: true,
   });
-  try {
-    fs.chmodSync(filePath, 0o600);
-  } catch {
-    // Best effort on filesystems that do not support POSIX mode bits.
-  }
 }
 
-export function removeCliSession(options: { stateDir: string }): boolean {
+export async function removeCliSession(options: { stateDir: string }): Promise<boolean> {
   const filePath = resolveCliSessionPath(options.stateDir);
   if (!fs.existsSync(filePath)) return false;
-  fs.rmSync(filePath, { force: true });
-  return true;
+  return await withCliSessionLock(options.stateDir, () => {
+    if (!fs.existsSync(filePath)) return false;
+    fs.rmSync(filePath, { force: true });
+    return true;
+  });
+}
+
+/**
+ * Serializes the changes to the session file: a login's write, a logout's removal, and the read,
+ * token exchange and write that store a rotated credential. Device approval polling stays outside.
+ * `keepWaiting` is for a change the cloud will not repeat — an approved login: a timed-out wait
+ * warns and waits again, and the change is never dropped. A read the cloud will answer again leaves
+ * it off, so a command fails with the lock's typed reason instead of queueing behind a stuck
+ * sibling. A change that took effect is reported as done even when the lock is not given back
+ * cleanly: that release failure is a warning, and the next contender reclaims the spent claim.
+ */
+async function withCliSessionLock<Result>(
+  stateDir: string,
+  task: () => Result | Promise<Result>,
+  options: { io?: AuthIo; keepWaiting?: boolean } = {},
+): Promise<Result> {
+  const sessionPath = resolveCliSessionPath(stateDir);
+  const release = await acquireCliSessionLock(sessionPath, options);
+  let result: Result;
+  try {
+    result = await task();
+  } catch (error) {
+    await release().catch(() => undefined);
+    throw error;
+  }
+  await release().catch(() => {
+    writeStderrBestEffort(
+      'Warning: the CLI session file lock could not be released cleanly.\n',
+      options.io?.stderr,
+    );
+  });
+  return result;
+}
+
+async function acquireCliSessionLock(
+  sessionPath: string,
+  options: { io?: AuthIo; keepWaiting?: boolean },
+): Promise<Awaited<ReturnType<typeof acquireProcessLock>>> {
+  const { io } = options;
+  const authDir = path.dirname(sessionPath);
+  const owner = readCurrentOwnerIdentity();
+  const acquire = () =>
+    acquireProcessLock({
+      lockDirPath: `${sessionPath}.lock`,
+      owner: { pid: owner.pid, startTime: owner.startTime, acquiredAtMs: Date.now() },
+      timeoutMs: CLI_SESSION_LOCK_TIMEOUT_MS,
+      description: 'cloud CLI session file',
+    });
+  let release: Awaited<ReturnType<typeof acquire>> | undefined;
+  while (!release) {
+    try {
+      fs.mkdirSync(authDir, { recursive: true, mode: 0o700 });
+      release = await acquire();
+    } catch (error) {
+      const fault = unwritableSessionStore(error, authDir);
+      if (fault) throw fault;
+      if (!options.keepWaiting || !isProcessLockTimeout(error)) throw error;
+      writeStderrBestEffort(
+        'Waiting for another agent-device process to release the CLI session file...\n',
+        io?.stderr,
+      );
+    }
+  }
+  return release;
+}
+
+function isProcessLockTimeout(error: unknown): boolean {
+  return error instanceof AppError && error.details?.reason === 'process_lock_timeout';
+}
+
+function unwritableSessionStore(error: unknown, authDir: string): AppError | undefined {
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code)
+      : undefined;
+  if (code !== 'EACCES' && code !== 'EPERM' && code !== 'EROFS') return undefined;
+  const fix = `Run \`chmod 700 ${authDir}\`, or point AGENT_DEVICE_STATE_DIR at a private directory you own.`;
+  return new AppError(
+    'COMMAND_FAILED',
+    `The CLI session store ${authDir} cannot be written.`,
+    {
+      reason: CLI_SESSION_REASONS.storeUnwritable.reason,
+      authDir,
+      fix,
+      hint: fix,
+    },
+    error instanceof Error ? error : undefined,
+  );
 }
 
 export function resolveCliSessionPath(stateDir: string): string {
@@ -344,62 +414,351 @@ export function summarizeCliSession(options: { stateDir: string; now?: () => num
   };
 }
 
-async function resolveCliSessionAccess(options: {
+/**
+ * Exchanges the stored CLI session for an access token, or answers `null` when there is no
+ * unexpired session to exchange. `strict` is for a caller that reports the session itself as valid,
+ * as `auth login` does when it keeps one: the session must come from the origin a fresh login would
+ * use, every refusal propagates instead of falling back to an earlier token, and an exchange that
+ * ends with an expired access token or session answers `null`. Other callers only need a token for
+ * this command, so a later optional refresh may fail and keep the earlier one.
+ */
+export async function resolveCliSessionAccess(options: {
   stateDir: string;
   flags: CliFlags;
   env: EnvMap;
   io?: AuthIo;
-}): Promise<{ accessToken: string; cloudBaseUrl: string } | null> {
-  const session = readCliSession({ stateDir: options.stateDir });
-  if (!session || isExpired(session.expiresAt, options.io?.now)) {
-    return null;
-  }
-  const refreshed = await refreshAgentToken({
-    session,
-    flags: options.flags,
-    env: options.env,
-    io: options.io,
-  });
+  catalog?: true;
+  strict?: true;
+}): Promise<{
+  accessToken: string;
+  sessionId: string;
+  accountId?: string;
+  workspaceId?: string;
+  expiresAt?: string;
+  sessionExpiresAt?: string;
+  cloudBaseUrl: string;
+  catalogCredentials?: ReadonlySet<string>;
+  credentialSaved: boolean;
+} | null> {
+  const { env, flags, io, stateDir, strict } = options;
+  // This read only asks whether there is a session to exchange, so a command that has none takes no
+  // lock and writes nothing. The credential is read again once the lock is held.
+  const stored = readExchangeableCliSession(stateDir);
+  if (!stored || isExpired(stored.expiresAt, io?.now)) return null;
+  if (strict && !(await issuedByLoginOrigin(stored, env))) return null;
+  await assertStoredSessionDestination(stored, env);
+  // A refresh read is not a change the cloud will not repeat: a wait that times out fails with its
+  // typed reason, and the next command asks again.
+  const catalogCredentials = options.catalog ? new Set<string>() : undefined;
+  const exchanged = await withCliSessionLock(
+    stateDir,
+    async () => {
+      const session = readExchangeableCliSession(stateDir);
+      if (!session || isExpired(session.expiresAt, io?.now)) return null;
+      if (strict && !(await issuedByLoginOrigin(session, env))) return null;
+      await assertStoredSessionDestination(session, env);
+      return await exchangeCliSessionAccess({
+        stateDir,
+        session,
+        flags,
+        io,
+        catalogCredentials,
+        strict,
+      });
+    },
+    { io },
+  );
+  if (!exchanged) return null;
   return {
-    accessToken: refreshed.accessToken,
-    cloudBaseUrl: resolveCloudBaseUrl(options.env, session.cloudBaseUrl),
+    accessToken: exchanged.accessToken,
+    sessionId: exchanged.session.id,
+    accountId: exchanged.session.accountId,
+    workspaceId: exchanged.session.workspaceId,
+    sessionExpiresAt: exchanged.session.expiresAt,
+    catalogCredentials,
+    credentialSaved: exchanged.credentialSaved,
+    ...(hasToken(exchanged.expiresAt) ? { expiresAt: exchanged.expiresAt } : {}),
+    // The refresh went to the stored URL. A same-origin override still names the connection.
+    cloudBaseUrl: await resolveCloudBaseUrl(env, exchanged.session.cloudBaseUrl),
   };
+}
+
+/**
+ * Whether the session was issued by the origin a fresh `auth login` would sign in to: the override
+ * when one is set, otherwise the default cloud. A session from any other origin is not the one the
+ * user asked to be signed in to, even when the credential could still be sent to its issuer.
+ */
+async function issuedByLoginOrigin(session: CliSessionRecord, env: EnvMap): Promise<boolean> {
+  const loginOrigin = new URL(await resolveCloudBaseUrl(env)).origin;
+  return loginOrigin === new URL(await resolveCloudBaseUrl({}, session.cloudBaseUrl)).origin;
+}
+
+/**
+ * The stored credential goes only to the cloud that issued it. An override that names another
+ * origin would send it to that origin, so the command stops before any request.
+ */
+async function assertStoredSessionDestination(
+  session: CliSessionRecord,
+  env: EnvMap,
+): Promise<void> {
+  const requestedOrigin = new URL(await resolveCloudBaseUrl(env, session.cloudBaseUrl)).origin;
+  const storedOrigin = new URL(await resolveCloudBaseUrl({}, session.cloudBaseUrl)).origin;
+  if (requestedOrigin === storedOrigin) {
+    const { admitCredentialDestination } =
+      await import('@agent-device/host-kit/credential-admission');
+    admitCredentialDestination(session.cloudBaseUrl, env);
+    return;
+  }
+  throw new AppError(
+    'UNAUTHORIZED',
+    'The stored CLI session belongs to another cloud API origin.',
+    {
+      reason: CLI_SESSION_REASONS.loginOriginMismatch.reason,
+      hint: 'Run agent-device auth login with this AGENT_DEVICE_CLOUD_BASE_URL, or unset it.',
+    },
+  );
+}
+
+type CliSessionExchange = {
+  accessToken: string;
+  expiresAt?: string;
+  session: CliSessionRecord;
+  credentialSaved: boolean;
+};
+type CliSessionExchangeOptions = {
+  stateDir: string;
+  session: CliSessionRecord;
+  flags: CliFlags;
+  io?: AuthIo;
+  catalogCredentials?: Set<string>;
+  strict?: true;
+};
+
+/**
+ * Exchanges a session's stored credential for an access token and answers with the token and the
+ * session record the exchange leaves behind: the last one known saved, not one a failed write only
+ * changed in memory. When the cloud rotates the credential, the next exchange asks with the
+ * replacement even when storing it failed. The session file lock is held here, so the caller's write
+ * of the record it exchanges cannot be separated from this exchange. A strict exchange answers
+ * `null` unless it ends with a live access token and an unexpired session, checked with the same rule
+ * as the stored record: a rotation can carry a session expiry that is already past.
+ */
+async function exchangeCliSessionAccess(
+  options: CliSessionExchangeOptions & { strict?: undefined },
+): Promise<CliSessionExchange>;
+async function exchangeCliSessionAccess(
+  options: CliSessionExchangeOptions,
+): Promise<CliSessionExchange | null>;
+async function exchangeCliSessionAccess(
+  options: CliSessionExchangeOptions,
+): Promise<CliSessionExchange | null> {
+  const { flags, io, stateDir, catalogCredentials, strict } = options;
+  // `asked` follows cloud rotation. `saved` follows the file, which may be behind after a write fails.
+  const file = { holds: options.session as CliSessionRecord | null };
+  let asked = options.session;
+  let saved = options.session;
+  let received: { accessToken: string; expiresAt?: string } | undefined;
+  for (let exchange = 1; ; exchange += 1) {
+    catalogCredentials?.add(asked.refreshCredential);
+    let refreshed;
+    try {
+      refreshed = await refreshAgentToken({
+        session: asked,
+        flags,
+        io,
+        refuseRedirects: catalogCredentials !== undefined,
+      });
+    } catch (error) {
+      // A failed optional refresh keeps the earlier token unless its session was refused. A strict
+      // exchange has no optional refresh: the earlier token was expired, so the refusal stands.
+      if (!received || strict || refreshRejected(error, catalogCredentials !== undefined)) {
+        throw error;
+      }
+      return exchangeResult(received, asked, saved);
+    }
+    catalogCredentials?.add(refreshed.accessToken);
+    const rotation = readCredentialRotation(refreshed, asked.refreshCredential);
+    if (rotation) {
+      catalogCredentials?.add(rotation.refreshCredential);
+      ({ asked, saved } = storeRotatedCredential({
+        stateDir,
+        asked,
+        saved,
+        file,
+        rotation,
+        io,
+      }));
+    }
+    received = {
+      accessToken: refreshed.accessToken,
+      ...(hasToken(refreshed.expiresAt) ? { expiresAt: refreshed.expiresAt } : {}),
+    };
+    const tokenExpired = isExpired(refreshed.expiresAt, io?.now);
+    if (!tokenExpired || exchange >= MAX_CLI_SESSION_TOKEN_EXCHANGES) {
+      const notLive = strict && (tokenExpired || isExpired(asked.expiresAt, io?.now));
+      return notLive ? null : exchangeResult(received, asked, saved);
+    }
+  }
+}
+
+/** A rotation this command could not save leaves the file behind what the cloud now accepts. */
+function exchangeResult(
+  received: { accessToken: string; expiresAt?: string },
+  asked: CliSessionRecord,
+  saved: CliSessionRecord,
+): CliSessionExchange {
+  return { ...received, session: saved, credentialSaved: asked === saved };
+}
+
+/**
+ * Reads the credential rotation a refresh response asks for, or `null` when it carries none. A
+ * session expiry in the response is part of the rotation: a cloud whose session expiry slides with
+ * use tells the CLI so here. The response's own `expiresAt` is the access token's expiry, not this.
+ */
+function readCredentialRotation(
+  refreshed: { refreshCredential?: string; sessionExpiresAt?: string },
+  sentCredential: string,
+): { refreshCredential: string; expiresAt?: string } | null {
+  const refreshCredential = refreshed.refreshCredential;
+  if (!hasToken(refreshCredential) || refreshCredential === sentCredential) return null;
+  // A timestamp that cannot be read would make `isExpired` call the session expired, so one bad
+  // response would lock the CLI out of a working session. It is kept out of the record.
+  const readable = (value: string) => Number.isFinite(Date.parse(value));
+  return {
+    refreshCredential,
+    ...(hasToken(refreshed.sessionExpiresAt) && readable(refreshed.sessionExpiresAt)
+      ? { expiresAt: refreshed.sessionExpiresAt }
+      : {}),
+  };
+}
+
+/**
+ * Stores the credential that replaced the one this command asked with, and answers with the record
+ * the next exchange asks with, together with the last record known saved. Only a record this
+ * function wrote counts as saved: a rotation the disk refused is asked with again and never
+ * reported, so a command cannot print an expiry the file does not hold. The session file lock is held
+ * here, and the file is read again first: a change visible on that read (another command's store, a
+ * login, a logout) wins, the file is no longer this command's to write, and nothing is written. A
+ * failed write keeps the command's access token and warns, because the cloud refuses the old
+ * credential after its grace period.
+ */
+function storeRotatedCredential(options: {
+  stateDir: string;
+  asked: CliSessionRecord;
+  saved: CliSessionRecord;
+  file: { holds: CliSessionRecord | null };
+  rotation: { refreshCredential: string; expiresAt?: string };
+  io?: AuthIo;
+}): { asked: CliSessionRecord; saved: CliSessionRecord } {
+  const { asked, saved, file, rotation } = options;
+  const held = file.holds;
+  try {
+    const stored = readCliSession({ stateDir: options.stateDir });
+    if (
+      held &&
+      stored?.id === held.id &&
+      stored.cloudBaseUrl === held.cloudBaseUrl &&
+      stored.refreshCredential === held.refreshCredential
+    ) {
+      const replaced: CliSessionRecord = { ...stored, ...rotation };
+      writeCliSession({ stateDir: options.stateDir, session: replaced });
+      file.holds = replaced;
+      return { asked: replaced, saved: replaced };
+    }
+  } catch {
+    writeStderrBestEffort(
+      'Warning: the renewed CLI session could not be saved. ' +
+        'If the next command is not authenticated, run agent-device auth login.\n',
+      options.io?.stderr,
+    );
+    // The file is still the record this command read, and the save of the next rotation is compared
+    // to it, so a later save is tried again rather than skipped.
+    return { asked: { ...asked, ...rotation }, saved };
+  }
+  // A session this command did not write: keep asking with what the cloud last gave.
+  file.holds = null;
+  return { asked: { ...asked, ...rotation }, saved };
+}
+
+function refreshRejected(error: unknown, refuseRedirects: boolean): boolean {
+  if (isCliSessionRevoked(error)) return true;
+  return (
+    refuseRedirects &&
+    error instanceof AppError &&
+    error.details?.reason === 'cloud_auth_redirect_refused'
+  );
 }
 
 async function refreshAgentToken(options: {
   session: CliSessionRecord;
   flags: CliFlags;
-  env: EnvMap;
   io?: AuthIo;
-}): Promise<{ accessToken: string; expiresAt?: string }> {
-  const cloudBaseUrl = resolveCloudBaseUrl(options.env, options.session.cloudBaseUrl);
-  const response = await postJson<CliSessionRefreshResponse>({
-    baseUrl: cloudBaseUrl,
+  refuseRedirects: boolean;
+}): Promise<{
+  accessToken: string;
+  expiresAt?: string;
+  refreshCredential?: string;
+  sessionExpiresAt?: string;
+}> {
+  // The refresh goes to the URL stored with the session, never to an override.
+  const response = await postCloudAuthJson<CliSessionRefreshResponse>({
+    baseUrl: await resolveCloudBaseUrl({}, options.session.cloudBaseUrl),
     pathName: CLI_SESSION_REFRESH_PATH,
     body: {
       refreshCredential: options.session.refreshCredential,
+      // Rotation is idempotent while concurrent commands still hold the original credential.
+      acceptsRotatedRefreshCredential: true,
       tenant: options.flags.tenant,
       runId: options.flags.runId,
       daemonBaseUrl: options.flags.daemonBaseUrl,
       session: options.flags.session,
     },
     fetchImpl: options.io?.fetch,
+    refuseRedirects: options.refuseRedirects,
+    classifyRejectedBody: (parsed) => readCliSessionRevocation(parsed),
   });
+  // Revocation is answered before the tokens: a response that reports it is refused even when it
+  // also carries credentials. The refusal names only its own reason: `status` and `error` are
+  // response-supplied text and can echo a credential back into the command's output.
+  const revoked = readCliSessionRevocation(response);
+  if (revoked) throw revoked;
   if (hasToken(response.accessToken)) {
-    return { accessToken: response.accessToken, expiresAt: response.expiresAt };
-  }
-  if (response.status === 'revoked' || response.error === 'revoked') {
-    throw new AppError('UNAUTHORIZED', 'Stored cloud CLI session was revoked.', {
-      hint: 'Run agent-device auth login again, or set AGENT_DEVICE_DAEMON_AUTH_TOKEN.',
-      status: response.status,
-      error: response.error,
-    });
+    return {
+      accessToken: response.accessToken.trim(),
+      expiresAt: response.expiresAt,
+      ...(hasToken(response.refreshCredential)
+        ? { refreshCredential: response.refreshCredential }
+        : {}),
+      ...(hasToken(response.cliSession?.expiresAt)
+        ? { sessionExpiresAt: response.cliSession.expiresAt }
+        : {}),
+    };
   }
   throw new AppError('UNAUTHORIZED', 'Failed to refresh CLI session.', {
     hint: 'Run agent-device auth login again, or set AGENT_DEVICE_DAEMON_AUTH_TOKEN.',
-    status: response.status,
-    error: response.error,
+    reason: CLI_SESSION_REASONS.tokenless.reason,
   });
+}
+
+/**
+ * This CLI's refusal for a refresh response that reports the session revoked, or `undefined` for one
+ * that carries neither revocation marker. Only the exact `revoked` marker counts, so any other
+ * `status` or `error` stays whatever the generic HTTP handling makes of the response. The response's
+ * own text is never copied: a hostile value under those keys can echo a credential into output.
+ */
+function readCliSessionRevocation(parsed: unknown): AppError | undefined {
+  if (typeof parsed !== 'object' || parsed === null) return undefined;
+  const { status, error } = parsed as { status?: unknown; error?: unknown };
+  if (status !== 'revoked' && error !== 'revoked') return undefined;
+  return new AppError('UNAUTHORIZED', 'Stored cloud CLI session was revoked.', {
+    hint: 'Run agent-device auth login again, or set AGENT_DEVICE_DAEMON_AUTH_TOKEN.',
+    reason: CLI_SESSION_REASONS.revoked.reason,
+  });
+}
+
+/** Whether a failure is this module's refusal of a session the cloud will not refresh again. */
+function isCliSessionRevoked(error: unknown): boolean {
+  return error instanceof AppError && error.details?.reason === CLI_SESSION_REASONS.revoked.reason;
 }
 
 async function pollDeviceAuth(options: {
@@ -420,48 +779,29 @@ async function pollDeviceAuth(options: {
     (options.interval ?? DEFAULT_POLL_INTERVAL_MS / 1000) * 1000,
   );
   while (now() < deadline) {
-    const response = await postJson<DeviceAuthPollResponse>({
+    const response = await postCloudAuthJson<DeviceAuthPollResponse>({
       baseUrl: options.cloudBaseUrl,
       pathName: DEVICE_AUTH_POLL_PATH,
       body: { deviceCode: options.deviceCode },
       fetchImpl: options.fetchImpl,
     });
-    if (response.status === 'approved' || hasToken(response.accessToken)) return response;
-    if (response.status === 'slow_down' || response.error === 'slow_down') {
+    if (isDeviceAuthApproved(response)) {
+      return response;
+    }
+    const outcome = (response.error === '' ? undefined : response.error) ?? response.status;
+    if (outcome === 'slow_down') {
       intervalMs += MIN_POLL_INTERVAL_MS;
-    } else if (
-      response.status !== 'authorization_pending' &&
-      response.error !== 'authorization_pending'
-    ) {
-      throw new AppError('UNAUTHORIZED', 'Device authorization was not approved.', {
-        status: response.status,
-        error: response.error,
-      });
+    } else if (outcome !== 'authorization_pending') {
+      throw new AppError('UNAUTHORIZED', 'Device authorization was not approved.');
     }
     await sleep(intervalMs);
   }
   throw new AppError('TIMEOUT', 'Device authorization expired before approval.');
 }
 
-async function postJson<T>(options: {
-  baseUrl: string;
-  pathName: string;
-  body: Record<string, unknown>;
-  // di-seam-approved: same fetch-global seam as AuthIo.fetch above, threaded through this
-  // postJson helper as fetchImpl.
-  fetchImpl?: typeof fetch;
-}): Promise<T> {
-  const fetchImpl = options.fetchImpl ?? fetch;
-  const response = await fetchImpl(new URL(options.pathName, options.baseUrl), {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(options.body),
-    signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
-  });
-  return await readCloudJsonResponse<T>(response, {
-    invalidJsonMessage: `Cloud auth endpoint returned invalid JSON (${response.status}).`,
-    rejectedMessage: 'Cloud auth endpoint rejected the request.',
-  });
+function isDeviceAuthApproved({ status, error, accessToken }: DeviceAuthPollResponse): boolean {
+  if (status === 'approved') return error === undefined || error === null || error === '';
+  return status === undefined && error === undefined && hasToken(accessToken);
 }
 
 type UnusableDeviceAuthStartField =
@@ -502,7 +842,7 @@ function unusableDeviceAuthStartResponse(field: UnusableDeviceAuthStartField): A
   });
 }
 
-function detectAuthMode(
+export function detectAuthMode(
   env: EnvMap,
   io?: AuthIo,
 ): 'local-browser' | 'device-code' | 'non-interactive' {
@@ -527,8 +867,8 @@ function isRemoteShell(env: EnvMap): boolean {
   );
 }
 
-function buildNonInteractiveLoginError(command: string, env: EnvMap): AppError {
-  const cloudBaseUrl = resolveCloudBaseUrl(env);
+async function buildNonInteractiveLoginError(command: string, env: EnvMap): Promise<AppError> {
+  const cloudBaseUrl = await resolveCloudBaseUrl(env);
   return new AppError(
     'UNAUTHORIZED',
     `${command} cannot perform interactive login in CI or a non-interactive shell.`,
@@ -540,18 +880,13 @@ function buildNonInteractiveLoginError(command: string, env: EnvMap): AppError {
   );
 }
 
-function resolveCloudBaseUrl(env: EnvMap, fallback?: string): string {
-  const raw = env.AGENT_DEVICE_CLOUD_BASE_URL ?? fallback ?? DEFAULT_CLOUD_BASE_URL;
-  try {
-    return new URL(raw).toString().replace(/\/+$/, '');
-  } catch (error) {
-    throw new AppError(
-      'INVALID_ARGS',
-      'Invalid AGENT_DEVICE_CLOUD_BASE_URL.',
-      { cloudBaseUrl: raw },
-      error instanceof Error ? error : undefined,
-    );
-  }
+async function resolveCloudBaseUrl(env: EnvMap, fallback?: string): Promise<string> {
+  const { parseCloudUrl } = await import('./cloud-origin.ts');
+  const configured = env.AGENT_DEVICE_CLOUD_BASE_URL;
+  return parseCloudUrl(
+    configured ?? fallback ?? DEFAULT_CLOUD_BASE_URL,
+    configured === undefined ? undefined : 'AGENT_DEVICE_CLOUD_BASE_URL',
+  ).href.replace(/\/+$/, '');
 }
 
 function shouldUseCloudAuth(daemonBaseUrl: string, env: EnvMap): boolean {
@@ -563,6 +898,36 @@ function shouldUseCloudAuth(daemonBaseUrl: string, env: EnvMap): boolean {
   } catch {
     return false;
   }
+}
+
+async function presentVerificationUrl(
+  start: DeviceAuthStartResponse,
+  openLocally: boolean,
+  io: AuthIo | undefined,
+): Promise<void> {
+  if (!openLocally) {
+    const printableUrl = appendUserCode(start.verificationUri, start.userCode);
+    writeStderr(
+      io,
+      `Open this URL on your machine:\n${printableUrl}\n\nWaiting for approval for 10 minutes...\n`,
+    );
+    return;
+  }
+  const verificationUrl = hasToken(start.verificationUriComplete)
+    ? start.verificationUriComplete
+    : start.verificationUri;
+  writeStderr(io, `Opening ${verificationUrl}\n${describeUserCode(start.userCode)}`);
+  await openBrowser(verificationUrl, io);
+}
+
+/**
+ * The line that lets the user compare the code in the browser with the terminal. A code with
+ * characters outside letters, digits and dashes is not printed.
+ */
+function describeUserCode(userCode: string): string {
+  return /^[A-Za-z0-9-]{4,32}$/.test(userCode)
+    ? `Confirm that the browser shows this code: ${userCode}\n`
+    : '';
 }
 
 function appendUserCode(verificationUri: string, userCode: string): string {

@@ -8,8 +8,8 @@ import type {
 import {
   assertNoRemovedSwipeInput,
   swipePayloadFromPositionals,
-} from '@agent-device/contracts/gesture-normalization';
-import { AppError } from '@agent-device/kernel/errors';
+} from '@agent-device/gestures/gesture-normalization';
+import { AppError, type ReasonTable } from '@agent-device/kernel/errors';
 import { PUBLIC_COMMANDS } from '@agent-device/command-registry/catalog';
 import {
   readFillTargetFromPositionals,
@@ -32,14 +32,17 @@ import {
   selectorSnapshotInputFromFlags,
 } from '../cli-grammar/common.ts';
 import type { CliReader, DaemonWriter } from '../cli-grammar/types.ts';
-import type { ScrollInputDirection } from '@agent-device/contracts/scroll-gesture';
+import {
+  SCROLL_INPUT_DIRECTIONS,
+  type ScrollInputDirection,
+} from '@agent-device/contracts/scroll-gesture';
 
 export const interactionCliReaders = {
   click: (positionals, flags) => ({
     ...commonInputFromFlags(flags),
     ...selectorSnapshotInputFromFlags(flags),
     ...repeatedInputFromFlags(flags),
-    ...readInteractionTargetFromPositionals(positionals),
+    ...readInteractionTargetFromPositionals(positionals, { allowBareText: true }),
     button: flags.clickButton,
     verify: flags.verify,
   }),
@@ -47,7 +50,7 @@ export const interactionCliReaders = {
     ...commonInputFromFlags(flags),
     ...selectorSnapshotInputFromFlags(flags),
     ...repeatedInputFromFlags(flags),
-    ...readInteractionTargetFromPositionals(positionals),
+    ...readInteractionTargetFromPositionals(positionals, { allowBareText: true }),
     verify: flags.verify,
   }),
   longpress: (positionals, flags) => {
@@ -158,6 +161,14 @@ export const interactionDaemonWriters = {
   ]),
 } satisfies Record<string, DaemonWriter>;
 
+/** What `fill --text-stdin` refuses in the caller's arguments before it reads anything. */
+const FILL_TEXT_STDIN_REFUSAL_REASONS = {
+  // The stdin text mode's positional list does not decode to exactly one target.
+  stdinTargetInvalid: { reason: 'fill_text_stdin_target_invalid' },
+  // The stdin text mode was also given a text argument, so the two sources disagree.
+  textSourceConflict: { reason: 'fill_text_source_conflict' },
+} as const satisfies ReasonTable<'fill'>;
+
 /**
  * Reads only the target for `fill --text-stdin`. A stray positional may be the secret itself
  * (`fill --text-stdin "$PASSWORD"`), so neither a parse failure nor the conflict echoes any of them.
@@ -171,7 +182,7 @@ function readStdinFillTarget(
   } catch (error) {
     if (!(error instanceof AppError)) throw error;
     throw new AppError('INVALID_ARGS', 'fill --text-stdin could not read the target.', {
-      reason: 'fill_text_stdin_target_invalid',
+      reason: FILL_TEXT_STDIN_REFUSAL_REASONS.stdinTargetInvalid.reason,
       hint: 'Pass only the target: an @ref, a quoted selector, or x y coordinates. The text itself goes to stdin.',
     });
   }
@@ -180,7 +191,7 @@ function readStdinFillTarget(
       'INVALID_ARGS',
       'fill --text-stdin reads the text from stdin, so it cannot also take a text argument.',
       {
-        reason: 'fill_text_source_conflict',
+        reason: FILL_TEXT_STDIN_REFUSAL_REASONS.textSourceConflict.reason,
         hint: 'Pass only the target, for example: printf %s "$PASSWORD" | agent-device fill @e3 --text-stdin. Quote a multi-word selector so no part of it is read as text.',
       },
     );
@@ -191,7 +202,7 @@ function readStdinFillTarget(
 function readLongPressTargetFromPositionals(positionals: string[]): LongPressOptions {
   const targetPositionals = readLongPressTargetPositionals(positionals);
   return {
-    ...readInteractionTargetFromPositionals(targetPositionals.target),
+    ...readInteractionTargetFromPositionals(targetPositionals.target, { allowBareText: true }),
     ...(targetPositionals.durationMs !== undefined
       ? { durationMs: targetPositionals.durationMs }
       : {}),
@@ -211,21 +222,14 @@ function fillPositionals(input: FillOptions): string[] {
 }
 
 function readScrollDirection(value: string | undefined): ScrollInputDirection {
-  if (
-    value === 'up' ||
-    value === 'down' ||
-    value === 'left' ||
-    value === 'right' ||
-    value === 'top' ||
-    value === 'bottom'
-  ) {
-    return value;
+  if ((SCROLL_INPUT_DIRECTIONS as readonly string[]).includes(value ?? '')) {
+    return value as ScrollInputDirection;
   }
   // #1366: agents recovering from an off-screen target often mis-shape this as
   // `scroll @ref down` or `scroll down @ref`. scroll takes no target — name the
   // grammar so the retry lands instead of cycling through arg orders.
   throw new AppError('INVALID_ARGS', `Unknown direction: ${String(value)}`, {
-    hint: 'scroll takes a direction first, then an optional amount: scroll <up|down|left|right|top|bottom> [amount]. It takes no @ref or selector — scroll the whole viewport, then retry the target with a selector.',
+    hint: 'scroll takes a direction first, then an optional amount: scroll <up|down|left|right|top|bottom|refresh> [amount]. It takes no @ref or selector — scroll the whole viewport, then retry the target with a selector.',
   });
 }
 

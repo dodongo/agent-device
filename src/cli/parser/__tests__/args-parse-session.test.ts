@@ -19,6 +19,16 @@ test('parseArgs recognizes command-specific flag combinations', async () => {
       },
     },
     {
+      label: 'connect adc --platform android --target tv',
+      argv: ['connect', 'adc', '--platform', 'android', '--target', 'tv'],
+      strictFlags: true,
+      assertParsed: (parsed) => {
+        assert.equal(parsed.command, 'connect');
+        assert.equal(parsed.flags.platform, 'android');
+        assert.equal(parsed.flags.target, 'tv');
+      },
+    },
+    {
       label: 'open --platform ios --target tv',
       argv: ['open', 'Settings', '--platform', 'ios', '--target', 'tv'],
       strictFlags: true,
@@ -472,23 +482,6 @@ test('parseArgs accepts open --launch-args with double-dash-prefixed values', ()
   assert.deepEqual(parsed.flags.launchArgs, ['--es', 'EXTRA_CONFIG', '{"mode":"debug"}']);
 });
 
-test('parseArgs accepts install-from-source GitHub Actions artifact flag', () => {
-  const parsed = parseArgs(
-    [
-      'install-from-source',
-      '--github-actions-artifact',
-      'thymikee/RNCLI83:6635342232',
-      '--platform',
-      'android',
-    ],
-    { strictFlags: true },
-  );
-  assert.equal(parsed.command, 'install-from-source');
-  assert.deepEqual(parsed.positionals, []);
-  assert.equal(parsed.flags.githubActionsArtifact, 'thymikee/RNCLI83:6635342232');
-  assert.equal(parsed.flags.platform, 'android');
-});
-
 test('parseArgs accepts metro prepare arguments', () => {
   const parsed = parseArgs(
     [
@@ -753,7 +746,7 @@ test('parseArgs rejects an orientation the provider cannot start a session in', 
       parseArgs(['connect', 'browserstack', '--provider-device-orientation', 'landscape-left'], {
         strictFlags: true,
       }),
-    /Invalid provider-device-orientation: landscape-left/,
+    /Invalid provider-device-orientation\. Expected one of: portrait, landscape\./,
   );
 });
 
@@ -786,17 +779,22 @@ test('parseArgs recognizes connect aws-device-farm provider flags', () => {
   assert.equal(parsed.flags.awsInteractionMode, 'INTERACTIVE');
 });
 
-test('parseArgs accepts auth management subcommands', () => {
+test('parseArgs accepts auth management subcommands and rejects --remote-config', () => {
   const status = parseArgs(['auth', 'status'], { strictFlags: true });
   assert.equal(status.command, 'auth');
   assert.deepEqual(status.positionals, ['status']);
 
-  const login = parseArgs(['auth', 'login', '--remote-config', './remote.json'], {
+  const login = parseArgs(['auth', 'login', '--state-dir', './tmp-state'], {
     strictFlags: true,
   });
   assert.equal(login.command, 'auth');
   assert.deepEqual(login.positionals, ['login']);
-  assert.equal(login.flags.remoteConfig, './remote.json');
+  assert.equal(login.flags.stateDir, './tmp-state');
+
+  assert.throws(
+    () => parseArgs(['auth', 'login', '--remote-config', './remote.json'], { strictFlags: true }),
+    /Flag --remote-config is not supported for command auth\./,
+  );
 });
 
 test('parseArgs accepts proxy command flags', () => {
@@ -841,11 +839,11 @@ test('parseArgs recognizes session lock policy flag', () => {
 test('parseArgs rejects removed session lock aliases with a pointer to --session-lock', () => {
   assert.throws(
     () => parseArgs(['snapshot', '--session-locked'], { strictFlags: true }),
-    /Unknown flag: --session-locked\. Use --session-lock reject\|strip instead\./,
+    /Unknown flag\. Use --session-lock reject\|strip instead\./,
   );
   assert.throws(
     () => parseArgs(['snapshot', '--session-lock-conflicts', 'strip'], { strictFlags: true }),
-    /Unknown flag: --session-lock-conflicts\. Use --session-lock reject\|strip instead\./,
+    /Unknown flag\. Use --session-lock reject\|strip instead\./,
   );
 });
 
@@ -864,7 +862,7 @@ test('batch requires exactly one step source', () => {
   assert.equal(inline.flags.steps, '[]');
   assert.throws(
     () => parseArgs(['batch', '--steps', '[]', '--on-error', 'continue'], { strictFlags: true }),
-    /Invalid on-error: continue/,
+    /Invalid on-error\. Expected one of: stop\./,
   );
 });
 
@@ -925,7 +923,7 @@ test('apps defaults to user-installed filter and allows overrides', () => {
 
   assert.throws(
     () => parseArgs(['apps', '--user-installed'], { strictFlags: true }),
-    /Unknown flag: --user-installed/,
+    /Unknown flag\./,
   );
 });
 
@@ -975,4 +973,14 @@ test('relaunch passes non-command args through to open validation untouched', ()
   assert.equal(parsed.command, 'open');
   assert.deepEqual(parsed.positionals, ['rne://url']);
   assert.equal(parsed.flags.relaunch, true);
+});
+
+test('parseArgs reads --max-usd as text for connect cloud only', () => {
+  const parsed = parseArgs(['connect', 'cloud', '--platform', 'android', '--max-usd', '0.50'], {
+    strictFlags: true,
+  });
+  assert.equal(parsed.flags.maxUsd, '0.50');
+  assert.throws(() => parseArgs(['snapshot', '--max-usd', '0.50'], { strictFlags: true }), {
+    code: 'INVALID_ARGS',
+  });
 });

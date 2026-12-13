@@ -5,7 +5,8 @@ import {
   isRequestCanceledDetails,
   isRequestCanceledError,
   isRequestDeadlineDetails,
-  REQUEST_DEADLINE_REASON,
+  TIMEOUT_REASONS,
+  type ReasonTable,
 } from '@agent-device/kernel/errors';
 import type { DaemonResponse } from '@agent-device/kernel/contracts';
 import { runtimeSlot } from '../runtime-slots.ts';
@@ -25,7 +26,7 @@ type RequestAbortController = AbortController & {
   /**
    * The daemon's own result deadline, which the transport that admitted the request set ahead of
    * the client's: the end of the client envelope less the daemon's result margin. An attempt
-   * registered under a parent inherits the parent's, because it runs inside the parent's envelope.
+   * runs inside its parent's envelope and may have an earlier deadline from its scheduler.
    */
   resultDeadlineMs?: number;
   /**
@@ -78,6 +79,12 @@ export function resolveRequestTrackingId(
 const COLLECTION_HIGH_WATERMARK = 50_000;
 const COLLECTION_EVICT_COUNT = 10_000;
 
+/** The refusals the request-cancellation registry answers with. */
+const REQUEST_ABORT_REASONS = {
+  // A request arrived with an id another request is still in flight under.
+  duplicateRequestId: { reason: 'duplicate_request_id' },
+} as const satisfies ReasonTable<'request cancellation'>;
+
 function evictOldestSetEntries<V>(set: Set<V>): void {
   if (set.size <= COLLECTION_HIGH_WATERMARK) return;
   let removed = 0;
@@ -97,15 +104,16 @@ export function registerRequestAbort(
   if (requestAbortControllers().has(requestId)) {
     throw new AppError('INVALID_ARGS', `Request ID is already in flight: ${requestId}`, {
       requestId,
-      reason: 'duplicate_request_id',
+      reason: REQUEST_ABORT_REASONS.duplicateRequestId.reason,
     });
   }
   const controller: RequestAbortController = new AbortController();
   const parent = parentRequestId ? requestAbortControllers().get(parentRequestId) : undefined;
   controller.parent = parent;
-  controller.resultDeadlineMs = parentRequestId
-    ? parent?.resultDeadlineMs
-    : admission?.resultDeadlineMs;
+  controller.resultDeadlineMs = earlierDeadline(
+    parent?.resultDeadlineMs,
+    admission?.resultDeadlineMs,
+  );
   controller.readOnly = parentRequestId ? parent?.readOnly : admission?.readOnly;
   requestAbortControllers().set(requestId, controller);
   if (canceledRequestIds().has(requestId)) {
@@ -210,18 +218,25 @@ function enforceExecutionDeadline(controller: RequestAbortController): void {
   inheritRequestCancellation(controller);
 }
 
-/** The daemon's result deadline the admitting transport set for the request, if it set one. */
+/** The result deadline from transport admission or a bounded replay-test attempt. */
 export function getRequestResultDeadlineMs(requestId: string | undefined): number | undefined {
   return requestId ? requestAbortControllers().get(requestId)?.resultDeadlineMs : undefined;
 }
 
 /** The earlier of the request's execution and result deadlines, if it runs under either. */
 export function getRequestDeadlineMs(requestId: string | undefined): number | undefined {
-  const deadlines = [
+  return earlierDeadline(
     getRequestExecutionDeadlineMs(requestId),
     getRequestResultDeadlineMs(requestId),
-  ].filter((deadlineMs) => deadlineMs !== undefined);
-  return deadlines.length > 0 ? Math.min(...deadlines) : undefined;
+  );
+}
+
+function earlierDeadline(
+  first: number | undefined,
+  second: number | undefined,
+): number | undefined {
+  if (first === undefined) return second;
+  return second === undefined ? first : Math.min(first, second);
 }
 
 /**
@@ -272,7 +287,7 @@ function projectDeadlineResponse(result: DaemonResponse, timeoutMs: number): Dae
         ...(typeof priorReason === 'string' && !isRequestDeadlineDetails(result.error.details)
           ? { causeReason: priorReason }
           : {}),
-        reason: REQUEST_DEADLINE_REASON,
+        reason: TIMEOUT_REASONS.daemonDeadline.reason,
         timeoutMs,
       },
     },

@@ -65,11 +65,18 @@
 //     ratchet, and production code may not import those exports or test-kit (R83).
 //   - Over UNIT TESTS: each `*.test.ts` under `src/` and `packages/*/src/` is named for a module
 //     beside it; the unmatched set is a merge-base ratchet (R84).
+//   - Over PRODUCTION SOURCES: a reason literal PUBLISHED on the wire (the `reason` property inside
+//     a `new AppError(...)` construction, its subclass's construction, or a subclass's own
+//     `super(...)`) may not name a value the file did not publish at the merge-base; typed internal
+//     `reason` properties are not wire vocabulary and are not measured (R89).
+//   - Over PRODUCTION SOURCES: `Promise.race(` occurrences per package (workspace package or root
+//     `src`) may only shrink against the merge-base (R88) — deadline races go through host-kit's
+//     `settleWithin`, which clears its own timer on every settle path.
 //   - Over CONTRACTS PRODUCTION SOURCE: contracts owns vocabulary only — host, process, and timer
 //     mechanics belong in capture-kit or an adapter (R18).
-// R6, R9, and the R10 R7 counts are ratchets with no written-down reference: each is the same
-// measurement taken over the merge-base with origin/main (`ratchet-reference.ts`), so growth
-// fails, a shrink needs no edit, and no change can bank headroom.
+// R6, R9, the R10 R7 counts, and the R88 race counts are ratchets with no written-down reference:
+// each is the same measurement taken over the merge-base with origin/main (`ratchet-reference.ts`),
+// so growth fails, a shrink needs no edit, and no change can bank headroom.
 // `(root)` holds the executables and ranks above the spine. The retired `src/utils` zone is
 // deliberately outside the spine and is rejected separately by R14; extracted workspace package
 // zones are classified separately and held behind R11 instead of the src folder spine.
@@ -97,6 +104,7 @@ import {
   type ResolvedImportEdge,
 } from './model.ts';
 import { checkTypeInversions } from './type-inversion-ratchet.ts';
+import { checkPromiseRaceCounts } from './promise-race-ratchet.ts';
 import { checkZoneValueDag } from './zone-value-dag.ts';
 import {
   measureRatchets,
@@ -147,6 +155,10 @@ import {
 } from './package-export-surface.ts';
 import { checkPackageEntrySurfaces } from './package-entry-surface.ts';
 import { checkTestColocation, testColocationSummary } from './test-colocation.ts';
+import {
+  checkUntypedReasonLiterals,
+  type UntypedReasonLiterals,
+} from './untyped-reason-ratchet.ts';
 import { uniqueExportedTypeNamesViolations } from './unique-exported-type-names.ts';
 import { checkDaemonLayers, DAEMON_ROOT } from './daemon-layers.ts';
 import { checkSessionAuthorityOverlay, handlerOwnedOverlay } from './session-authority-overlay.ts';
@@ -275,8 +287,8 @@ function checkRecordRuntimeOwnership(sources: ReadonlyMap<string, string>): Laye
  *   (#3280). An `import()` target never joins the importer's eager closure, so a lazy edge cannot
  *   cost what a value back-edge costs, and the code places lazy seams exactly where a module
  *   defers one ranked above it or one that depends back on it: `cli/process-entry.ts` loads
- *   `cli.ts`, the MCP tools load the typed client, the daemon's provider registry loads the
- *   Limrun runtime from `src/sdk/`, and the platform runtime loads its operation host
+ *   `cli.ts`, the MCP tools load the typed client, the provider plugin policy loads the host
+ *   capabilities a plugin's `setup` receives, and the platform runtime loads its operation host
  *   (`loadHost`), which reads daemon session artifacts. Ranking them would reject that pattern
  *   rather than a mistake; what a lazy edge may load is owned by R13's laziness policy and the
  *   eager-closure budgets.
@@ -424,6 +436,11 @@ function checkSessionStateOwnership(sources: ReadonlyMap<string, string>): Layer
   return violations;
 }
 
+/** The total number of wire-published `reason` literal sites a measurement holds. */
+function untypedReasonSiteCount(measurement: UntypedReasonLiterals): number {
+  return Object.values(measurement).reduce((sum, sites) => sum + sites.length, 0);
+}
+
 function report(
   files: readonly string[],
   violations: readonly LayeringViolation[],
@@ -438,6 +455,10 @@ function report(
     const measuredOverlay = handlerOwnedOverlay(ratchets.sessionAuthority);
     const handlerOwnedShapeFiles = measuredOverlay.shapeFiles.length;
     const handlerOwnedAuthorityFiles = measuredOverlay.authorityFiles.length;
+    const remainingRaces = Object.values(ratchets.promiseRaces).reduce(
+      (sum, count) => sum + count,
+      0,
+    );
     process.stdout.write(
       `Layering guard: OK — ${files.length} source files satisfy R2 and contain no ` +
         `value-import cycles (both checked globally); the ranked target spine contains no ` +
@@ -458,13 +479,19 @@ function report(
         `static or dynamic edges (R82); process globals stay at declared entries and ` +
         `command-host reads stay at command-execution/spawn boundaries (R86); ` +
         `${packageExportSurfaceSummary(ratchets.testOnlyExports, reference.testOnlyExports)}; ` +
-        `${testColocationSummary(ratchets.unmatchedTests, reference.unmatchedTests)}; and ` +
+        `${testColocationSummary(ratchets.unmatchedTests, reference.unmatchedTests)}; ` +
+        `\`Promise.race(\` counts per package hold at or under the merge-base ` +
+        `${reference.ref.slice(0, 10)} (R88, ${remainingRaces} remaining); and ` +
         `the handler-owned SessionState/SessionStore ` +
         `authority overlay holds at or under the merge-base (R75, ` +
         `${handlerOwnedShapeFiles} shape / ${handlerOwnedAuthorityFiles} authority files); and ` +
         `every production daemon file lives under a layer folder with no upward static edges ` +
         `across core < resources < execution < sessions < server (R81; dynamic cross-layer edges ` +
-        `are reported above when present).\n`,
+        `are reported above when present); and every wire-published reason literal names a value ` +
+        `its file published at the merge-base (${untypedReasonSiteCount(ratchets.untypedReasonLiterals)} sites in ` +
+        `${Object.keys(ratchets.untypedReasonLiterals).length} file(s) against ` +
+        `${untypedReasonSiteCount(reference.untypedReasonLiterals)} in ` +
+        `${Object.keys(reference.untypedReasonLiterals).length}).\n`,
     );
     return 0;
   }
@@ -551,6 +578,8 @@ export const LAYERING_RULE_IDS = [
   'plugin-framework-independence',
   'test-colocation',
   'unique-exported-type-names',
+  'untyped-reason-literals',
+  'promise-race-ratchet',
 ] as const;
 
 export type LayeringRuleId = (typeof LAYERING_RULE_IDS)[number];
@@ -648,6 +677,13 @@ export const LAYERING_RULES: Readonly<Record<LayeringRuleId, LayeringRule>> = {
       [...context.sources].map(([path, source]) => ({ path, source })),
       workspaceSpecifierTargets(repoRoot),
     ),
+  'untyped-reason-literals': (context) =>
+    checkUntypedReasonLiterals(
+      context.ratchets.untypedReasonLiterals,
+      context.reference.untypedReasonLiterals,
+    ),
+  'promise-race-ratchet': (context) =>
+    checkPromiseRaceCounts(context.sources, context.reference.promiseRaces),
 };
 
 export function main(): number {

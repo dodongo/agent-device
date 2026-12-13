@@ -1,7 +1,4 @@
-import {
-  type RuntimeHintValues,
-  hasRuntimeTransportHintValues,
-} from '@agent-device/contracts/application-lifecycle-runtime';
+import type { RuntimeHintsApplicationInput } from '@agent-device/contracts/application-lifecycle-runtime';
 import {
   finalizeApplicationCloseRuntimeUse,
   finalizeApplicationCloseWithRuntimeHintClearUse,
@@ -17,6 +14,7 @@ import type { PlatformRequestScope } from '@agent-device/contracts/platform-runt
 import type { PlatformRuntimeOperations } from '@agent-device/contracts/platform-runtime-operations';
 import { AppError, errorMessage } from '@agent-device/kernel/errors';
 import type { SessionState } from '../core/session-state.ts';
+import { requiresRuntimeHintsClear } from '../sessions/session-runtime.ts';
 import type {
   BindDeviceRuntime,
   InspectDeviceRuntimeFacts,
@@ -27,21 +25,18 @@ type SessionFinalization = Readonly<{
   bind: BindDeviceRuntime;
   session: SessionState;
   stateDir: string;
-  runtimeHints: RuntimeHintValues;
+  runtimeHints: RuntimeHintsApplicationInput;
+  onRuntimeHintsCleared?: () => void;
   daemonShutdown?: boolean;
 }>;
 
-/**
- * Both finalization entry points admit the same facts and run the same effects; they differ only
- * in how the selected owner is bound and disposed, which each entry point supplies as `bind`.
- */
 async function finalizeSessionApplicationLifecycle(params: SessionFinalization): Promise<void> {
   const { inspectFacts, bind, session, stateDir, runtimeHints } = params;
   const input = {
     ...finalizationInput(session, stateDir),
     ...(params.daemonShutdown ? { daemonShutdown: true } : {}),
   };
-  if (!requiresRuntimeHintCleanup(session, runtimeHints)) {
+  if (!requiresRuntimeHintsClear(runtimeHints)) {
     const use = finalizeApplicationCloseRuntimeUse;
     assertLifecycleFacts(await inspectFacts(session.device), use.required, session);
     await (await bind(session.device, use)).operations.finalizeApplicationClose(input);
@@ -51,20 +46,8 @@ async function finalizeSessionApplicationLifecycle(params: SessionFinalization):
   assertLifecycleFacts(await inspectFacts(session.device), use.required, session);
   const runtime = await bind(session.device, use);
   await runtime.operations.finalizeApplicationClose(input);
-  await runtime.operations.clearRuntimeHints({
-    appId: session.appBundleId,
-    values: runtimeHints,
-  });
-}
-
-export async function finalizeBoundSessionApplicationLifecycle(params: {
-  inspectFacts: InspectDeviceRuntimeFacts;
-  bindDevice: BindDeviceRuntime;
-  session: SessionState;
-  stateDir: string;
-  runtimeHints: RuntimeHintValues;
-}): Promise<void> {
-  await finalizeSessionApplicationLifecycle({ ...params, bind: params.bindDevice });
+  await runtime.operations.clearRuntimeHints(runtimeHints);
+  params.onRuntimeHintsCleared?.();
 }
 
 /**
@@ -83,7 +66,9 @@ export async function finalizeDaemonSessionApplicationLifecycle(params: {
   scope: PlatformRequestScope;
   session: SessionState;
   stateDir: string;
-  runtimeHints: RuntimeHintValues;
+  /** The stored hints to clear and the app they are bound to, else the session's app. */
+  runtimeHints: RuntimeHintsApplicationInput;
+  onRuntimeHintsCleared?: () => void;
   daemonLeaving?: boolean;
 }): Promise<void> {
   const { gateway, scope, session, stateDir, runtimeHints } = params;
@@ -99,6 +84,7 @@ export async function finalizeDaemonSessionApplicationLifecycle(params: {
       session,
       stateDir,
       runtimeHints,
+      onRuntimeHintsCleared: params.onRuntimeHintsCleared,
       ...(params.daemonLeaving === false ? {} : { daemonShutdown: true }),
     });
   } catch (operationError) {
@@ -147,11 +133,4 @@ function finalizationInput(session: SessionState, stateDir: string) {
     retainRunner: false,
     stateDir,
   };
-}
-
-function requiresRuntimeHintCleanup(
-  session: SessionState,
-  runtimeHints: RuntimeHintValues,
-): boolean {
-  return session.appBundleId !== undefined && hasRuntimeTransportHintValues(runtimeHints);
 }

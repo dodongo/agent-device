@@ -1,5 +1,5 @@
 import { appleSessionObservation } from './platform-runtime-apple-resources.ts';
-import { deviceBootObservation } from './platform-runtime-device-boot.ts';
+import { deviceBootObservation, launchedDeviceProcess } from './platform-runtime-device-boot.ts';
 import { ensureLocalPlatformDeviceReady } from './platform-runtime-device-ready.ts';
 import {
   resolveRequestedOpenSurface,
@@ -7,6 +7,7 @@ import {
   validateOpenRelaunchTarget,
 } from './platform-runtime-open-target.ts';
 import type { DaemonPlatformServices } from '@agent-device/daemon';
+import { loadAndroidMechanics } from './platform-runtime-android-mechanics.ts';
 
 /**
  * Root composition of the daemon's platform-services port (ADR 0019 section 11). Each member is
@@ -18,6 +19,11 @@ export function createDaemonPlatformServices(): DaemonPlatformServices {
   return Object.freeze({
     appleSessionObservation,
     deviceBootObservation,
+    observeLocalAndroidAdbSerials: async (signal) => {
+      const { observeAndroidAdbDevices } = await loadAndroidMechanics();
+      return (await observeAndroidAdbDevices(signal))?.map(({ serial }) => serial);
+    },
+    launchedDeviceProcess,
     ensureLocalDeviceReady: ensureLocalPlatformDeviceReady,
     resolveRequestedOpenSurface,
     validateOpenRelaunchTarget,

@@ -8,8 +8,8 @@ Completed process history is in git history.
 
 ## Rules at a glance
 
-- Normalize public gesture input once in `packages/contracts/src/gesture-normalization.ts`.
-- Plan canonical intent in `packages/contracts/src/gesture-plan.ts`. Keep contact topology separate from motion.
+- Normalize public gesture input once in `packages/gestures/src/gesture-normalization.ts`.
+- Plan canonical intent in `packages/gestures/src/gesture-plan.ts`. Keep contact topology separate from motion.
 - Reject removed deprecated arguments with actionable `INVALID_ARGS` messages. Do not silently reinterpret them.
 - Carry Maestro's `endpoint-hold` profile only on the private daemon wire. A genuine public `pan` uses `timed-pan`.
 - Every injected sample must fit the freshly resolved active-app interaction viewport.
@@ -17,6 +17,7 @@ Completed process history is in git history.
   The planner does not clamp points, cache the viewport, or distort the requested components.
 - Android touch execution never falls back to `adb input swipe`.
 - On Android, gestures do not stop or restart the snapshot session.
+- If `--settle` is set, wait for a quiet tree after the final repetition succeeds. Keep the completed action result if observation fails.
 - Keep the positional `.ad` codec. One `PUBLIC_GESTURE_SYNTAX` table defines argument arity for the CLI argv parse and the `.ad` line parse.
 - For repeated coordinate swipes, the combined planned gesture and pause schedule must fit within 60 seconds.
 - `gesture tap` holds 2 to 5 stationary contacts; the motion intents keep exactly two (amended 2026-10).
@@ -47,7 +48,7 @@ Its Android physical movement still lowers to the Android planned-touch executor
 
 ## Decision
 
-Public gesture inputs normalize once in `packages/contracts/src/gesture-normalization.ts`.
+Public gesture inputs normalize once in `packages/gestures/src/gesture-normalization.ts`.
 This is the explicit public compatibility boundary.
 Canonical semantic intent is produced before the input enters the runtime.
 These removed deprecated arguments are rejected with actionable `INVALID_ARGS` messages, not silently reinterpreted:
@@ -60,7 +61,7 @@ The private daemon wire remains free to carry compatibility-only hints that do n
 Maestro timed swipes use `internal.gestureExecutionProfile: 'endpoint-hold'` and still route through the canonical `pan` input.
 This preserves the iOS fast-swipe-then-hold behavior.
 
-The runtime plans canonical intent in `packages/contracts/src/gesture-plan.ts`.
+The runtime plans canonical intent in `packages/gestures/src/gesture-plan.ts`.
 Contact topology is separate from motion:
 
 - One contact: pan, fling, or target-authored drag with a complete pointer trajectory and an explicit execution profile.
@@ -270,6 +271,12 @@ ADR 0011's coordinate path remains unchanged.
 Coordinate-authored gestures do not resolve selectors or refs and therefore cannot claim element-targeting guarantees.
 Before it enters the coordinate gesture executor, target-authored drag explicitly runs the shared selector/ref resolution preflight.
 Its endpoint resolution and recording contracts are tested at that composition seam.
+
+### Settle after gesture execution
+
+With `--settle`, take the comparison baseline from the last observed session tree before dispatch. Start the quiet wait after the final successful repetition and record the gesture before the wait. Reuse the gesture's admitted capture binding under [ADR 0019](0019-request-bound-platform-runtime.md).
+
+If observation returns an inconclusive verdict, include it with the completed action result. If observation throws, return the completed action result without a settle field. Issue refs only from a committed settle diff under [ADR 0014](0014-session-ref-frame-lifetime.md).
 
 ## Consequences
 

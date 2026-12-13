@@ -2,9 +2,13 @@ import type {
   CloudArtifactsQuery,
   CloudArtifactsResult,
 } from '@agent-device/contracts/observability';
-import type { DeviceLease, LeaseLifecycleContext } from '@agent-device/contracts/device';
+import type {
+  DeviceLease,
+  LeaseLifecycleContext,
+  ProviderLeaseRelease,
+} from '@agent-device/contracts/device';
 import { deviceFieldsFromPublicPlatform, type DeviceInfo } from '@agent-device/kernel/device';
-import { AppError, errorMessage } from '@agent-device/kernel/errors';
+import { AppError, errorMessage, type ReasonTable } from '@agent-device/kernel/errors';
 import { unavailableCloudArtifactsResult } from './artifact-results.ts';
 import {
   createCloudWebDriverCapabilities,
@@ -22,6 +26,20 @@ import type {
   CloudWebDriverRuntimeOptions,
 } from './runtime.ts';
 import type { Interactor } from '@agent-device/contracts/interactor-types';
+
+/** Why a provider WebDriver session could not be allocated or cleaned up. */
+const WEBDRIVER_SESSION_REASONS = {
+  // The provider did not create the WebDriver session within the session-creation budget.
+  sessionCreateTimeout: { reason: 'provider_session_create_timeout' },
+  // Releasing the lease interrupted the allocation; `details.cleanup` reports how cleanup ended.
+  sessionReleasedDuringAllocation: { reason: 'provider_session_released_during_allocation' },
+  // The WebDriver runtime could not finish the allocation: shutdown was in progress or done.
+  sessionShutdownDuringAllocation: { reason: 'provider_session_shutdown_during_allocation' },
+  // The lease is still releasing its previous session, so a new allocation gets no session.
+  sessionReleaseInProgress: { reason: 'provider_session_release_in_progress' },
+  // Shutdown could not confirm that all WebDriver sessions and provider resources were cleaned up.
+  sessionCleanupIncomplete: { reason: 'provider_session_cleanup_incomplete' },
+} as const satisfies ReasonTable<'webdriver provider'>;
 
 export type WebDriverProviderSession = Readonly<{
   lease: DeviceLease;
@@ -64,6 +82,7 @@ type WebDriverLeaseEntry = {
   session: WebDriverProviderSession | undefined;
   /** Which route took this lease from its allocation, and the one disposal that owns its session. */
   taken: WebDriverLeaseTake | undefined;
+  createReleaseUnknown?: true;
 };
 
 /**
@@ -177,26 +196,24 @@ export class WebDriverSessionManager {
     return this.allocationResult(session);
   }
 
-  async release(lease: DeviceLease): Promise<LeaseResult> {
+  async release(lease: DeviceLease): Promise<ProviderLeaseRelease | undefined> {
     if (lease.leaseProvider !== this.options.provider) return undefined;
     const entry = this.entriesByLeaseId.get(lease.leaseId);
-    // Nothing holds the lease: it was never allocated here, or its release finished and gave the lease
-    // back. A release that arrives while another one disposes joins that disposal.
-    if (entry === undefined) return undefined;
+    if (!entry) return { release: 'confirmed' };
     const take = this.take(entry, 'release');
     const outcome = await take.disposal;
-    // A create that failed billed nothing, and gave back what its preparation had already rented.
-    if (outcome.session === undefined) return undefined;
-    // The artifact report is joined here, after the lease has been given back and the billed session is
-    // known to be ended: a slow plugin lookup may delay this answer, and nothing that runs against the
-    // lease.
+    const release = outcome.cleanup === 'uncertain' ? 'unknown' : 'confirmed';
+    if (!outcome.session) return { release };
     const artifacts = await take.artifacts;
     return {
-      provider: this.options.provider,
-      providerSessionId: outcome.session.providerSessionId,
-      ...outcome.cleanupPayload,
-      ...(outcome.warnings.length > 0 ? { warnings: outcome.warnings } : {}),
-      ...(artifacts ? { cloudArtifacts: artifacts } : {}),
+      release,
+      provider: {
+        provider: this.options.provider,
+        providerSessionId: outcome.session.providerSessionId,
+        ...outcome.cleanupPayload,
+        ...(outcome.warnings.length ? { warnings: outcome.warnings } : {}),
+        ...(artifacts ? { cloudArtifacts: artifacts } : {}),
+      },
     };
   }
 
@@ -254,12 +271,11 @@ export class WebDriverSessionManager {
    * map when the create failed and billed nothing.
    */
   private beginAllocation(lease: DeviceLease, req: LeaseLifecycleContext | undefined) {
-    let rentSession!: (session: WebDriverProviderSession) => void;
-    let refuseSession!: (error: unknown) => void;
-    const creation = new Promise<WebDriverProviderSession>((rent, refuse) => {
-      rentSession = rent;
-      refuseSession = refuse;
-    });
+    const {
+      promise: creation,
+      resolve: rentSession,
+      reject: refuseSession,
+    } = Promise.withResolvers<WebDriverProviderSession>();
     const entry: WebDriverLeaseEntry = { lease, creation, session: undefined, taken: undefined };
     this.entriesByLeaseId.set(lease.leaseId, entry);
     // Started after the publication above, so the create's answer can never arrive without an entry
@@ -271,9 +287,18 @@ export class WebDriverSessionManager {
         rentSession(session);
       },
       (error: unknown) => {
-        // The create billed nothing and gave back what its preparation rented, so the lease is free
-        // again as soon as nobody is left to dispose anything for it.
-        if (entry.taken === undefined && this.entriesByLeaseId.get(lease.leaseId) === entry) {
+        if (
+          error instanceof AppError &&
+          (error.details?.dispatched === 'unknown' ||
+            error.details?.reason === WEBDRIVER_SESSION_REASONS.sessionCreateTimeout.reason ||
+            error.details?.cleanupError !== undefined)
+        )
+          entry.createReleaseUnknown = true;
+        if (
+          !entry.createReleaseUnknown &&
+          !entry.taken &&
+          this.entriesByLeaseId.get(lease.leaseId) === entry
+        ) {
           this.entriesByLeaseId.delete(lease.leaseId);
         }
         refuseSession(error);
@@ -296,12 +321,15 @@ export class WebDriverSessionManager {
     const prepared = await this.prepareSession(lease, req);
     const client = new WebDriverClient({
       clientVersion: this.options.clientVersion,
+      env: this.options.env,
+      diagnostics: this.options.diagnostics,
       endpoint: prepared.endpoint,
       auth: prepared.auth,
       headers: prepared.headers,
       requestPolicy: this.options.requestPolicy,
     });
     const session = await this.createSessionWithPreparedCleanup(client, prepared, lease, req);
+    req?.rental?.rented(prepared.providerSessionId ?? session.sessionId);
     const device = this.deviceForLease(lease, prepared, session.capabilities);
     const capabilities = createCloudWebDriverCapabilities({
       provider: this.options.provider,
@@ -334,10 +362,8 @@ export class WebDriverSessionManager {
   private take(entry: WebDriverLeaseEntry, by: 'release' | 'shutdown'): WebDriverLeaseTake {
     const taken = entry.taken;
     if (taken) return taken;
-    let reportDisposal!: (outcome: WebDriverDisposalOutcome) => void;
-    const disposal = new Promise<WebDriverDisposalOutcome>((report) => {
-      reportDisposal = report;
-    });
+    const { promise: disposal, resolve: reportDisposal } =
+      Promise.withResolvers<WebDriverDisposalOutcome>();
     const take: WebDriverLeaseTake = {
       by,
       providerSessionId: entry.session?.providerSessionId,
@@ -358,7 +384,10 @@ export class WebDriverSessionManager {
           : this.safeListArtifacts(outcome.session, true).catch(() => undefined);
       // Whatever the create rented is now ended, or was never rented, so this entry owns nothing and the
       // lease is free again.
-      if (this.entriesByLeaseId.get(entry.lease.leaseId) === entry) {
+      if (
+        outcome.cleanup !== 'uncertain' &&
+        this.entriesByLeaseId.get(entry.lease.leaseId) === entry
+      ) {
         this.entriesByLeaseId.delete(entry.lease.leaseId);
       }
       reportDisposal(outcome);
@@ -385,7 +414,12 @@ export class WebDriverSessionManager {
   private async disposeTakenEntry(entry: WebDriverLeaseEntry): Promise<WebDriverDisposalOutcome> {
     const session = entry.session ?? (await entry.creation.catch(() => undefined));
     entry.session = session;
-    if (session === undefined) return { cleanup: 'none', session: undefined, warnings: [] };
+    if (session === undefined)
+      return {
+        cleanup: entry.createReleaseUnknown ? 'uncertain' : 'none',
+        session: undefined,
+        warnings: [],
+      };
     this.releasedProviderSessionIdsByLeaseId.set(entry.lease.leaseId, session.providerSessionId);
     const warnings: CloudWebDriverReleaseWarning[] = [];
     let cleanupPayload: Record<string, unknown> | undefined;
@@ -653,7 +687,7 @@ function sessionCreateTimeoutError(
     'COMMAND_FAILED',
     `${provider} did not create the WebDriver session within ${String(timeoutMs)}ms.`,
     {
-      reason: 'provider_session_create_timeout',
+      reason: WEBDRIVER_SESSION_REASONS.sessionCreateTimeout.reason,
       provider,
       leaseId: lease.leaseId,
       runId: lease.runId,
@@ -688,8 +722,8 @@ function refusalForTeardown(
     {
       reason:
         by === 'release'
-          ? 'provider_session_released_during_allocation'
-          : 'provider_session_shutdown_during_allocation',
+          ? WEBDRIVER_SESSION_REASONS.sessionReleasedDuringAllocation.reason
+          : WEBDRIVER_SESSION_REASONS.sessionShutdownDuringAllocation.reason,
       provider,
       leaseId: lease.leaseId,
       runId: lease.runId,
@@ -730,7 +764,7 @@ function refusalForTeardownInProgress(
     'DEVICE_IN_USE',
     `${provider} is releasing lease ${lease.leaseId} and allocated no WebDriver session for it.`,
     {
-      reason: 'provider_session_release_in_progress',
+      reason: WEBDRIVER_SESSION_REASONS.sessionReleaseInProgress.reason,
       provider,
       leaseId: lease.leaseId,
       runId: lease.runId,
@@ -752,7 +786,7 @@ function allocationRefusedAfterShutdown(provider: string, lease: DeviceLease): A
     'COMMAND_FAILED',
     `${provider} is shut down and created no WebDriver session for lease ${lease.leaseId}.`,
     {
-      reason: 'provider_session_shutdown_during_allocation',
+      reason: WEBDRIVER_SESSION_REASONS.sessionShutdownDuringAllocation.reason,
       provider,
       leaseId: lease.leaseId,
       runId: lease.runId,
@@ -797,7 +831,7 @@ function shutdownLeftSessionsRunning(
     'COMMAND_FAILED',
     `${provider} left ${String(outcomes.length)} WebDriver session(s) running after shutdown: ${providerSessionIds.join(', ')}.`,
     {
-      reason: 'provider_session_cleanup_incomplete',
+      reason: WEBDRIVER_SESSION_REASONS.sessionCleanupIncomplete.reason,
       provider,
       providerSessionIds,
       cleanup: 'uncertain',

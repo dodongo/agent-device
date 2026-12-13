@@ -97,6 +97,7 @@ bindAndroidAdbHost({
     const lowered = lowerAndroidAdbInvocation(invocation, options, commandHostEnvironment().env);
     return await runCmd('adb', lowered.args, {
       ...lowered.options,
+      cwd: commandHostEnvironment().cwd,
       // adb's fork-server is a grandchild: without its own process group a deadline can only
       // signal `adb` itself, and the server keeps the stdio pipes open behind it.
       detached: process.platform !== 'win32',
@@ -107,6 +108,7 @@ bindAndroidAdbHost({
     const lowered = lowerAndroidAdbInvocation(invocation, options, commandHostEnvironment().env);
     const background = runCmdBackground('adb', lowered.args, {
       ...lowered.options,
+      cwd: commandHostEnvironment().cwd,
       allowFailure: true,
       captureOutput: false,
     });
@@ -118,6 +120,8 @@ bindAndroidAdbHost({
   coerceAdbResult: coerceExecResult,
   execFailureDetails,
   emitDiagnostic,
+  // libuv's hrtime reads CLOCK_MONOTONIC, mach_absolute_time or QueryPerformanceCounter.
+  monotonicNowMs: () => Number(process.hrtime.bigint() / 1_000n) / 1_000,
   imeRecoveryMarkers: {
     write: async (stateDir, serial) => {
       const { writeAndroidTestImeRecoveryMarker } =
@@ -133,6 +137,23 @@ bindAndroidAdbHost({
       const { readAndroidTestImeRecoveryMarkers } =
         await import('@agent-device/platform-android/mechanics');
       return await readAndroidTestImeRecoveryMarkers(stateDir);
+    },
+  },
+  imeFlushRecords: {
+    write: async (stateDir, serial, record) => {
+      const { writeAndroidTestImeFlushRecord } =
+        await import('@agent-device/platform-android/mechanics');
+      await writeAndroidTestImeFlushRecord(stateDir, serial, record);
+    },
+    clear: async (stateDir, serial) => {
+      const { clearAndroidTestImeFlushRecord } =
+        await import('@agent-device/platform-android/mechanics');
+      await clearAndroidTestImeFlushRecord(stateDir, serial);
+    },
+    read: async (stateDir, serial) => {
+      const { readAndroidTestImeFlushRecord } =
+        await import('@agent-device/platform-android/mechanics');
+      return await readAndroidTestImeFlushRecord(stateDir, serial);
     },
   },
   resolveHelperArtifact: async (options) => {

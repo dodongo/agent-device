@@ -253,6 +253,13 @@ test('structural action events preserve navigation, viewport, keyboard, and gest
   });
 });
 
+test('argumentless system commands summarize without reading the result', () => {
+  assert.equal(buildActionSummary(action('home', {})), 'Went home');
+  assert.equal(buildActionSummary(action('app-switcher', {})), 'Opened app switcher');
+  assert.equal(buildActionSummary(action('action-button', {})), 'Pressed Action Button');
+  assert.equal(buildActionSummary(action('shake', {})), 'Shook the device');
+});
+
 // #1598: the keyboard-dismiss mechanism must show up in both the human
 // summary and the structured details, so a transcript reader can tell a
 // vouched-for dismiss-key tap; unrecognized mechanisms are dropped (#1606).
@@ -324,6 +331,31 @@ test('record and trace events expose only bounded artifact basenames', () => {
     fileName: 'demo.mp4',
     showTouches: false,
   });
+});
+
+test('lock-screen action events name the verified lock state', () => {
+  const lock = action('lock-screen', { action: 'lock-screen', state: 'locked' });
+  assert.equal(buildActionSummary(lock), 'Locked the screen');
+  assert.equal(
+    buildActionSummary(action('lock-screen', { action: 'lock-screen', state: 'unlocked' })),
+    'Unlocked the screen',
+  );
+  assert.equal(buildActionSummary(action('lock-screen', {})), 'Changed the lock screen');
+  assert.deepEqual(buildActionDetails(lock), { command: 'lock-screen', state: 'locked' });
+});
+
+test('lock-screen status action events report the state read, not a change', () => {
+  const status = (result: Record<string, unknown>) =>
+    action('lock-screen', result, { positionals: ['status'] });
+  assert.equal(
+    buildActionSummary(status({ action: 'lock-screen', state: 'locked' })),
+    'The screen is locked',
+  );
+  assert.equal(
+    buildActionSummary(status({ action: 'lock-screen', state: 'unlocked' })),
+    'The screen is unlocked',
+  );
+  assert.equal(buildActionSummary(status({})), 'Read the lock screen state');
 });
 
 test('telephony action events name the simulated event and carry neither number nor text', () => {

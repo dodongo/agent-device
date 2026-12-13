@@ -1,19 +1,69 @@
-import { AppError } from '@agent-device/kernel/errors';
+import { AppError, type ReasonTable } from '@agent-device/kernel/errors';
+import type {
+  GestureContactOrigin,
+  PointerTrajectorySample,
+  SinglePointerTrajectory,
+} from './gesture-plan-types.ts';
+import { SCROLL_REASONS } from './scroll-reasons.ts';
 import { defineStringEnum } from './string-enum.ts';
 import { isViewportRootNode } from './snapshot-visibility.ts';
 import type { Rect, SnapshotNode } from '@agent-device/kernel/snapshot';
+import type { ScrollExecutionOptions, ScrollReleaseBehavior } from './scroll-command.ts';
 
 // What a caller may ASK for, as opposed to `ScrollDirection` (what the gesture resolves to):
-// `top`/`bottom` are scroll-to-extreme requests with no direction of their own. Declared here
-// rather than in the command runtime that resolves them, so the public `ScrollOptions` can be
-// stated without depending on `commands/`.
-export const SCROLL_INPUT_DIRECTIONS = ['up', 'down', 'left', 'right', 'top', 'bottom'] as const;
+// `top`/`bottom` are scroll-to-extreme requests with no direction of their own, and `refresh` is one
+// slow pull down at the top. Declared here rather than in the command runtime that resolves them,
+// so the public `ScrollOptions` can be stated without depending on `commands/`.
+export const SCROLL_INPUT_DIRECTIONS = [
+  'up',
+  'down',
+  'left',
+  'right',
+  'top',
+  'bottom',
+  'refresh',
+] as const;
 export type ScrollInputDirection = (typeof SCROLL_INPUT_DIRECTIONS)[number];
 
 export const SCROLL_DIRECTIONS = ['up', 'down', 'left', 'right'] as const;
 export type ScrollDirection = (typeof SCROLL_DIRECTIONS)[number];
-export const SWIPE_PRESETS = ['left', 'right', 'left-edge', 'right-edge'] as const;
+export const SWIPE_PRESETS = [
+  'left',
+  'right',
+  'left-edge',
+  'right-edge',
+  'split-view-left',
+  'split-view-right',
+  'split-view-exit',
+] as const;
 export type SwipePreset = (typeof SWIPE_PRESETS)[number];
+/** Presets that enter or leave Split View on a foldable iOS simulator. */
+export type SplitViewSwipePreset = Extract<SwipePreset, `split-view-${string}`>;
+export function isSplitViewSwipePreset(preset: SwipePreset): preset is SplitViewSwipePreset {
+  return preset.startsWith('split-view-');
+}
+export function isSplitViewContactOrigin(
+  origin: GestureContactOrigin | undefined,
+): origin is 'split-view-edge' | 'split-view-divider' {
+  return origin === 'split-view-edge' || origin === 'split-view-divider';
+}
+/** Why a Split View swipe preset was refused before any touch went down. */
+const SPLIT_VIEW_GESTURE_REASONS = {
+  // Split View presets need an iOS simulator with more than one panel and its inner panel lit.
+  unavailable: { reason: 'split_view_unavailable' },
+} as const satisfies ReasonTable<'gesture'>;
+/** The refusal for a Split View preset on a device or backend without Split View. */
+export function splitViewUnavailableError(
+  message: string,
+  details?: Record<string, unknown>,
+): AppError {
+  return new AppError('UNSUPPORTED_OPERATION', message, {
+    ...details,
+    reason: SPLIT_VIEW_GESTURE_REASONS.unavailable.reason,
+    dispatched: 'no',
+    hint: 'Use an iPhone Duo simulator with its inner panel lit.',
+  });
+}
 const SCREEN_EDGE_SWIPE_PRESETS: ReadonlySet<SwipePreset> = new Set(['left-edge', 'right-edge']);
 /** Edge presets drive screen-edge gestures, such as a back swipe. */
 export function isScreenEdgeSwipePreset(preset: SwipePreset): boolean {
@@ -245,7 +295,7 @@ export function assertScrollGestureInput(options: { amount?: number; pixels?: nu
 }
 
 export function buildSwipePresetGesturePlan(
-  preset: SwipePreset,
+  preset: Exclude<SwipePreset, SplitViewSwipePreset>,
   frame: GestureReferenceFrame,
 ): SwipePresetGesturePlan {
   if (preset === 'left' || preset === 'right') {
@@ -461,10 +511,8 @@ export const SCROLL_KEYBOARD_ACCESSORY_ALLOWANCE = 12;
  * across platforms, and mutates state session-action provenance does not record. So the hint names
  * the tradeoff instead of paying it.
  */
-export const SCROLL_KEYBOARD_OCCLUDES_SURFACE_REASON = 'scroll_keyboard_occludes_surface';
-
 export const SCROLL_KEYBOARD_OCCLUDES_SURFACE_DETAILS = Object.freeze({
-  reason: SCROLL_KEYBOARD_OCCLUDES_SURFACE_REASON,
+  reason: SCROLL_REASONS.keyboardOccludesSurface.reason,
   hint:
     'The on-screen keyboard covers the surface this scroll would swipe, so it cannot reach it. ' +
     'End editing with a visible dismissal control, or use `keyboard dismiss` on Android. You can also scroll before focusing the field.',
@@ -478,7 +526,7 @@ export type ScrollKeyboardClip =
   /**
    * Too little surface left above the keyboard to swipe. Swiping anyway reads as a stuck
    * container to the no-progress fingerprint, so the caller refuses with
-   * `SCROLL_KEYBOARD_OCCLUDES_SURFACE_REASON` instead.
+   * `scroll_keyboard_occludes_surface` instead.
    */
   | { kind: 'occluded'; keyboardMinY: number; visibleHeight: number };
 
@@ -556,4 +604,163 @@ function isMeasurableRect(rect: Rect): boolean {
     rect.width > 0 &&
     rect.height > 0
   );
+}
+
+const PATH_GESTURE_MAX_SAMPLES = 256;
+
+/**
+ * Checks an authored path timeline. The Android helper and WebDriver take whole-millisecond offsets,
+ * so a fractional offset is refused here instead of failing after dispatch.
+ */
+export function pathTimeline(
+  samples: readonly PointerTrajectorySample[],
+  durationMs: number,
+): SinglePointerTrajectory['samples'] {
+  if (samples.length < 2 || samples.length > PATH_GESTURE_MAX_SAMPLES) {
+    throw new AppError(
+      'INVALID_ARGS',
+      `gesture path requires 2 to ${PATH_GESTURE_MAX_SAMPLES} samples`,
+      { sampleCount: samples.length },
+    );
+  }
+  for (const [index, sample] of samples.entries()) {
+    const ordered =
+      index === 0 ? sample.offsetMs === 0 : sample.offsetMs > samples[index - 1]!.offsetMs;
+    if (!ordered || !Number.isInteger(sample.offsetMs)) {
+      throw new AppError(
+        'INVALID_ARGS',
+        'gesture path sample offsets must be whole milliseconds that start at 0 and strictly increase',
+        { index, offsetMs: sample.offsetMs },
+      );
+    }
+  }
+  if (samples.at(-1)!.offsetMs !== durationMs) {
+    throw new AppError('INVALID_ARGS', 'gesture path final sample offset must equal durationMs', {
+      durationMs,
+      finalOffsetMs: samples.at(-1)!.offsetMs,
+    });
+  }
+  const [first, second, ...rest] = samples;
+  return [first!, second!, ...rest];
+}
+
+// How an Apple XCTest runner scroll reply becomes the scroll result every caller publishes. The
+// bundled Apple owner and the macOS leaf both send scroll commands to the one runner, so the wire
+// fields and the reply normalization live beside the scroll plan they are checked against.
+
+type NormalizedScrollOptions = {
+  amount?: number;
+  pixels?: number;
+  durationMs?: number;
+  preferProvidedPixels?: boolean;
+};
+
+export function normalizeAppleScrollResultWithResolvedFrame(
+  runnerResult: Record<string, unknown>,
+  direction: ScrollDirection,
+  options?: ScrollExecutionOptions,
+  config: { includeDuration?: boolean } = { includeDuration: true },
+): Record<string, unknown> {
+  const referenceWidth = readFiniteNumber(runnerResult.referenceWidth);
+  const referenceHeight = readFiniteNumber(runnerResult.referenceHeight);
+  if (referenceWidth === undefined || referenceHeight === undefined) {
+    return normalizeAppleScrollResult(runnerResult, { amount: options?.amount });
+  }
+
+  // Recompute the plan from the runner's resolved frame so reported pixels match the planned
+  // travel (TS keeps buildScrollGesturePlan for Android and recording anyway).
+  const plan = buildScrollGesturePlan({
+    direction,
+    amount: options?.amount,
+    pixels: options?.pixels,
+    referenceWidth,
+    referenceHeight,
+  });
+  return normalizeAppleScrollResult(runnerResult, {
+    amount: options?.amount,
+    pixels: plan.pixels,
+    durationMs: config?.includeDuration ? options?.durationMs : undefined,
+    preferProvidedPixels: true,
+  });
+}
+
+export function scrollRunnerFields(
+  options: ScrollExecutionOptions | undefined,
+  config: { includeDuration?: boolean; includeReleaseBehavior?: boolean } = {},
+): Record<string, number | ScrollReleaseBehavior> {
+  return {
+    ...(options?.amount !== undefined ? { amount: options.amount } : {}),
+    ...(options?.pixels !== undefined ? { pixels: options.pixels } : {}),
+    ...(config.includeDuration !== false && options?.durationMs !== undefined
+      ? { durationMs: options.durationMs }
+      : {}),
+    ...(config.includeReleaseBehavior !== false && options?.releaseBehavior !== undefined
+      ? { scrollReleaseBehavior: options.releaseBehavior }
+      : {}),
+  };
+}
+
+function readFiniteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+export function normalizeAppleScrollResult(
+  runnerResult: Record<string, unknown>,
+  options?: NormalizedScrollOptions,
+): Record<string, unknown> {
+  const { x1, y1, x2, y2 } = remapRunnerCoordinates(runnerResult);
+  const referenceWidth = readFiniteNumber(runnerResult.referenceWidth);
+  const referenceHeight = readFiniteNumber(runnerResult.referenceHeight);
+  const horizontalTravel =
+    x1 !== undefined && x2 !== undefined ? Math.round(Math.abs(x2 - x1)) : undefined;
+  const verticalTravel =
+    y1 !== undefined && y2 !== undefined ? Math.round(Math.abs(y2 - y1)) : undefined;
+  const travelPixels = selectScrollTravelPixels(options, horizontalTravel, verticalTravel);
+  const keyboardMinY = readFiniteNumber(runnerResult.keyboardMinY);
+
+  return {
+    ...(x1 !== undefined ? { x1 } : {}),
+    ...(y1 !== undefined ? { y1 } : {}),
+    ...(x2 !== undefined ? { x2 } : {}),
+    ...(y2 !== undefined ? { y2 } : {}),
+    ...(referenceWidth !== undefined ? { referenceWidth } : {}),
+    ...(referenceHeight !== undefined ? { referenceHeight } : {}),
+    // Avoidance evidence (#2500) is reported only when it happened: `referenceHeight` above already
+    // names the clipped axis, and a plain `false` here could not tell "no keyboard" apart from a
+    // platform that never runs the clip.
+    ...(runnerResult.keyboardAvoided === true ? { keyboardAvoided: true } : {}),
+    ...(keyboardMinY !== undefined ? { keyboardMinY } : {}),
+    ...(options?.amount !== undefined ? { amount: options.amount } : {}),
+    ...(travelPixels !== undefined ? { pixels: travelPixels } : {}),
+    ...(options?.durationMs !== undefined ? { durationMs: options.durationMs } : {}),
+  };
+}
+
+function selectScrollTravelPixels(
+  options: NormalizedScrollOptions | undefined,
+  horizontalTravel: number | undefined,
+  verticalTravel: number | undefined,
+): number | undefined {
+  if (options?.preferProvidedPixels && options.pixels !== undefined) return options.pixels;
+  if (horizontalTravel !== undefined && horizontalTravel > 0) return horizontalTravel;
+  if (verticalTravel !== undefined && verticalTravel > 0) return verticalTravel;
+  return undefined;
+}
+
+function remapRunnerCoordinates(runnerResult: Record<string, unknown>): {
+  x1?: number;
+  y1?: number;
+  x2?: number;
+  y2?: number;
+} {
+  const x = readFiniteNumber(runnerResult.x);
+  const y = readFiniteNumber(runnerResult.y);
+  const x2 = readFiniteNumber(runnerResult.x2);
+  const y2 = readFiniteNumber(runnerResult.y2);
+  return {
+    ...(x !== undefined ? { x1: x } : {}),
+    ...(y !== undefined ? { y1: y } : {}),
+    ...(x2 !== undefined ? { x2 } : {}),
+    ...(y2 !== undefined ? { y2 } : {}),
+  };
 }

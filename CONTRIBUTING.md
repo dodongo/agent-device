@@ -7,8 +7,9 @@ reviewable change. Detailed testing and device procedures live in the linked foc
 
 Requirements:
 
-- Node.js 22.13 or newer — the pinned pnpm requires it. The published package keeps a lower
-  `engines.node` floor of 22.12, which CI verifies separately on the installed tarball.
+- Node.js 22.18 or a later 22.x, 24.11 or a later 24.x, or 26 or newer — the intersection of the
+  ranges tsdown and vitest declare (Node 25 is excluded). Website work also needs 22.23.4 or newer (`website/package.json`). The published package keeps a
+  lower `engines.node` floor of 22.12, which CI verifies separately on the installed tarball.
 - pnpm at the version pinned in `package.json`
 - Android SDK tools (`adb`) for Android work
 - Xcode (`simctl`/`devicectl`) for Apple-platform work
@@ -61,7 +62,9 @@ project's `.tmp/`. The scripts refuse other override paths. They clean build out
 directory for every platform and keep other entries. Without an override, they clean the default
 directory under `~/.agent-device/apple-runner/derived`.
 
-Android and macOS helper builds remain separate because they require their native toolchains:
+Android and macOS helper builds remain separate because they require their native toolchains.
+The macOS helper is part of the `@agent-device/macos` plugin and lives in
+`packages/platform-macos/macos-helper`:
 
 ```bash
 pnpm build:android
@@ -305,8 +308,7 @@ Useful direct entry points:
 For native duplication settings, reproduction commands, and baseline pruning, see
 [the experiment notes](docs/experiments/native-duplication.md).
 
-See [`docs/agents/testing.md`](docs/agents/testing.md) for check selection and blocked validation; see
-[`test authoring`](docs/agents/test-authoring.md) for shared test utilities and test-speed rules. See [gate maintenance](docs/agents/gates.md) for mutation and fuzz harnesses. For real devices, follow
+See [gate maintenance](docs/agents/gates.md) for mutation and fuzz harnesses. For real devices, follow
 [`docs/agents/device-verification.md`](docs/agents/device-verification.md); a fixture-backed test does
 not prove that a native path was active.
 

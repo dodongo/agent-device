@@ -13,7 +13,7 @@ import type {
   SnapshotViewportSize,
   SnapshotVisibility,
 } from '@agent-device/kernel/snapshot';
-import type { ScriptDeliveryFailure } from '@agent-device/kernel/contracts';
+import type { ResponseCoordinates, ScriptDeliveryFailure } from '@agent-device/kernel/contracts';
 import type { ScreenshotResultData } from './snapshot-types.ts';
 import type { PostGestureOutcome } from './snapshot-model.ts';
 import type {
@@ -55,6 +55,11 @@ export type CaptureSnapshotResult = {
   truncated?: boolean;
   appName?: string;
   appBundleId?: string;
+  /**
+   * Set when this snapshot bound a local iOS simulator session to the app already on screen
+   * (snapshot-first). A bare `close` leaves that app running.
+   */
+  attachedAppBundleId?: string;
   visibility?: SnapshotVisibility;
   unchanged?: SnapshotUnchanged;
   snapshotDiagnostics?: SnapshotDiagnosticsSummary;
@@ -65,6 +70,18 @@ export type CaptureSnapshotResult = {
    * the producer measured no band and the tap guard derived one from the tree.
    */
   keyboard?: SnapshotKeyboardBandFact;
+  /**
+   * Text-presentation fact: the bound device serves `keyboard enter`, so text output may fold the
+   * software keyboard's own nodes into one notice that names it. Absent keeps every key line, Return
+   * included. CLI `--json` output omits it.
+   */
+  keyboardEnterServed?: true;
+  /**
+   * Text-presentation fact: the bound device serves `keyboard dismiss`. An Android text snapshot folds
+   * the input method window into one notice only when this and `keyboardEnterServed` are both
+   * present, because that notice names both routes. CLI `--json` output omits it.
+   */
+  keyboardDismissServed?: true;
   /**
    * The box the node rects are measured in, as the producer measured it (#3182). Same coordinate
    * space and orientation as the rects beside it, so a consumer scales and clips against the screen
@@ -100,7 +117,7 @@ export type CaptureSnapshotResult = {
   /**
    * ADR 0014: the response-level ref-frame epoch the plain node refs were minted
    * from. A ref-issuing snapshot carries it ONCE (nodes stay plain `@e12` for the
-   * token budget); pair a ref with it (`@e12~s<refsGeneration>`) before a mutation.
+   * token budget); pair a ref with it (`@e12-s<refsGeneration>`) before a mutation.
    */
   refsGeneration?: number;
   /**
@@ -114,6 +131,8 @@ export type CaptureSnapshotResult = {
    * The capture kept its success, so the caller file may hold an older version.
    */
   scriptDeliveryFailure?: ScriptDeliveryFailure;
+  /** The unit of the rects, viewport, and keyboard frame, present when the call asked for `dp`. */
+  coordinates?: ResponseCoordinates;
 } & PublicSnapshotCaptureAnnotations;
 
 export type CaptureScreenshotOptions = AgentDeviceRequestOverrides & {
@@ -135,6 +154,11 @@ export type CaptureScreenshotOptions = AgentDeviceRequestOverrides & {
 export type CaptureScreenshotResult = ScreenshotResultData & {
   path: string;
   /**
+   * The unit of each overlay ref's node `rect`, present when the call asked for `dp`. An overlay's
+   * `overlayRect` and `center` stay in screenshot image pixels.
+   */
+  coordinates?: ResponseCoordinates;
+  /**
    * ADR 0016 (#4564): a remote recording's script version this capture recorded was not delivered.
    * The capture kept its success, so the caller file may hold an older version.
    */
@@ -145,7 +169,6 @@ export type CaptureScreenshotResult = ScreenshotResultData & {
 export type CaptureDiffOptions = DeviceCommandBaseOptions &
   Pick<CaptureSnapshotOptions, 'interactiveOnly' | 'depth' | 'scope' | 'raw'> & {
     kind: 'snapshot';
-    out?: string;
   };
 
 export type CaptureAuditOptions = DeviceCommandBaseOptions;

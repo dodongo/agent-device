@@ -20,6 +20,7 @@ import {
   pressAndroidHardwareButton,
   pressAndroidTvRemote,
   readAndroidClipboardText,
+  readAndroidDisplayDensity,
   readAndroidGestureViewport,
   scrollAndroid,
   screenshotAndroid,
@@ -27,6 +28,10 @@ import {
   unlockAndroidOrientation,
   readAndroidSetting,
   setAndroidSetting,
+  shakeAndroidEmulator,
+  lockAndroidScreen,
+  unlockAndroidScreen,
+  readAndroidLockScreenState,
   snapshotAndroid,
   typeAndroid,
   withAndroidAdbProvider,
@@ -82,16 +87,19 @@ export function createAndroidInteractor(
     openDevice: () => openAndroidDevice(device),
     close: (app) => closeAndroidApp(device, app),
     tap: (x, y) => pressAndroid(device, x, y),
-    doubleTap: (x, y) => doubleTapAndroid(device, x, y),
+    doubleTap: (x, y) => doubleTapAndroid(device, x, y, runnerContext?.signal),
     longPress: (x, y, durationMs) =>
       longPressAndroid(device, x, y, durationMs, runnerContext?.signal),
     focus: (x, y) => focusAndroid(device, x, y),
     type: (text, delayMs) => typeAndroid(device, text, delayMs),
-    fill: (x, y, text, delayMs) => fillAndroid(device, x, y, text, delayMs, { helperSessionScope }),
+    fill: (x, y, text, delayMs, options) =>
+      fillAndroid(device, x, y, text, delayMs, { helperSessionScope }, options?.target),
     scroll: (direction, options) =>
       scrollAndroid(device, direction, { ...options, helperSessionScope }),
     performGesture: (plan) => executeAndroidTouchPlan(device, plan, runnerContext?.signal),
     gestureViewport: () => readAndroidGestureViewport(device, { helperSessionScope }),
+    readDisplayDensity: (options) =>
+      readAndroidDisplayDensity(device, options?.signal ?? runnerContext?.signal),
     screenshot: (outPath, options) => screenshotAndroid(device, outPath, options),
     readTextAtPoint: async (point, options) => {
       const { readAndroidTextAtPoint } = await import('@agent-device/platform-android/mechanics');
@@ -128,6 +136,10 @@ export function createAndroidInteractor(
     setOrientation: (orientation) => setAndroidOrientation(device, orientation),
     unlockOrientation: () => unlockAndroidOrientation(device),
     appSwitcher: () => appSwitcherAndroid(device),
+    shake: () => shakeAndroidEmulator(device, runnerContext?.signal),
+    lockScreen: () => lockAndroidScreen(device, runnerContext?.signal),
+    unlockScreen: () => unlockAndroidScreen(device, runnerContext?.signal),
+    lockScreenStatus: () => readAndroidLockScreenState(device, runnerContext?.signal),
     volumeUp: () => pressAndroidHardwareButton(device, 'volumeUp'),
     volumeDown: () => pressAndroidHardwareButton(device, 'volumeDown'),
     power: () => pressAndroidHardwareButton(device, 'power'),

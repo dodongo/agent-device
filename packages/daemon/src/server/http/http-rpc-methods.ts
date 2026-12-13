@@ -4,14 +4,15 @@
 import type { IncomingHttpHeaders } from 'node:http';
 import { readDevicePin } from '@agent-device/contracts/device';
 import { AppError } from '@agent-device/kernel/errors';
-import type {
-  CommandRpcParams,
-  DaemonInstallSource,
-  LeaseBackend,
-} from '@agent-device/kernel/contracts';
+import type { CommandRpcParams, DaemonInstallSource } from '@agent-device/kernel/contracts';
 import { commandRpcParamsSchema } from '@agent-device/kernel/contracts';
-import { readLeaseAllocateProviderFlags } from '@agent-device/contracts/lease-scope';
+import {
+  readLeaseAllocateProviderFlags,
+  type LeaseScope,
+} from '@agent-device/contracts/lease-scope';
 import type { DaemonRequest } from '../../core/daemon-request.ts';
+import { withDisplacedLeaseClaims } from '../../core/lease-context.ts';
+import { resolveRequestSessionAtIntake } from '../../core/request-session-intake.ts';
 import { resolveToken } from './http-authorization.ts';
 import { resolveMaterializedPathRetentionMs } from '../../sessions/materialized-path-registry.ts';
 
@@ -47,7 +48,7 @@ const SUPPORTED_RPC_METHODS = new Set([
 function toDaemonRequest(params: CommandRpcParams, headers: IncomingHttpHeaders): DaemonRequest {
   return {
     token: resolveToken(params as Record<string, unknown>, headers),
-    session: params.session ?? 'default',
+    ...resolveRequestSessionAtIntake(params),
     command: params.command ?? '',
     positionals: params.positionals ?? [],
     input: params.input,
@@ -79,104 +80,50 @@ function readBooleanParam(params: Record<string, unknown>, key: string): boolean
   return typeof value === 'boolean' ? value : undefined;
 }
 
-function readRequiredGitHubArtifactText(
-  record: Record<string, unknown>,
-  key: 'owner' | 'repo' | 'artifactName',
-): string {
-  const value = typeof record[key] === 'string' ? record[key].trim() : '';
-  if (!value) {
-    throw new AppError(
-      'INVALID_ARGS',
-      `Invalid params: source.${key} is required for github-actions-artifact sources`,
-    );
-  }
-  return value;
-}
-
-function readGitHubArtifactInteger(record: Record<string, unknown>, key: 'artifactId' | 'runId') {
-  const value = record[key];
-  const parsed =
-    typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : Number.NaN;
-  if (!Number.isInteger(parsed)) {
-    throw new AppError('INVALID_ARGS', `Invalid params: source.${key} must be an integer`);
-  }
-  return parsed;
-}
-
-function parseGitHubActionsArtifactSource(record: Record<string, unknown>): HttpInstallSource {
-  const owner = readRequiredGitHubArtifactText(record, 'owner');
-  const repo = readRequiredGitHubArtifactText(record, 'repo');
-  const hasArtifactId = record.artifactId !== undefined;
-  const hasRunId = record.runId !== undefined;
-  const hasArtifactName = record.artifactName !== undefined;
-  if (hasArtifactId && (hasRunId || hasArtifactName)) {
-    throw new AppError(
-      'INVALID_ARGS',
-      'Invalid params: source must specify either artifactId or artifactName, not both',
-    );
-  }
-  if (!hasArtifactId && hasRunId && !hasArtifactName) {
-    throw new AppError(
-      'INVALID_ARGS',
-      'Invalid params: source.artifactName is required when source.runId is specified',
-    );
-  }
-  if (!hasArtifactId && !hasArtifactName) {
-    throw new AppError(
-      'INVALID_ARGS',
-      'Invalid params: source must specify artifactId or artifactName',
-    );
-  }
-  if (hasArtifactId) {
-    return {
-      kind: 'github-actions-artifact',
-      owner,
-      repo,
-      artifactId: readGitHubArtifactInteger(record, 'artifactId'),
-    };
-  }
-  let runId: number | undefined;
-  if (hasRunId) {
-    runId = readGitHubArtifactInteger(record, 'runId');
-  }
-  return {
-    kind: 'github-actions-artifact',
-    owner,
-    repo,
-    ...(hasRunId ? { runId } : {}),
-    artifactName: readRequiredGitHubArtifactText(record, 'artifactName'),
-  };
-}
-
 function toLeaseDaemonRequest(
   command: 'lease_allocate' | 'lease_heartbeat' | 'lease_release',
   params: Record<string, unknown>,
   headers: IncomingHttpHeaders,
 ): DaemonRequest {
-  return {
-    token: resolveToken(params, headers),
-    session: readStringParam(params, 'session') ?? 'default',
-    command,
-    positionals: [],
-    flags: command === 'lease_allocate' ? readLeaseAllocateProviderFlags(params) : undefined,
-    meta: {
-      tenantId: readStringParam(params, 'tenantId') ?? readStringParam(params, 'tenant'),
-      runId: readStringParam(params, 'runId'),
-      leaseId: readStringParam(params, 'leaseId'),
-      leaseTtlMs: readIntParam(params, 'ttlMs'),
-      leaseRetainOnClose: readBooleanParam(params, 'retainOnClose'),
-      leaseBackend: readStringParam(params, 'backend') as LeaseBackend | undefined,
-      leaseProvider:
-        readStringParam(params, 'leaseProvider') ?? readStringParam(params, 'provider'),
-      deviceKey: readStringParam(params, 'deviceKey'),
-      clientId: readStringParam(params, 'clientId'),
-      devicePin: command === 'lease_allocate' ? readDevicePin(params.devicePin) : undefined,
-      providerCredentialFingerprint:
-        command === 'lease_allocate'
-          ? readStringParam(params, 'providerCredentialFingerprint')
-          : undefined,
+  const leaseLabels = readLeaseLabelParams(params);
+  return withDisplacedLeaseClaims(
+    {
+      token: resolveToken(params, headers),
+      ...resolveRequestSessionAtIntake({
+        session: readStringParam(params, 'session'),
+        meta: { sessionExplicit: readBooleanParam(params, 'sessionExplicit') },
+      }),
+      command,
+      positionals: [],
+      flags: command === 'lease_allocate' ? readLeaseAllocateProviderFlags(params) : undefined,
+      meta: {
+        ...leaseLabels.meta,
+        leaseTtlMs: readIntParam(params, 'ttlMs'),
+        leaseRetainOnClose: readBooleanParam(params, 'retainOnClose'),
+        devicePin: command === 'lease_allocate' ? readDevicePin(params.devicePin) : undefined,
+        providerCredentialFingerprint:
+          command === 'lease_allocate'
+            ? readStringParam(params, 'providerCredentialFingerprint')
+            : undefined,
+      },
     },
-  };
+    leaseLabels.displaced,
+  );
+}
+
+function parseUrlSourceHeaders(rawHeaders: unknown): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (rawHeaders === undefined) return headers;
+  if (!rawHeaders || typeof rawHeaders !== 'object' || Array.isArray(rawHeaders)) {
+    throw new AppError('INVALID_ARGS', 'Invalid params: source.headers must be a string map');
+  }
+  for (const [key, value] of Object.entries(rawHeaders as Record<string, unknown>)) {
+    if (typeof value !== 'string') {
+      throw new AppError('INVALID_ARGS', 'Invalid params: source.headers values must be strings');
+    }
+    headers[key] = value;
+  }
+  return headers;
 }
 
 function parseInstallSource(params: Record<string, unknown>): HttpInstallSource {
@@ -190,38 +137,17 @@ function parseInstallSource(params: Record<string, unknown>): HttpInstallSource 
     if (!url) {
       throw new AppError('INVALID_ARGS', 'Invalid params: source.url is required for url sources');
     }
-    const rawHeaders = record.headers;
-    const headers: Record<string, string> = {};
-    if (rawHeaders !== undefined) {
-      if (!rawHeaders || typeof rawHeaders !== 'object' || Array.isArray(rawHeaders)) {
-        throw new AppError('INVALID_ARGS', 'Invalid params: source.headers must be a string map');
-      }
-      for (const [key, value] of Object.entries(rawHeaders as Record<string, unknown>)) {
-        if (typeof value !== 'string') {
-          throw new AppError(
-            'INVALID_ARGS',
-            'Invalid params: source.headers values must be strings',
-          );
-        }
-        headers[key] = value;
-      }
-    }
+    const headers = parseUrlSourceHeaders(record.headers);
     return Object.keys(headers).length > 0 ? { kind: 'url', url, headers } : { kind: 'url', url };
   }
   if (record.kind === 'path') {
     throw new AppError(
       'INVALID_ARGS',
       'Invalid params: source.kind "path" names a file on the daemon host and is not accepted over HTTP',
-      { hint: 'Use a "url" or "github-actions-artifact" source.' },
+      { hint: 'Use a "url" source.' },
     );
   }
-  if (record.kind === 'github-actions-artifact') {
-    return parseGitHubActionsArtifactSource(record);
-  }
-  throw new AppError(
-    'INVALID_ARGS',
-    'Invalid params: source.kind must be "url" or "github-actions-artifact"',
-  );
+  throw new AppError('INVALID_ARGS', 'Invalid params: source.kind must be "url"');
 }
 
 function toInstallFromSourceDaemonRequest(
@@ -232,22 +158,28 @@ function toInstallFromSourceDaemonRequest(
   if (platform !== 'ios' && platform !== 'android') {
     throw new AppError('INVALID_ARGS', 'Invalid params: platform must be "ios" or "android"');
   }
-  return {
-    token: resolveToken(params, headers),
-    session: readStringParam(params, 'session') ?? 'default',
-    command: 'install_source',
-    positionals: [],
-    flags: { platform },
-    meta: {
-      requestId: readStringParam(params, 'requestId'),
-      installSource: parseInstallSource(params),
-      retainMaterializedPaths: readBooleanParam(params, 'retainPaths'),
-      materializedPathRetentionMs:
-        params.retentionMs === undefined
-          ? undefined
-          : resolveMaterializedPathRetentionMs(params.retentionMs),
+  // A leased session admits only a request that sends its lease id; its labels are checked too (ADR 0007).
+  const leaseLabels = readLeaseLabelParams(params);
+  return withDisplacedLeaseClaims(
+    {
+      token: resolveToken(params, headers),
+      ...resolveRequestSessionAtIntake({ session: readStringParam(params, 'session') }),
+      command: 'install_source',
+      positionals: [],
+      flags: { platform },
+      meta: {
+        requestId: readStringParam(params, 'requestId'),
+        ...leaseLabels.meta,
+        installSource: parseInstallSource(params),
+        retainMaterializedPaths: readBooleanParam(params, 'retainPaths'),
+        materializedPathRetentionMs:
+          params.retentionMs === undefined
+            ? undefined
+            : resolveMaterializedPathRetentionMs(params.retentionMs),
+      },
     },
-  };
+    leaseLabels.displaced,
+  );
 }
 
 function toReleaseMaterializedPathsDaemonRequest(
@@ -260,14 +192,46 @@ function toReleaseMaterializedPathsDaemonRequest(
   }
   return {
     token: resolveToken(params, headers),
-    session: readStringParam(params, 'session') ?? 'default',
+    ...resolveRequestSessionAtIntake({ session: readStringParam(params, 'session') }),
     command: 'release_materialized_paths',
     positionals: [],
     meta: {
       requestId: readStringParam(params, 'requestId'),
+      // The install that retained the paths recorded this tenant as their owner.
+      tenantId: readTenantParam(params),
       materializationId,
     },
   };
+}
+
+function readTenantParam(params: Record<string, unknown>): string | undefined {
+  return readStringParam(params, 'tenantId') ?? readStringParam(params, 'tenant');
+}
+
+const LEASE_LABEL_PARAMS = {
+  tenantId: ['tenantId', 'tenant'],
+  runId: ['runId'],
+  leaseId: ['leaseId'],
+  leaseProvider: ['leaseProvider', 'provider'],
+  deviceKey: ['deviceKey'],
+  clientId: ['clientId'],
+  leaseBackend: ['backend', 'leaseBackend'],
+} as const;
+
+/**
+ * The first string a caller sends for a field, in alias order, is the request's label. Every other
+ * value sent for the field, of any type and `null` too, is a displaced claim.
+ */
+function readLeaseLabelParams(params: Record<string, unknown>) {
+  const meta: Record<string, string> = {};
+  const displaced: Record<string, unknown[]> = {};
+  for (const [field, keys] of Object.entries(LEASE_LABEL_PARAMS)) {
+    const values = keys.map((key) => params[key]).filter((value) => value !== undefined);
+    const label = values.findIndex((value) => typeof value === 'string');
+    if (label >= 0) meta[field] = values[label] as string;
+    displaced[field] = values.filter((_, index) => index !== label);
+  }
+  return { meta: meta as Pick<LeaseScope, keyof typeof LEASE_LABEL_PARAMS>, displaced };
 }
 
 // The runtime schema reports failures with an internal JSON-path prefix

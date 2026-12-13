@@ -1,9 +1,10 @@
+import type { ReplayScriptMetadata } from '@agent-device/contracts/replay-script-data';
 import { AppError } from '@agent-device/kernel/errors';
 import { recordingQualityInputToExportQuality } from '@agent-device/contracts/recording';
 import {
   describeReplayGestureArityError,
   describeReplayGestureFlagError,
-} from '@agent-device/contracts/gesture-normalization';
+} from '@agent-device/gestures/gesture-normalization';
 import {
   RETIRED_SCREENSHOT_MAX_SIZE,
   readScreenshotScriptFlag,
@@ -44,14 +45,6 @@ export const REPLAY_METADATA_PLATFORMS = new Set<ReplayScriptPlatform>(
   PLATFORM_SELECTORS.filter((p): p is ReplayScriptPlatform => p !== 'web'),
 );
 const REPLAY_METADATA_TARGETS = new Set<DeviceTarget>(['mobile', 'tv', 'desktop']);
-
-export type ReplayScriptMetadata = {
-  platform?: ReplayScriptPlatform;
-  target?: DeviceTarget;
-  timeoutMs?: number;
-  retries?: number;
-  env?: Record<string, string>;
-};
 
 export type ParsedReplayScript = {
   actions: SessionAction[];
@@ -123,14 +116,14 @@ export function parseReplayScriptDetailed(script: string): ParsedReplayScript {
     }
     const gestureArityError = describeReplayGestureArityError(
       parsed.command,
-      parsed.positionals ?? [],
+      parsed.positionals,
       `line ${index + 1}`,
     );
     if (gestureArityError) throw new AppError('INVALID_ARGS', gestureArityError);
     const gestureFlagError = describeReplayGestureFlagError(
       parsed.command,
-      parsed.positionals ?? [],
-      parsed.flags ?? {},
+      parsed.positionals,
+      parsed.flags,
       `line ${index + 1}`,
     );
     if (gestureFlagError) throw new AppError('INVALID_ARGS', gestureFlagError);
@@ -294,9 +287,6 @@ function parseReplayScriptLine(line: string): SessionAction | null {
         action.flags.snapshotInteractiveOnly = true;
         continue;
       }
-      if (token === '-c') {
-        continue;
-      }
       if (token === '--raw') {
         action.flags.snapshotRaw = true;
         continue;
@@ -315,11 +305,6 @@ function parseReplayScriptLine(line: string): SessionAction | null {
       }
       if ((token === '-s' || token === '--scope') && index + 1 < args.length) {
         action.flags.snapshotScope = args[index + 1];
-        index += 1;
-        continue;
-      }
-      if (token === '--backend' && index + 1 < args.length) {
-        // Backward compatibility: ignore legacy snapshot backend token.
         index += 1;
         continue;
       }
@@ -348,7 +333,7 @@ function parseReplayScriptLine(line: string): SessionAction | null {
     const target = parsed.positionals[0];
     if (target === undefined) return action;
     if (target.startsWith('@')) {
-      // Recorded refs may carry a `~s<generation>` pin — strip and IGNORE it
+      // Recorded refs may carry a `-s<generation>` pin — strip and IGNORE it
       // (see stripRecordedRefGeneration: generations are session-scoped).
       action.positionals = [stripRecordedRefGeneration(target)];
       if (parsed.positionals[1]) {
@@ -464,6 +449,14 @@ function parseReplayScriptLine(line: string): SessionAction | null {
       positionals.push(token);
     }
     action.positionals = positionals;
+    return action;
+  }
+
+  if (command === 'find') {
+    // #4685: a recorded `--first`/`--last` replays with the same positional choice.
+    const parsed = parseReplayCommandFlags(command, args);
+    Object.assign(action.flags, parsed.flags);
+    action.positionals = parsed.positionals;
     return action;
   }
 

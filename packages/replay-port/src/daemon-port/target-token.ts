@@ -1,6 +1,6 @@
 import type { SessionAction } from '@agent-device/contracts/session';
 import { isTouchTargetCommand } from '@agent-device/ad-script';
-import { dragGesturePayloadFromPositionals } from '@agent-device/contracts/gesture-normalization';
+import { dragGesturePayloadFromPositionals } from '@agent-device/gestures/gesture-normalization';
 import { readSelectorExpression } from '@agent-device/selectors';
 
 /** Returns the resolved-target token carried by an eligible replay action. */
@@ -8,7 +8,7 @@ export function extractReplayTargetToken(
   action: SessionAction,
   targetRole?: 'source' | 'destination',
 ): string | undefined {
-  const positionals = action.positionals ?? [];
+  const positionals = action.positionals;
   if (action.command === 'gesture') {
     const drag = dragGesturePayloadFromPositionals(positionals);
     return drag ? drag[targetRole ?? 'source'] : undefined;

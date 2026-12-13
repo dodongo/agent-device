@@ -50,6 +50,9 @@ agent-device install com.example.app ./build/Example.app
 a simulator `.app` directory, or a `.zip`, `.tar.gz`, or `.tgz` of one. A device `.ipa` does not run on
 a simulator. For Android, pass the `.apk`.
 
+The build goes only to the HTTPS upload URL that Revyl returns for the job, and only when that URL
+resolves to a public address. Uploads refuse redirects and private network destinations.
+
 `install-from-source` takes a build from a URL or a CI artifact instead. agent-device downloads it,
 reads the app's identifier from it, and installs it the same way:
 
@@ -93,28 +96,40 @@ A Revyl session runs the commands that reach a device through Revyl's device act
   the drag takes, from 1 to 10000 ms, when Revyl's worker supports it. An older worker picks the
   speed itself, so there the flag refuses rather than running the drag at a speed nobody chose.
   `fill --delay-ms` is paced by typing one character per pause.
+- `swipe`, `gesture swipe left|right|left-edge|right-edge`, `gesture fling`, and one-finger
+  `gesture pan` without `--hold-ms`. Each gesture sends one drag from its start to its end that
+  takes the gesture's duration, so a fling moves as fast as it does on a local device. A swipe
+  with `--count` sends one such drag per repetition, in the direction `--pattern` gives it. This
+  needs a worker that supports setting the drag duration; on an older worker these gestures refuse
+  rather than run at a speed Revyl picks.
 - `install` of a local build, `install-from-source` from a URL or CI artifact, `open` with the app's
   bundle identifier or package name, `open` with a deep link or URL, and `close` for the app the
   session opened.
 - `home`, and `back` on Android. iOS has no system back button; click the app's own back control.
-- `orientation`. An Android emulator rotates to all four sides. An iOS simulator rotates to
-  `portrait` and `landscape-left` only, and refuses the other two. Neither releases the rotation lock,
+- `orientation`. A worker that reports precise orientation, as Revyl's Android emulators do, rotates
+  to all four sides. Any other worker, such as an iOS simulator, rotates to `portrait` and
+  `landscape-left` only, and refuses the other two. Neither releases the rotation lock,
   so `orientation auto` refuses.
 - `settings appearance` (`light`, `dark`, or `toggle`), `settings location set <lat> <lon>`,
   `settings permission`, and `settings clear-app-state`. On iOS, `settings reset-keychain` also
-  works. `settings location on|off` refuses, because Revyl moves the device's coordinates but cannot
-  switch location services. `settings permission` refuses `location-always`, `contacts-limited`, and
-  `--mode limited`. Revyl's iOS simulators refuse `camera` and `notifications`.
+  works. Revyl starts every Android device with location services on, so `settings location on`
+  succeeds there without changing anything, and `settings location off` refuses, because Revyl
+  cannot switch location services off. On iOS, `settings location on|off` refuses; grant the app
+  location with `settings permission grant location`. `settings permission` refuses
+  `location-always`, `contacts-limited`, and `--mode limited`. Revyl's iOS simulators refuse `camera` and `notifications`.
 
 The plugin refuses every other command with a reason that names the substitute. It does not
 report a refused command as a success:
 
 - `type` refuses and points at `fill`, because Revyl enters text at a point rather than into the
   field the platform happens to focus.
-- `swipe` and `gesture` refuse. Use `scroll`, which plans the path itself and sends one drag.
+- `gesture pinch`, `rotate`, `transform`, `tap`, and `drag`, two-finger `gesture pan`, and
+  `gesture pan --hold-ms` refuse, because Revyl has no multi-touch or held-drag action.
+  `gesture swipe split-view-left|split-view-right|split-view-exit` refuses with
+  `split_view_unavailable`, because a straight drag cannot enter or leave Split View.
 - `keyboard`, `clipboard`, `alert`, `fold`, `telephony`, and `tv-remote` are not supported.
 - The other `settings` refuse: `wifi`, `airplane`, `mobile-data`, `bluetooth`, `animations`,
-  `text-size`, `faceid`, `touchid`, and `fingerprint`. Revyl's devices refuse airplane mode, and the
+  `text-size`, `locale`, `timezone`, `faceid`, `touchid`, and `fingerprint`. Revyl's devices refuse airplane mode, and the
   worker has no action for the rest.
 - `reinstall` refuses, as described above.
 - `uninstall`, `apps`, `push`, `logs`, `network dump`, `artifacts`, and `recordings` are not
@@ -148,56 +163,24 @@ with the same `--state-dir`, then rerun the command. See
 
 To use a staging or private Revyl backend, set `REVYL_API_URL` to its origin, for example
 `https://backend.example.com`. It must be HTTPS; plain HTTP is accepted only for a loopback address,
-which is what a local fake of the API is for.
+which is what a local fake of the API is for. Build uploads go only to public HTTPS storage, so a
+private or staging backend that returns private storage URLs cannot install local builds.
 
 ## Use it from JavaScript
 
-Install the plugin package as a dependency of your host and pass it to a host you start yourself.
-`startAgentDevice()` runs the daemon in your process and registers the plugin objects you hand it, so
-no `plugins add` step and no `REVYL_API_KEY` in the environment are needed:
+Install and connect the plugin as described above. Use the same shell so the
+client uses the CLI's state directory and Revyl credentials:
 
 ```ts
-import { createAgentDeviceClient, startAgentDevice } from 'agent-device';
-import revyl from '@agent-device/revyl';
+import { createAgentDeviceClient, ensureDaemon } from 'agent-device';
 
-const host = await startAgentDevice({
-  stateDir: './.my-app/agent-device-state',
-  plugins: [revyl({ apiKey: 'your-api-key', apiUrl: 'https://backend.example.com' })],
-});
-
-const scope = {
-  tenant: 'revyl',
-  runId: process.env.GITHUB_RUN_ID ?? 'local-run',
-  leaseBackend: 'ios-instance',
-  leaseProvider: 'revyl',
-} as const;
-
-const lease = await host.client.leases.allocate({
-  ...scope,
-  platform: 'ios',
-  providerApp: 'https://apps.example.com/MyApp-simulator.zip',
-});
-const client = createAgentDeviceClient({ ...host.clientConfig, ...scope, leaseId: lease.leaseId });
-
-try {
-  await client.apps.open({ app: 'com.example.app' });
-  await client.capture.snapshot({ interactiveOnly: true });
-  await client.interactions.click({ selector: 'label="Continue"' });
-} finally {
-  // Releasing the lease ends the Revyl session, so a failure cannot leave a device rented.
-  // The inner finally closes the host even when the release itself fails; otherwise the embedded
-  // daemon stays alive and nothing retries the release.
-  try {
-    await host.client.leases.release({ ...scope, leaseId: lease.leaseId });
-  } finally {
-    await host.close();
-  }
-}
+await ensureDaemon();
+const client = createAgentDeviceClient({ session: 'checkout-ios' });
 ```
 
-`apiUrl` is optional and only needed for a staging or private Revyl backend. Leaving both out makes
-the plugin read `REVYL_API_KEY` from the environment, which is also the only path a CLI or MCP session
-takes when the daemon loads the plugin from the plugin store.
+If you passed `--state-dir` to the CLI, pass the same `stateDir` to both
+`ensureDaemon()` and `createAgentDeviceClient()`. Call `client.apps.open()` to start
+work on the session and rent a device.
 
 ## Troubleshoot
 

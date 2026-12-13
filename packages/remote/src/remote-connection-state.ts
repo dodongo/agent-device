@@ -1,7 +1,10 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { isCanonicalPackageName } from '@agent-device/contracts/hosted-attachment';
 import { resolveRemoteConfigPath, resolveRemoteConfigProfile } from './remote-config-core.ts';
+import type { RemoteConfigProfile } from './remote-config-schema.ts';
 import { AppError } from '@agent-device/kernel/errors';
 import {
   deviceIdentityFlag,
@@ -14,11 +17,11 @@ import {
   type DeviceTarget,
   type PublicPlatform,
 } from '@agent-device/kernel/device';
-import { publishFileSync } from '@agent-device/host-kit/file';
 import { emitDiagnostic } from '@agent-device/host-kit/diagnostics';
 import type { CliFlags } from '@agent-device/contracts/command';
 import type { LeaseDevice, LeaseDeviceSpec } from '@agent-device/contracts/client';
 import {
+  canonicalLeaseProvider,
   leaseBackendForPlatform,
   platformForLeaseBackend,
   type LeaseBackend,
@@ -30,21 +33,64 @@ import {
   leaseScopeToCommandFlags,
   leaseScopeToConnectionMetadata,
   parseLeaseDeviceKey,
+  remoteSessionRequiredError,
+  sessionIdentityDigests,
 } from '@agent-device/contracts/lease-scope';
+import {
+  activeConnectionStatePath,
+  activeRecordOwner,
+  canonicalRemoteConnectionStatePath,
+  isActiveSessionPointer,
+  isMissingPathError,
+  isMovableLegacyRecord,
+  lacksRemoteConnectionRecords,
+  legacyRemoteConnectionFileName,
+  migrateLegacyRemoteConnectionState,
+  readRecordFile,
+  recordOwnerUnknownError,
+  recordChangedError,
+  remoteConnectionRecordsDir,
+  retireRecordAtActivePointer,
+  sessionMismatchError,
+  withRemoteConnectionRecords,
+  writeActiveSessionPointer,
+  writeJsonFile,
+} from './remote-connection-records.ts';
+
+export type CloudSessionBinding = {
+  id: string;
+  baseUrl: string;
+  vendor: string;
+  transport: 'agent-device-daemon' | 'plugin';
+  plugin?: string;
+  viewerAvailable?: boolean;
+  deadlineAt: string;
+  generation: string;
+};
 
 export type RemoteConnectionState = {
   version: 1;
   session: string;
   remoteConfigPath: string;
   remoteConfigHash: string;
+  cloudSession?: CloudSessionBinding;
+  /** Identifies one publication of a direct connection. */
+  revision?: string;
   daemon?: {
     baseUrl?: string;
     transport?: CliFlags['daemonTransport'];
     serverMode?: CliFlags['daemonServerMode'];
+    /**
+     * The fingerprint of the checked target `connect` probed and found served on every link. Only
+     * the fingerprint is kept; checked RPC applies to that exact target alone.
+     */
+    checkedRpcTarget?: string;
   };
   tenant: string;
   runId: string;
   leaseId?: string;
+  /** The lease that a close on this connection ended. `artifacts` sends it while no lease is held. */
+  endedLeaseId?: string;
   leaseBackend?: LeaseBackend;
   leaseProvider?: string;
   deviceKey?: string;
@@ -72,17 +118,8 @@ export type RemoteConnectionRequestMetadata = Pick<
 >;
 
 /**
- * A resolved device projected onto the axes a remote connection records it on.
- *
- * A `DeviceInfo` carries the INTERNAL platform axis (`apple`, with `appleOs` as the OS
- * discriminant), while every field above — `platform`, `target`, `deviceKey`, `leaseBackend` —
- * speaks the PUBLIC leaf axis (`ios`/`macos`, ADR 0009). This is where the two axes meet, so those
- * fields can never disagree about which axis a device was named on. Reading `device.platform`
- * directly instead was #2962: an iOS device recorded `apple` while the connection held `ios`, and
- * the scope check compared the two and refused every iOS install and open on a proxy lease.
- *
- * Each rule it composes stays with its owning module; this answers only "which device, named how,
- * rented by whom".
+ * Projects the internal Apple family onto the public leaf axes (ADR 0009).
+ * All recorded selectors and lease labels use that same projection (#2962).
  */
 export type ConnectionDeviceScope = Readonly<{
   platform: PublicPlatform;
@@ -220,31 +257,172 @@ type RemoteConnectionDefaults = {
   flags: Partial<CliFlags>;
   runtime?: SessionRuntimeHints;
   connection?: RemoteConnectionRequestMetadata;
+  /** Set only by {@link claimRemoteConnectionDefaults}: the record it claimed, or `null` for none. */
+  claimed?: RemoteConnectionState | null;
+  cloudSession?: CloudSessionBinding;
 };
 
+/**
+ * The saved connection `session` owns, read without a change to any file.
+ *
+ * A record an older build wrote for exactly this session is reported where it is. A record that names
+ * the session but fails validation is reported as no connection and is kept. Only
+ * {@link writeRemoteConnectionState}, {@link claimRemoteConnectionState} and
+ * {@link removeRemoteConnectionState} move or remove files.
+ */
 export function readRemoteConnectionState(options: {
   stateDir: string;
   session: string;
 }): RemoteConnectionState | null {
-  const statePath = remoteConnectionStatePath(options);
-  if (!fs.existsSync(statePath)) return null;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-  } catch (error) {
-    removeInvalidRemoteConnectionState(options, error);
-    return null;
+  const observed = observeRemoteConnectionState(options);
+  return observed.kind === 'valid' ? observed.state : null;
+}
+
+export function observeRemoteConnectionState(options: {
+  stateDir: string;
+  session: string;
+}):
+  | { kind: 'absent' }
+  | { kind: 'invalid' }
+  | { kind: 'unknown' }
+  | { kind: 'valid'; state: RemoteConnectionState } {
+  const recordsDir = remoteConnectionRecordsDir(options.stateDir);
+  const canonical = canonicalRemoteConnectionStatePath(recordsDir, options.session);
+  // The older path is read first. A move links the session's own path before it retires the older
+  // one, so reads in this order find a record that another process moves between them.
+  const legacyPath = path.join(recordsDir, legacyRemoteConnectionFileName(options.session));
+  const legacy = readRecordFile(legacyPath);
+  const file = legacyPath === canonical ? legacy : readRecordFile(canonical);
+  if (file.kind === 'unknown') {
+    throw recordOwnerUnknownError(options.session, canonical, file.cause);
   }
-  if (!isRemoteConnectionState(parsed)) {
-    removeInvalidRemoteConnectionState(options);
-    return null;
+  // A record that another session's older build left at this path moves away on the next save.
+  if (file.kind === 'owned' && !isMovableLegacyRecord(recordsDir, canonical, file)) {
+    if (file.session !== options.session) {
+      throw sessionMismatchError(
+        options.session,
+        canonical,
+        'The saved connection belongs to a different session.',
+      );
+    }
+    return observedRemoteConnectionState(options.session, canonical, file.record);
   }
-  return parsed;
+  if (legacyPath !== canonical && legacy.kind === 'unknown') return { kind: 'unknown' };
+  return legacy.kind === 'owned' &&
+    legacy.session === options.session &&
+    isMovableLegacyRecord(recordsDir, legacyPath, legacy)
+    ? observedRemoteConnectionState(options.session, legacyPath, legacy.record)
+    : { kind: 'absent' };
+}
+
+/**
+ * The first step of a removal: the saved connection `session` owns, moved to its session's own path.
+ *
+ * A caller runs this before any remote teardown, so a record it cannot remove is refused before a lease
+ * ends, and finishes with {@link removeRemoteConnectionState}. `session` is `undefined` when the caller
+ * named none: the `default` session comes first, then the active-session pointer. A record that names
+ * its session but fails validation is removed on the way, and the next candidate is tried. A missing
+ * record returns `null`.
+ */
+export function claimRemoteConnectionState(options: {
+  stateDir: string;
+  session: string | undefined;
+}): RemoteConnectionState | null {
+  const { stateDir, session } = options;
+  if (lacksRemoteConnectionRecords(stateDir)) return null;
+  const sessions = session === undefined ? ['default'] : [session];
+  return withRemoteConnectionRecords(stateDir, { sessions }, () => {
+    if (session !== undefined) return claimSessionRecord({ stateDir, session }).state;
+    const claimed = claimSessionRecord({ stateDir, session: 'default' }).state;
+    if (claimed) return claimed;
+    const activeSession = activeRecordOwner(stateDir);
+    if (activeSession === undefined) return null;
+    sessions.push(activeSession);
+    return claimSessionRecord({ stateDir, session: activeSession }).state;
+  });
+}
+
+/**
+ * The session's own path and its valid record there, if any. Records an older build wrote for the
+ * session move there first, and a record there that names the session but fails validation is removed.
+ * A file there that no session is proven to own, or that another session owns, refuses the claim.
+ */
+function claimSessionRecord(options: { stateDir: string; session: string }): {
+  statePath: string;
+  state: RemoteConnectionState | null;
+} {
+  const recordsDir = remoteConnectionRecordsDir(options.stateDir);
+  const statePath = canonicalRemoteConnectionStatePath(recordsDir, options.session);
+  // A record at the name an older build wrote for this session moves to its owner's own path first.
+  // That name can also open another session's record: it can be this session's own path, or a case
+  // alias of the other session's older name. A hashed path is never a name an older build wrote.
+  migrateLegacyRemoteConnectionState({
+    stateDir: options.stateDir,
+    source: path.join(recordsDir, legacyRemoteConnectionFileName(options.session)),
+    session: options.session,
+  });
+  const file = readRecordFile(statePath);
+  if (file.kind === 'absent') return { statePath, state: null };
+  if (file.kind === 'unknown') {
+    throw recordOwnerUnknownError(options.session, statePath, file.cause);
+  }
+  // Ownership is settled before shape: a record another session owns is never removed as invalid.
+  if (file.session !== options.session) {
+    throw sessionMismatchError(
+      options.session,
+      statePath,
+      'The saved connection belongs to a different session.',
+    );
+  }
+  if (isRemoteConnectionState(file.record))
+    return { statePath, state: normalizeStoredProvider(file.record) };
+  warnInvalidRecord(options.session, statePath);
+  removeRemoteConnectionStateFile(options, statePath);
+  return { statePath, state: null };
+}
+
+function observedRemoteConnectionState(
+  session: string,
+  recordPath: string,
+  record: Record<string, unknown>,
+): { kind: 'invalid' } | { kind: 'valid'; state: RemoteConnectionState } {
+  if (isRemoteConnectionState(record)) {
+    return { kind: 'valid', state: normalizeStoredProvider(record) };
+  }
+  warnInvalidRecord(session, recordPath);
+  return { kind: 'invalid' };
+}
+
+function normalizeStoredProvider(record: RemoteConnectionState): RemoteConnectionState {
+  if (record.leaseProvider === undefined) return record;
+  return { ...record, leaseProvider: canonicalLeaseProvider(record.leaseProvider) };
+}
+
+function warnInvalidRecord(session: string, recordPath: string): void {
+  emitDiagnostic({
+    level: 'warn',
+    phase: 'remote_connection_state_invalid',
+    data: { session, recordPath },
+  });
+}
+
+/** Refuse an operation whose selected record changed before it could acquire ownership. */
+export function assertRemoteConnectionRecord(
+  location: Readonly<{ stateDir: string; session: string }>,
+  current: RemoteConnectionState | null,
+  expected: RemoteConnectionState | null,
+): void {
+  const same =
+    expected?.revision === undefined
+      ? isDeepStrictEqual(current, expected)
+      : current?.revision === expected.revision;
+  if (!same) throw recordChangedError(location);
 }
 
 export function writeRemoteConnectionState(options: {
   stateDir: string;
   state: RemoteConnectionState;
+  expected?: RemoteConnectionState | null;
   /**
    * Runs once the session record has landed, before the active-session pointer is updated. A caller
    * that was holding the lease this record names until it was durable acts here: from this point the
@@ -252,14 +430,24 @@ export function writeRemoteConnectionState(options: {
    */
   onSessionRecordCommitted?: () => void;
 }): void {
-  const statePath = remoteConnectionStatePath({
-    stateDir: options.stateDir,
-    session: options.state.session,
+  const { stateDir, state } = options;
+  fs.mkdirSync(remoteConnectionRecordsDir(stateDir), { recursive: true });
+  const needs = { sessions: [state.session], pointerWriter: state.session };
+  withRemoteConnectionRecords(stateDir, needs, () => {
+    if (options.expected !== undefined) {
+      const current = readRemoteConnectionState({ stateDir, session: state.session });
+      assertRemoteConnectionRecord({ stateDir, session: state.session }, current, options.expected);
+    }
+    retireRecordAtActivePointer(stateDir, state.session);
+    const { statePath } = claimSessionRecord({ stateDir, session: state.session });
+    writeJsonFile(statePath, {
+      ...state,
+      revision: state.cloudSession ? undefined : crypto.randomUUID(),
+      leaseProvider: canonicalLeaseProvider(state.leaseProvider),
+    });
+    options.onSessionRecordCommitted?.();
+    writeActiveSessionPointer(stateDir, state.session);
   });
-  fs.mkdirSync(path.dirname(statePath), { recursive: true });
-  writeJsonFile(statePath, options.state);
-  options.onSessionRecordCommitted?.();
-  writeJsonFile(activeConnectionStatePath(options.stateDir), { session: options.state.session });
 }
 
 export function buildRemoteConnectionDaemonState(
@@ -276,10 +464,26 @@ export function buildRemoteConnectionDaemonState(
 }
 
 export function removeRemoteConnectionState(options: { stateDir: string; session: string }): void {
-  fs.rmSync(remoteConnectionStatePath(options), { force: true });
+  if (lacksRemoteConnectionRecords(options.stateDir)) return;
+  withRemoteConnectionRecords(options.stateDir, { sessions: [options.session] }, () => {
+    removeRemoteConnectionStateFile(options, claimSessionRecord(options).statePath);
+  });
+}
+
+function removeRemoteConnectionStateFile(
+  options: { stateDir: string; session: string },
+  statePath: string,
+): void {
+  fs.rmSync(statePath, { force: true });
+  // Only a pointer is removed here. A full record an older build wrote at the pointer path leaves only
+  // through the checked move in migrateLegacyRemoteConnectionState.
   const activePath = activeConnectionStatePath(options.stateDir);
-  const activeSession = readActiveConnectionSession(options.stateDir);
-  if (activeSession === options.session) {
+  const active = readRecordFile(activePath);
+  if (
+    active.kind === 'owned' &&
+    active.session === options.session &&
+    isActiveSessionPointer(active.record)
+  ) {
     fs.rmSync(activePath, { force: true });
   }
 }
@@ -293,7 +497,7 @@ export function isRemoteConfigReferenced(options: {
   stateDir: string;
   remoteConfigPath: string;
 }): boolean {
-  const recordsDir = path.join(options.stateDir, 'remote-connections');
+  const recordsDir = remoteConnectionRecordsDir(options.stateDir);
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(recordsDir, { withFileTypes: true });
@@ -320,28 +524,74 @@ export function isRemoteConfigReferenced(options: {
   });
 }
 
-function isMissingPathError(error: unknown): boolean {
-  return (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT';
+/** Reads the named connection, or the default session and then the active-session pointer. */
+export function readRemoteConnectionDefault(options: {
+  stateDir: string;
+  session: string | undefined;
+}): RemoteConnectionState | null {
+  const { stateDir, session } = options;
+  if (session !== undefined) return readRemoteConnectionState({ stateDir, session });
+  const defaultState = readRemoteConnectionState({ stateDir, session: 'default' });
+  if (defaultState) return defaultState;
+  const activeSession = activeRecordOwner(stateDir);
+  return activeSession && activeSession !== 'default'
+    ? readRemoteConnectionState({ stateDir, session: activeSession })
+    : null;
 }
 
-/**
- * The stored connection a command runs on, and the flags it contributes.
- *
- * `session` is the session the caller named (`--session`, `AGENT_DEVICE_SESSION`, or config), or
- * `undefined` when it named none. Only a caller that named none falls back to the machine-wide
- * active-session pointer, which names whichever connection was saved last, and it is refused a
- * leased connection there (#3931).
- */
 export function resolveRemoteConnectionDefaults(options: {
-  stateDir: string;
+  state: RemoteConnectionState | null;
   session: string | undefined;
   remoteConfig?: string;
   cwd: string;
   env: Record<string, string | undefined>;
   validateRemoteConfigHash?: boolean;
-}): RemoteConnectionDefaults | null {
+}):
+  | (RemoteConnectionDefaults & { profile: RemoteConfigProfile; state: RemoteConnectionState })
+  | null {
+  const { state } = options;
+  if (!state || !matchesRequestedRemoteConfig(state, options)) return null;
+  requireLeasedConnectionSession(state, options.session);
+  const resolved = remoteConnectionDefaults(state, options);
+  return resolved ? { ...resolved.defaults, profile: resolved.profile, state } : null;
+}
+
+/**
+ * The defaults for `disconnect`, taken from the record {@link claimRemoteConnectionState} claims.
+ *
+ * The returned `claimed` record also drives the teardown, so the record is resolved once. A leased
+ * record is refused when the caller named no session. The defaults are empty when no record is
+ * claimed or the record connects through another `remoteConfig` than the one requested. A caller that
+ * already claimed the record passes it as `claimed`.
+ */
+export function claimRemoteConnectionDefaults(options: {
+  stateDir: string;
+  session: string | undefined;
+  remoteConfig?: string;
+  cwd: string;
+  env: Record<string, string | undefined>;
+  claimed?: RemoteConnectionState | null;
+}): RemoteConnectionDefaults {
+  const claimed =
+    options.claimed === undefined ? claimRemoteConnectionState(options) : options.claimed;
+  if (claimed) requireLeasedConnectionSession(claimed, options.session);
+  const selected = claimed && matchesRequestedRemoteConfig(claimed, options) ? claimed : null;
+  const defaults = remoteConnectionDefaults(selected, {
+    ...options,
+    validateRemoteConfigHash: false,
+  });
+  return { flags: {}, ...defaults?.defaults, claimed };
+}
+
+function remoteConnectionDefaults(
+  state: RemoteConnectionState | null,
+  options: {
+    cwd: string;
+    env: Record<string, string | undefined>;
+    validateRemoteConfigHash?: boolean;
+  },
+): { defaults: RemoteConnectionDefaults; profile: RemoteConfigProfile } | null {
   const validateRemoteConfigHash = options.validateRemoteConfigHash ?? true;
-  const state = selectRemoteConnectionState(options);
   if (!state) return null;
   if (
     validateRemoteConfigHash &&
@@ -354,21 +604,30 @@ export function resolveRemoteConnectionDefaults(options: {
     );
   }
   const profile = resolveConnectionProfile(state, options);
+  return { defaults: buildRemoteConnectionDefaults(state, profile), profile };
+}
+
+export function buildRemoteConnectionDefaults(
+  state: RemoteConnectionState,
+  profile: RemoteConfigProfile,
+): RemoteConnectionDefaults {
   const leaseScope = leaseScopeFromOptions(state);
+  const checkedRpcTarget = state.daemon?.checkedRpcTarget;
   return {
     runtime: state.runtime,
+    cloudSession: state.cloudSession,
     connection: leaseScopeToConnectionMetadata(leaseScope),
     flags: {
       ...profile,
       remoteConfig: state.remoteConfigPath,
       daemonBaseUrl: state.daemon?.baseUrl ?? profile.daemonBaseUrl,
-      // Deliberately not sourced from state: the daemon bearer token is never
-      // persisted to the connection-state file (ADR 0007). It is resolved
-      // from the profile here, and from the flag/env/CLI-session chain in
-      // resolveRemoteAuth (src/cli/auth-session.ts) at command dispatch time.
+      // ADR 0007: read the bearer from the profile or command credentials, separate from session state.
       daemonAuthToken: profile.daemonAuthToken,
       daemonTransport: state.daemon?.transport ?? profile.daemonTransport,
       daemonServerMode: state.daemon?.serverMode ?? profile.daemonServerMode,
+      // Only the approval `connect` recorded; daemon-client checks it names this exact target.
+      daemonRpc: checkedRpcTarget ? 'checked' : undefined,
+      daemonRpcTarget: checkedRpcTarget,
       ...leaseScopeToCommandFlags(leaseScope),
       sessionIsolation: 'tenant',
       session: state.session,
@@ -378,24 +637,8 @@ export function resolveRemoteConnectionDefaults(options: {
   };
 }
 
-function selectRemoteConnectionState(options: {
-  stateDir: string;
-  session: string | undefined;
-  remoteConfig?: string;
-  cwd: string;
-  env: Record<string, string | undefined>;
-}): RemoteConnectionState | null {
-  const state =
-    options.session === undefined
-      ? (readRemoteConnectionState({ stateDir: options.stateDir, session: 'default' }) ??
-        readActiveConnectionState({ stateDir: options.stateDir }))
-      : readRemoteConnectionState({ stateDir: options.stateDir, session: options.session });
-  if (!state || !matchesRequestedRemoteConfig(state, options)) return null;
-  requireLeasedConnectionSession(state, options.session);
-  return state;
-}
-
-function matchesRequestedRemoteConfig(
+/** Whether a stored connection is the one a requested `--remote-config`, if any, names. */
+export function matchesRequestedRemoteConfig(
   state: RemoteConnectionState,
   options: { remoteConfig?: string; cwd: string; env: Record<string, string | undefined> },
 ): boolean {
@@ -418,23 +661,31 @@ const MAX_RUN_ID_LENGTH = 128;
  * daemon reuses a lease for a matching run binding, so one session could take over, and release,
  * another's lease (#3931). Each session gets its own client and run, derived from its name, so the
  * same session finds its own lease again. A profile that names a lease the host issued keeps that
- * lease's scope.
+ * lease's scope. `stored` is the session's own saved connection: a client or run that an earlier
+ * build derived for this name is kept.
  */
 export function sessionLeaseScope(
   profile: Pick<RemoteConnectionState, 'leaseProvider' | 'leaseId' | 'clientId'> & {
     runId: string | undefined;
   },
   session: string,
+  stored?: Pick<RemoteConnectionState, 'runId' | 'clientId'>,
 ): { runId: string | undefined; clientId: string | undefined } {
   if (!isLeasedConnection(profile) || profile.leaseId !== undefined) {
     return { runId: profile.runId, clientId: profile.clientId };
   }
-  const suffix = crypto.createHash('sha256').update(session).digest('hex').slice(0, 16);
-  return {
+  const scoped = (suffix: string) => ({
     runId:
       profile.runId && `${profile.runId.slice(0, MAX_RUN_ID_LENGTH - suffix.length - 1)}.${suffix}`,
     clientId:
       profile.clientId === undefined ? suffix : `${profile.clientId.slice(0, 111)}.${suffix}`,
+  });
+  const digests = sessionIdentityDigests(session);
+  const current = scoped(digests.current);
+  const earlier = scoped(digests.earlier);
+  return {
+    runId: stored && stored.runId === earlier.runId ? earlier.runId : current.runId,
+    clientId: stored && stored.clientId === earlier.clientId ? earlier.clientId : current.clientId,
   };
 }
 
@@ -446,28 +697,17 @@ export function sessionLeaseScope(
  * last, which may be another agent's.
  */
 export function requireLeasedConnectionSession(
-  connection: Pick<RemoteConnectionState, 'leaseProvider'>,
+  connection: Pick<RemoteConnectionState, 'leaseProvider' | 'cloudSession'>,
   session: string | undefined,
 ): void {
   if (session !== undefined || !isLeasedConnection(connection)) return;
   throw remoteSessionRequiredError(connection.leaseProvider);
 }
 
-/** The refusal for a command on a leased connection that names no session. */
-export function remoteSessionRequiredError(leaseProvider: string | undefined): AppError {
-  return new AppError(
-    'INVALID_ARGS',
-    'A leased remote connection needs its session named: pass --session <name> or set AGENT_DEVICE_SESSION.',
-    {
-      reason: 'REMOTE_SESSION_REQUIRED',
-      ...(leaseProvider === undefined ? {} : { leaseProvider }),
-      hint: "Without a name, a command could reach another agent's connection on this machine.",
-    },
-  );
-}
-
-function isLeasedConnection(connection: Pick<RemoteConnectionState, 'leaseProvider'>): boolean {
-  return connection.leaseProvider !== undefined;
+function isLeasedConnection(
+  connection: Pick<RemoteConnectionState, 'leaseProvider' | 'cloudSession'>,
+): boolean {
+  return connection.leaseProvider !== undefined || connection.cloudSession !== undefined;
 }
 
 export function buildRemoteConnectionRequestMetadata(
@@ -508,39 +748,19 @@ export function hashRemoteConfigFile(configPath: string): string {
   }
 }
 
-function remoteConnectionStatePath(options: { stateDir: string; session: string }): string {
-  return path.join(
-    options.stateDir,
-    'remote-connections',
-    `${safeStateName(options.session)}.json`,
-  );
-}
-
-function activeConnectionStatePath(stateDir: string): string {
-  return path.join(stateDir, 'remote-connections', '.active-session.json');
-}
-
+/**
+ * The connection the active-session pointer names, read without a change to any file.
+ *
+ * A full record an older build wrote at the pointer path counts only when that path is the older name
+ * of the session the record names.
+ */
 export function readActiveConnectionState(options: {
   stateDir: string;
 }): RemoteConnectionState | null {
-  const session = readActiveConnectionSession(options.stateDir);
-  return session
-    ? readRemoteConnectionState({
-        stateDir: options.stateDir,
-        session,
-      })
-    : null;
-}
-
-function readActiveConnectionSession(stateDir: string): string | undefined {
-  const activePath = activeConnectionStatePath(stateDir);
-  if (!fs.existsSync(activePath)) return undefined;
-  try {
-    const parsed = JSON.parse(fs.readFileSync(activePath, 'utf8')) as Record<string, unknown>;
-    return typeof parsed.session === 'string' ? parsed.session : undefined;
-  } catch {
-    return undefined;
-  }
+  const session = activeRecordOwner(options.stateDir);
+  return session === undefined
+    ? null
+    : readRemoteConnectionState({ stateDir: options.stateDir, session });
 }
 
 export function fingerprint(value: string | undefined): string | undefined {
@@ -555,7 +775,7 @@ function resolveConnectionProfile(
     env: Record<string, string | undefined>;
     validateRemoteConfigHash?: boolean;
   },
-): Partial<CliFlags> {
+): RemoteConfigProfile {
   try {
     return resolveRemoteConfigProfile({
       configPath: state.remoteConfigPath,
@@ -571,14 +791,6 @@ function resolveConnectionProfile(
   }
 }
 
-function writeJsonFile(filePath: string, value: unknown): void {
-  publishFileSync({
-    destination: filePath,
-    contents: `${JSON.stringify(value, null, 2)}\n`,
-    mode: 0o600,
-  });
-}
-
 function sanitizeDaemonBaseUrl(value: string | undefined): string | undefined {
   if (!value) return undefined;
   const url = new URL(value);
@@ -590,29 +802,6 @@ function sanitizeDaemonBaseUrl(value: string | undefined): string | undefined {
     }
   }
   return url.toString().replace(/\/+$/, '');
-}
-
-function removeInvalidRemoteConnectionState(
-  options: { stateDir: string; session: string },
-  error?: unknown,
-): void {
-  emitDiagnostic({
-    level: 'warn',
-    phase: 'remote_connection_state_invalid',
-    data: {
-      session: options.session,
-      cause: error instanceof Error ? error.message : error ? String(error) : undefined,
-    },
-  });
-  removeRemoteConnectionState(options);
-}
-
-function safeStateName(value: string): string {
-  const safe = value.replaceAll(/[^a-zA-Z0-9._-]/g, '_');
-  if (!safe) return 'default';
-  if (safe === value) return safe;
-  const suffix = crypto.createHash('sha256').update(value).digest('hex').slice(0, 8);
-  return `${safe}-${suffix}`;
 }
 
 function isRemoteConnectionState(value: unknown): value is RemoteConnectionState {
@@ -631,13 +820,29 @@ function isRemoteConnectionState(value: unknown): value is RemoteConnectionState
     ]) &&
     hasOptionalStringFields(record, [
       'leaseId',
+      'endedLeaseId',
+      'revision',
       'leaseBackend',
       'leaseProvider',
       'deviceKey',
       'clientId',
     ]) &&
     isOptionalRemoteConnectionDaemonState(record.daemon) &&
+    isOptionalCloudSessionBinding(record.cloudSession) &&
     isOptionalRecord(record.leaseDeviceSpec)
+  );
+}
+
+function isOptionalCloudSessionBinding(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return (
+    hasStringFields(record, ['id', 'baseUrl', 'deadlineAt', 'generation']) &&
+    typeof record.vendor === 'string' &&
+    (record.viewerAvailable === undefined || typeof record.viewerAvailable === 'boolean') &&
+    ((record.transport === 'agent-device-daemon' && record.plugin === undefined) ||
+      (record.transport === 'plugin' && isCanonicalPackageName(record.plugin)))
   );
 }
 

@@ -3,12 +3,13 @@ import {
   type DurableCaptureProgress,
   type FinishOutcome,
   type LiveResourceHandle,
+  type ResourceEndedCause,
   isConfirmedCleanup,
 } from '@agent-device/contracts/durable-resource';
 import type { JsonObject } from '@agent-device/contracts/client';
 import type { ResourceOwnershipFence } from '@agent-device/contracts/platform-runtime';
 import type { DurableResourceEnvelope } from '@agent-device/contracts/durable-resource-envelope';
-import { AppError, errorMessage } from '@agent-device/kernel/errors';
+import { AppError, errorMessage, DURABLE_RESOURCE_REASONS } from '@agent-device/kernel/errors';
 import { emitDiagnostic } from '@agent-device/host-kit/diagnostics';
 import {
   completedDurableCaptureError,
@@ -31,9 +32,12 @@ export async function finishLiveDurableCapture<
   params: {
     binding: DurableCaptureSessionBinding<K, H>;
     intent: DurableCaptureFinishIntent;
+    confirmedMissing?: () => boolean;
+    signal?: AbortSignal;
+    onCompletionCommitted?(): void;
   },
   resourcePath: string,
-): Promise<C> {
+): Promise<C | DurableCaptureEnded> {
   const active = params.binding.read();
   if (!active) throw new AppError('INVALID_ARGS', definition.messages.noActive);
   let cleanupPending = false;
@@ -43,6 +47,10 @@ export async function finishLiveDurableCapture<
       fence: active.envelope.fence,
       resourcePath,
       intent: params.intent,
+      producer: true,
+      confirmedMissing: params.confirmedMissing,
+      signal: params.signal,
+      onCompletionCommitted: params.onCompletionCommitted,
       onCleanupPending: () => {
         cleanupPending = true;
       },
@@ -73,9 +81,20 @@ export async function finishDurableCaptureHandle<
     fence: ResourceOwnershipFence;
     resourcePath: string;
     intent: DurableCaptureFinishIntent;
+    producer?: true;
+    confirmedMissing?: () => boolean;
+    /** Cancels only the read-only proofs the handle makes; see `LiveResourceHandle.finish`. */
+    signal?: AbortSignal;
     onCleanupPending?(outcome: Extract<CleanupOutcome, { status: 'cleanup-pending' }>): void;
+    /** Runs when this call, not a replay, committed the completion; only that call may publish it. */
+    onCompletionCommitted?(): void;
   },
-): Promise<C> {
+): Promise<C | DurableCaptureEnded> {
+  const settleIfMissing = (lease: DurableCaptureOpenResourceFenceLease<K>): void => {
+    if (!params.confirmedMissing?.()) return;
+    transitionCleanupOutcome(lease, { status: 'already-missing' });
+    throw completedDurableCaptureError(definition.store);
+  };
   return await withDurableCaptureResourceFence({
     store: definition.store,
     resourcePath: params.resourcePath,
@@ -87,11 +106,13 @@ export async function finishDurableCaptureHandle<
     onCompleted: async ({ envelope }) => {
       let cleanup: CleanupOutcome;
       try {
-        cleanup = await params.handle.forceCleanup();
+        cleanup = params.confirmedMissing?.()
+          ? { status: 'already-missing' }
+          : await params.handle.forceCleanup();
       } catch (error) {
         cleanup = {
           status: 'cleanup-pending',
-          reason: 'cleanup-unconfirmed',
+          reason: DURABLE_RESOURCE_REASONS.cleanupUnconfirmed.reason,
           message: errorMessage(error),
         };
       }
@@ -110,21 +131,32 @@ export async function finishDurableCaptureHandle<
       throw completedDurableCaptureError(definition.store);
     },
     run: async (lease) => {
+      // A finish that has not started device or export work writes nothing for a canceled request:
+      // the record stays open, and a claim it guards stays held.
+      params.signal?.throwIfAborted();
+      settleIfMissing(lease);
       markCompletingDurableCapture(lease);
       const progress = createStopProgress(lease);
-      let finishOutcome: FinishOutcome<C>;
+      let finished: { outcome: FinishOutcome<C>; metadata?: JsonObject };
       try {
-        finishOutcome = await params.handle.finish(progress);
+        finished =
+          params.producer && definition.finishLive
+            ? await definition.finishLive(params.handle, progress, params.signal)
+            : { outcome: await params.handle.finish(progress, params.signal) };
       } catch (finishError) {
+        settleIfMissing(lease);
         await respondToFailedFinish(definition, lease, params, finishError, params.intent);
         throw finishError;
       }
-      if (finishOutcome.status === 'completed') {
-        transitionFinishOutcome(definition, lease, finishOutcome);
-        return finishOutcome.result;
+      const { outcome, metadata } = finished;
+      transitionFinishOutcome(definition, lease, outcome, metadata);
+      if (outcome.status === 'completed') {
+        params.onCompletionCommitted?.();
+        return outcome.result;
       }
-      transitionFinishOutcome(definition, lease, finishOutcome);
-      const finishError = cleanupPendingError(definition, finishOutcome);
+      if (outcome.status === 'ended') return { status: 'ended', cause: outcome.cause };
+      const finishError = cleanupPendingError(definition, outcome);
+      settleIfMissing(lease);
       await respondToFailedFinish(definition, lease, params, finishError, params.intent);
       throw finishError;
     },
@@ -138,7 +170,10 @@ async function respondToFailedFinish<K extends string, H extends LiveResourceHan
   finishError: unknown,
   intent: DurableCaptureFinishIntent,
 ): Promise<void> {
-  if (intent === 'capture' && definition.failedFinishPolicy === 'preserve-retry-material') {
+  if (
+    definition.resumeFinish?.(lease.envelope) ||
+    (intent === 'capture' && definition.failedFinishPolicy === 'preserve-retry-material')
+  ) {
     emitFailedFinishPreservedDiagnostic(definition, params, finishError);
     return;
   }
@@ -181,7 +216,7 @@ function persistCleanupPendingBestEffort<K extends string>(
   try {
     transitionCleanupOutcome(lease, {
       status: 'cleanup-pending',
-      reason: 'cleanup-unconfirmed',
+      reason: DURABLE_RESOURCE_REASONS.cleanupUnconfirmed.reason,
       message: errorMessage(cleanupError),
     });
     return undefined;
@@ -281,7 +316,7 @@ export async function cleanupDurableCaptureDescriptor<K extends string>(
     store: definition.store,
     resourcePath: params.resourcePath,
     expected: params.envelope.fence,
-    onCompleted: () => ({ status: 'already-missing' as const }),
+    onCompleted: (): CleanupOutcome => ({ status: 'already-missing' }),
     run: async (lease) => {
       const outcome = await params.cleanup();
       transitionCleanupOutcome(lease, outcome);
@@ -294,22 +329,108 @@ export function transitionCleanupOutcome<K extends string>(
   lease: DurableCaptureOpenResourceFenceLease<K>,
   outcome: CleanupOutcome,
 ): void {
-  lease.transition(isConfirmedCleanup(outcome) ? 'completed' : 'open', {
+  if (isConfirmedCleanup(outcome)) {
+    lease.transition('completed', {
+      metadata: committedMetadata(lease.envelope.metadata, {
+        cleanupStatus: outcome.status,
+        ...endedCauseMetadata(outcome.cause),
+      }),
+    });
+    return;
+  }
+  lease.transition('open', {
     metadata: {
-      ...(lease.envelope.metadata ?? {}),
-      phase: isConfirmedCleanup(outcome) ? 'completed' : 'cleanup-pending',
+      ...withoutPendingCleanupMetadata(lease.envelope.metadata),
+      phase: 'cleanup-pending',
       cleanupStatus: outcome.status,
-      ...(outcome.status === 'cleanup-pending'
-        ? {
-            cleanupPendingReason: outcome.reason,
-            ...(outcome.message ? { cleanupPendingMessage: outcome.message } : {}),
-          }
-        : {}),
+      cleanupPendingReason: outcome.reason,
+      ...(outcome.message ? { cleanupPendingMessage: outcome.message } : {}),
     },
   });
 }
 
-export function requireConfirmedDurableCaptureCleanup(
+/**
+ * The metadata every commit writes. A commit settles the record, so a cleanup an earlier attempt
+ * journaled as pending is resolved by it: its fields go, and the record never states both.
+ */
+function committedMetadata(current: JsonObject | undefined, facts: JsonObject): JsonObject {
+  return { ...withoutPendingCleanupMetadata(current), ...facts, phase: 'completed' };
+}
+
+/**
+ * A finish whose device proved the native owner ended. Its record is committed with that cause, so a
+ * retry, and a stop after recovery settled it first, read the same answer from the record.
+ */
+export type DurableCaptureEnded = Extract<FinishOutcome<never>, { status: 'ended' }>;
+
+/**
+ * The completion of a kind whose handles never report an ended owner. An ended answer from one of
+ * them breaks its own contract, so it is a bug, not an outcome to serve. No completion type has a
+ * `status` field, so the discriminant tells the two apart.
+ */
+export function requireDurableCaptureCompletion<C>(result: C | DurableCaptureEnded): C {
+  if (isDurableCaptureEnded(result))
+    throw new TypeError('This durable capture kind cannot report an ended owner');
+  return result;
+}
+
+function isDurableCaptureEnded(value: unknown): value is DurableCaptureEnded {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as { status?: unknown }).status === 'ended'
+  );
+}
+
+const ENDED_CAUSE_METADATA_KEY = 'endedCause';
+
+/** What a record settled missing keeps: the device's proof that the owner ended, when it gave one. */
+export function missingOutcomeMetadata(cause: ResourceEndedCause | undefined): JsonObject {
+  return { recoveryStatus: 'already-missing', ...endedCauseMetadata(cause) };
+}
+
+function endedCauseMetadata(cause: ResourceEndedCause | undefined): JsonObject {
+  return cause === undefined ? {} : { [ENDED_CAUSE_METADATA_KEY]: cause };
+}
+
+/**
+ * The cause a committed record settled missing with. Recovery and a stop can each settle the record
+ * first, so both write this key and every later caller reads the same answer from it. A record
+ * settled without proof, or before the cause was kept, answers nothing.
+ */
+export function readDurableCaptureEndedCause(
+  envelope: DurableResourceEnvelope<string>,
+): ResourceEndedCause | undefined {
+  if (envelope.lifecycle !== 'completed') return undefined;
+  return envelope.metadata?.[ENDED_CAUSE_METADATA_KEY] === 'boot-ended' ? 'boot-ended' : undefined;
+}
+
+/**
+ * Commits a record that recovery settled from what its owner answered. Whoever committed the record
+ * first decides its facts: a caller is served those, and this write does not overwrite them.
+ */
+export async function transitionTerminalDurableCapture<K extends string>(
+  store: DurableCaptureRecordDefinition<K, unknown>['store'],
+  params: Readonly<{
+    resourcePath: string;
+    envelope: DurableResourceEnvelope<K>;
+    metadata: JsonObject;
+  }>,
+): Promise<void> {
+  await withDurableCaptureResourceFence({
+    store,
+    resourcePath: params.resourcePath,
+    expected: params.envelope.fence,
+    onCompleted: () => undefined,
+    run: async (lease) => {
+      lease.transition('completed', {
+        metadata: committedMetadata(lease.envelope.metadata, params.metadata),
+      });
+    },
+  });
+}
+
+function requireConfirmedDurableCaptureCleanup(
   definition: Pick<DurableCaptureRecordDefinition<string, unknown>, 'displayName' | 'messages'>,
   outcome: CleanupOutcome,
 ): void {
@@ -327,7 +448,7 @@ function cleanupPendingError(
     {
       reason: outcome.reason,
       cleanupStatus: outcome.status,
-      retriable: outcome.reason !== 'ownership-fence-lost',
+      retriable: outcome.reason !== DURABLE_RESOURCE_REASONS.ownershipFenceLost.reason,
       hint: definition.messages.cleanupPendingHint,
     },
   );
@@ -337,18 +458,32 @@ export function transitionFinishOutcome<K extends string, C>(
   definition: DurableCaptureRecordDefinition<K, C>,
   lease: DurableCaptureOpenResourceFenceLease<K>,
   outcome: FinishOutcome<C>,
+  producerMetadata?: JsonObject,
 ): void {
   if (outcome.status === 'completed') {
     lease.transition('completed', {
-      metadata: {
-        ...(lease.envelope.metadata ?? {}),
+      metadata: committedMetadata(lease.envelope.metadata, {
         ...definition.completionMetadata(outcome.result),
-        phase: 'completed',
-      },
+        ...producerMetadata,
+      }),
+    });
+    return;
+  }
+  if (outcome.status === 'ended') {
+    lease.transition('completed', {
+      metadata: committedMetadata(lease.envelope.metadata, missingOutcomeMetadata(outcome.cause)),
     });
     return;
   }
   transitionCleanupOutcome(lease, outcome);
+}
+
+function withoutPendingCleanupMetadata(metadata: JsonObject | undefined): JsonObject {
+  const current = { ...metadata };
+  if (current.cleanupStatus === 'cleanup-pending') delete current.cleanupStatus;
+  delete current.cleanupPendingReason;
+  delete current.cleanupPendingMessage;
+  return current;
 }
 
 /**

@@ -1,6 +1,7 @@
 // The public API vocabulary for how a client reaches a daemon and selects a device.
 
 import type {
+  CoordinateUnit,
   DaemonLockPolicy,
   DaemonServerMode,
   DaemonTransportPreference,
@@ -18,19 +19,19 @@ import type {
 } from './remote-config-fields.ts';
 
 /**
- * Who owns the daemon on a client's state directory.
+ * The one daemon lifecycle a client config selects: `attach`. The transport connects to its registered
+ * daemon without starting, replacing, retiring or timeout-killing it, including replay/test calls.
+ * CLI/MCP can own a private daemon for one-shot replay/test; library client calls cannot.
+ * A missing daemon fails with `details.reason: 'daemon-not-running'`; an incompatible one uses
+ * `'daemon-incompatible'`.
  *
- * - `managed`: the client starts a missing daemon and replaces an incompatible one itself, and may
- *   retire a hung one after a timeout. This is the default until 0.22.
- * - `attach`: the client only connects to the daemon registered in the state directory. It never
- *   starts, replaces or kills one. A missing daemon fails with `details.reason: 'daemon-not-running'`
- *   and an incompatible one with `'daemon-incompatible'`; `ensureDaemon()` is the explicit way to
- *   start or replace one.
+ * Use `ensureDaemon()` to start or replace a detached daemon explicitly. It refuses to replace a
+ * daemon that holds another client's work.
  *
- * Independent of `daemonTransport`, `daemonServerMode` and `daemonBaseUrl`: a remote connection
- * never starts or retires a local daemon in either mode.
+ * Independent of `daemonTransport`, `daemonServerMode` and `daemonBaseUrl`: a remote connection never
+ * starts or retires a local daemon.
  */
-export type DaemonLifecycle = 'attach' | 'managed';
+export type DaemonLifecycle = 'attach';
 
 /** What a client can learn about a daemon without talking to it: how it identifies itself on disk. */
 export type DaemonIdentity = {
@@ -89,8 +90,6 @@ export type DaemonConnection = {
 
 export type AgentDeviceDaemonTransportContext = {
   authToken?: string;
-  /** How this request treats the local daemon; `managed` when omitted. */
-  daemonLifecycle?: DaemonLifecycle;
   /** See {@link DaemonBinding}. A client built with one sends this same pin on every request. */
   daemonBinding?: DaemonBinding;
   /**
@@ -109,7 +108,10 @@ export type AgentDeviceDaemonTransport = (
 
 export type AgentDeviceClientConfig = RemoteConnectionProfileFields &
   CloudProviderProfileFields & {
-    /** See `DaemonLifecycle`. */
+    /**
+     * See `DaemonLifecycle`. Only `'attach'` is accepted, and it is the default; the removed
+     * `'managed'` value fails validation instead of starting a daemon.
+     */
     daemonLifecycle?: DaemonLifecycle;
     /**
      * Pins this client to one daemon instance: every request addresses that instance, authenticates
@@ -117,6 +119,12 @@ export type AgentDeviceClientConfig = RemoteConnectionProfileFields &
      * {@link DaemonBinding}.
      */
     daemonBinding?: DaemonBinding;
+    /**
+     * The fingerprint of the checked RPC target `connect` approved. The CLI sets it from the
+     * connection record, and checked RPC then applies only to that exact target. SDK callers leave it
+     * unset.
+     */
+    daemonRpcTarget?: string;
     session?: string;
     lockPolicy?: DaemonLockPolicy;
     lockPlatform?: PlatformSelector;
@@ -129,6 +137,22 @@ export type AgentDeviceClientConfig = RemoteConnectionProfileFields &
     debug?: boolean;
     cost?: boolean;
     responseLevel?: ResponseLevel;
+    /**
+     * The unit screen geometry is read and written in; default `native`. `dp` makes an Android
+     * session publish rects, viewports, keyboard frames, and result points in density-independent
+     * pixels and read every point, distance, and pixel amount a request carries in dp too. The
+     * daemon converts at its edge, so `.ad` recordings keep physical pixels. A converted response
+     * names its unit in `coordinates`. The client refuses a dp call to a daemon that does not
+     * report `android-dp-coordinates` before sending, with `dp_coordinates_unsupported`. Apple
+     * platforms and the web publish their native unit.
+     */
+    coordinateUnit?: CoordinateUnit;
+    /**
+     * With `coordinateUnit: 'dp'`, the `pixelDensity` of an earlier `coordinates` label. The daemon
+     * converts with it only when it cannot measure the density itself: on a hosted Android device
+     * (Limrun, BrowserStack, TestMu AI, Revyl), a dp point is refused without it.
+     */
+    coordinateDensity?: number;
     iosXctestrunFile?: string;
     iosXctestDerivedDataPath?: string;
     iosXctestEnvDir?: string;
@@ -179,6 +203,8 @@ export type AgentDeviceRequestOverrides = Pick<
   | 'debug'
   | 'cost'
   | 'responseLevel'
+  | 'coordinateUnit'
+  | 'coordinateDensity'
   | 'iosXctestrunFile'
   | 'iosXctestDerivedDataPath'
   | 'iosXctestEnvDir'
@@ -191,10 +217,9 @@ export type AgentDeviceRequestOverrides = Pick<
    * daemon reset.
    *
    * The guarantee covers the daemon request, and the built-in transports enforce it; a custom
-   * transport receives the signal on its context and may implement cancellation differently. Two
-   * phases run outside it: a response-artifact download started after the response begins is not
-   * canceled, and a canceled one-shot replay still runs the existing cleanup that may tear down a
-   * daemon this client started.
+   * transport receives the signal on its context and may implement cancellation differently. One
+   * phase runs outside it: a response-artifact download started after the response begins is not
+   * canceled.
    */
   signal?: AbortSignal;
 };

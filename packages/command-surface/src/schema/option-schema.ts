@@ -16,17 +16,20 @@ export type OptionSpec = {
 };
 
 const CONFIG_EXCLUDED_FLAG_KEYS = new Set<FlagKey>([
+  'live',
+  'form',
   'config',
   'remoteConfig',
   'help',
   'version',
   'batchSteps',
-  'githubActionsArtifact',
   // A default must never switch a fill to waiting on stdin.
   'textStdin',
 ]);
 
 const ENV_EXCLUDED_FLAG_KEYS = new Set<FlagKey>([
+  'live',
+  'form',
   'appsFilter',
   'iosSimulatorDeviceSet',
   'textStdin',
@@ -35,6 +38,7 @@ const ENV_EXCLUDED_FLAG_KEYS = new Set<FlagKey>([
   'imageTag',
   'deviceMode',
   'deviceBaseline',
+  'deviceNeeds',
   'physical',
 ]);
 

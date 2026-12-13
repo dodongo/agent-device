@@ -11,6 +11,7 @@
   "findText": "app-windows",
   "querySelector": "app-windows",
   "readText": "app-windows",
+  "touchReceiver": "none",
   "snapshot": "app-windows",
   "snapshotBridge": "none",
   "screenshot": "observed-screen",
@@ -23,6 +24,8 @@
   "actionButton": "none",
   "volumeUp": "none",
   "volumeDown": "none",
+  "lockScreen": "none",
+  "unlockScreen": "none",
   "keyboardDismiss": "app-windows",
   "keyboardReturn": "none",
   "keyboardStatus": "app-windows",
@@ -37,5 +40,6 @@
   "activate": "none",
   "terminate": "none",
   "targetReset": "none",
-  "shutdown": "none"
+  "shutdown": "none",
+  "accessibilityAudit": "app-windows"
 }

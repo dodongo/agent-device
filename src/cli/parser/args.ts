@@ -1,5 +1,6 @@
 import type { CliFlags } from '@agent-device/contracts/command';
-import { AppError } from '@agent-device/kernel/errors';
+import { AppError, type ReasonTable } from '@agent-device/kernel/errors';
+import { describeAcceptedValues } from '@agent-device/kernel/source-value';
 import {
   assertCommandPositionalArity,
   getCommandSchema,
@@ -10,6 +11,7 @@ import {
   getFlagDefinition,
   getFlagDefinitions,
 } from '@agent-device/command-registry/flag-registry';
+import { HELP_REQUEST_FLAG_KEYS } from '@agent-device/command-registry/flag-groups';
 import type { FlagDefinition, FlagKey } from '@agent-device/command-registry/flag-types';
 import { applyCommandDefaults } from '@agent-device/command-registry/registry';
 import { isKnownCliCommandName } from '@agent-device/command-registry/catalog';
@@ -18,7 +20,13 @@ import {
   normalizeCliCommandAlias,
   retiredCliCommandMessage,
 } from '@agent-device/command-registry/cli-command-aliases';
-import { formatUnknownFlagMessage, suggestCommandFor } from './command-suggestions.ts';
+import {
+  formatUnknownCommandMessage,
+  formatUnknownFlagMessage,
+  hasSingleCommandSuggestion,
+  JOINED_FLAG_TOKEN_MESSAGE,
+  UNKNOWN_COMMAND_POINTER,
+} from './command-suggestions.ts';
 
 type ParsedArgs = {
   command: string | null;
@@ -51,7 +59,8 @@ export function parseArgs(argv: string[], options?: FinalizeArgsOptions): Parsed
   return finalizeParsedArgs(parseRawArgs(argv), options);
 }
 
-export function parseRawArgs(argv: string[]): RawParsedArgs {
+export function parseRawArgs(inputArgv: string[]): RawParsedArgs {
+  const argv = [...inputArgv];
   const flags: CliFlags = { json: false, help: false, version: false };
   let command: string | null = null;
   let rawCommand: string | null = null;
@@ -79,7 +88,7 @@ export function parseRawArgs(argv: string[]): RawParsedArgs {
     }
     const isLongFlag = arg.startsWith('--');
     const isShortFlag = arg.startsWith('-') && arg.length > 1;
-    if (!isLongFlag && !isShortFlag) {
+    if ((!isLongFlag && !isShortFlag) || isNegativeNumericPositional(command, positionals, arg)) {
       if (!command) {
         rawCommand = arg;
         command = normalizeCommandAlias(arg);
@@ -97,12 +106,9 @@ export function parseRawArgs(argv: string[]): RawParsedArgs {
       continue;
     }
     if (!definition) {
-      if (shouldTreatUnknownDashTokenAsPositional(command, positionals, arg)) {
-        if (!command) command = arg;
-        else positionals.push(arg);
-        continue;
-      }
-      throw new AppError('INVALID_ARGS', formatUnknownFlagMessage(token, command));
+      argv.splice(i, 1, ...splitJoinedFlagTokenOrThrow(arg, token, command));
+      i -= 1;
+      continue;
     }
 
     const parsed = parseFlagValue(definition, token, inlineValue, argv[i + 1]);
@@ -145,6 +151,15 @@ function shouldPassThroughLocalToolFlag(
   return !isFlagSupportedForCommand(definition.key, command);
 }
 
+function isFlagAcceptedForRequest(
+  key: FlagKey,
+  command: string | null,
+  helpFlag: boolean,
+): boolean {
+  if (HELP_REQUEST_FLAG_KEYS.has(key) && (helpFlag || command === 'help')) return true;
+  return isFlagSupportedForCommand(key, command);
+}
+
 function shouldPreservePostCommandArgs(command: string | null): boolean {
   return command === 'cdp';
 }
@@ -177,19 +192,14 @@ export function finalizeParsedArgs(
   // This ensures "Unknown command" errors take precedence over flag validation errors
   // However, skip this check if --help is provided, since cli.ts will handle it gracefully
   if (parsed.command && !isKnownCliCommandName(parsed.command) && !flags.help) {
-    const hint = suggestCommandFor(parsed.command);
-    const message = hint
-      ? `Unknown command: ${parsed.command}. Did you mean ${hint}?`
-      : `Unknown command: ${parsed.command}`;
-    throw new AppError('INVALID_ARGS', message);
+    throw new AppError('INVALID_ARGS', formatUnknownCommandMessage(parsed.command));
   }
 
   const disallowed = parsed.providedFlags.filter(
-    (entry) => !isFlagSupportedForCommand(entry.key, parsed.command),
+    (entry) => !isFlagAcceptedForRequest(entry.key, parsed.command, flags.help),
   );
   if (disallowed.length > 0) {
-    const unsupported = disallowed.map((entry) => entry.token);
-    const message = formatUnsupportedFlagMessage(parsed.command, unsupported);
+    const message = formatUnsupportedFlagMessage(parsed.command, disallowed);
     if (strictFlags) {
       throw new AppError('INVALID_ARGS', message);
     }
@@ -200,13 +210,13 @@ export function finalizeParsedArgs(
   }
 
   const unread = findFlagsTheActionCannotRead(parsed);
-  if (unread.length > 0) {
-    const message = formatUnreadActionFlagMessage(parsed.command, parsed.positionals[0]!, unread);
+  if (unread !== undefined) {
+    const message = formatUnreadActionFlagMessage(parsed.command, unread.action, unread.flags);
     if (strictFlags) {
       throw new AppError('INVALID_ARGS', message);
     }
     warnings.push(message);
-    for (const entry of unread) {
+    for (const entry of unread.flags) {
       delete (flags as Record<string, unknown>)[entry.key];
     }
   }
@@ -217,6 +227,7 @@ export function finalizeParsedArgs(
     }
   }
   stripFlagsTheCommandTreatsAsExplicitOnly(parsed, flags);
+  stripConfigSourcedGesturePanHold(parsed, flags);
   assertNoConflictingBackModeFlags(parsed);
   applyCommandDefaults(parsed.command, flags);
   const normalized = normalizeParsedCommandAliases({
@@ -249,6 +260,33 @@ function assertNoConflictingBackModeFlags(parsed: RawParsedArgs): void {
   );
 }
 
+// A shell that does not word-split unquoted variables (zsh) passes
+// `F="--platform ios --udid X"; agent-device snapshot $F` as one argv token.
+// Returns its pieces when every piece parses as a flag this command accepts;
+// otherwise throws the unknown-flag error, or the value error of a known piece.
+function splitJoinedFlagTokenOrThrow(arg: string, token: string, command: string | null): string[] {
+  const unknownFlag = new AppError(
+    'INVALID_ARGS',
+    /\s/.test(arg) ? JOINED_FLAG_TOKEN_MESSAGE : formatUnknownFlagMessage(token, command),
+  );
+  if (!/\s/.test(arg)) throw unknownFlag;
+  const pieces = arg.trim().split(/\s+/);
+  for (let j = 0; j < pieces.length; j += 1) {
+    const piece = pieces[j]!;
+    const [pieceToken, inlineValue] = piece.startsWith('--')
+      ? splitLongFlag(piece)
+      : [piece, undefined];
+    const definition = piece.startsWith('-')
+      ? resolveFlagDefinition(pieceToken, command)
+      : undefined;
+    if (!definition || (command !== null && !isFlagSupportedForCommand(definition.key, command))) {
+      throw unknownFlag;
+    }
+    if (parseFlagValue(definition, pieceToken, inlineValue, pieces[j + 1]).consumeNext) j += 1;
+  }
+  return pieces;
+}
+
 function splitLongFlag(flag: string): [string, string | undefined] {
   const equals = flag.indexOf('=');
   if (equals === -1) return [flag, undefined];
@@ -274,22 +312,7 @@ function parseFlagValue(
     return { value: true, consumeNext: false };
   }
   if (definition.type === 'booleanOrString') {
-    if (inlineValue !== undefined) {
-      if (inlineValue.trim().length === 0) {
-        throw new AppError(
-          'INVALID_ARGS',
-          `Flag ${token} requires a non-empty value when provided.`,
-        );
-      }
-      return { value: inlineValue, consumeNext: false };
-    }
-    if (nextArg === undefined || looksLikeFlagToken(nextArg)) {
-      return { value: true, consumeNext: false };
-    }
-    if (shouldConsumeOptionalPathValue(nextArg)) {
-      return { value: nextArg, consumeNext: true };
-    }
-    return { value: true, consumeNext: false };
+    return parseOptionalPathFlag(token, inlineValue, nextArg);
   }
 
   const value = inlineValue ?? nextArg;
@@ -300,36 +323,92 @@ function parseFlagValue(
     throw new AppError('INVALID_ARGS', `Flag ${token} requires a value.`);
   }
 
+  if (definition.type === 'stringList') {
+    return { value: value === '' ? [] : value.split(','), consumeNext: inlineValue === undefined };
+  }
   if (definition.type === 'string') {
     return { value, consumeNext: inlineValue === undefined };
   }
   if (definition.type === 'enum') {
     if (!definition.enumValues?.includes(value)) {
-      throw new AppError('INVALID_ARGS', `Invalid ${labelForFlag(token)}: ${value}`);
+      throw invalidFlagValue(definition, token, value);
     }
     return { value, consumeNext: inlineValue === undefined };
   }
-  if (value.trim().length === 0) {
-    throw new AppError('INVALID_ARGS', `Flag ${token} requires a value.`);
-  }
-  const parsed = Number(value);
-  if (!Number.isFinite(parsed)) {
-    throw new AppError('INVALID_ARGS', `Invalid ${labelForFlag(token)}: ${value}`);
-  }
-  if (typeof definition.min === 'number' && parsed < definition.min) {
-    throw new AppError('INVALID_ARGS', `Invalid ${labelForFlag(token)}: ${value}`);
-  }
-  if (typeof definition.max === 'number' && parsed > definition.max) {
-    throw new AppError('INVALID_ARGS', `Invalid ${labelForFlag(token)}: ${value}`);
-  }
   return {
-    value: definition.type === 'int' ? Math.floor(parsed) : parsed,
+    value: parseNumericFlagValue(definition, token, value),
     consumeNext: inlineValue === undefined,
   };
 }
 
+function parseOptionalPathFlag(
+  token: string,
+  inlineValue: string | undefined,
+  nextArg: string | undefined,
+): { value: string | true; consumeNext: boolean } {
+  if (inlineValue !== undefined) {
+    if (inlineValue.trim().length === 0) {
+      throw new AppError('INVALID_ARGS', `Flag ${token} requires a non-empty value when provided.`);
+    }
+    return { value: inlineValue, consumeNext: false };
+  }
+  if (nextArg === undefined || looksLikeFlagToken(nextArg)) {
+    return { value: true, consumeNext: false };
+  }
+  if (shouldConsumeOptionalPathValue(nextArg)) {
+    return { value: nextArg, consumeNext: true };
+  }
+  return { value: true, consumeNext: false };
+}
+
+function parseNumericFlagValue(definition: FlagDefinition, token: string, value: string): number {
+  if (value.trim().length === 0) {
+    throw new AppError('INVALID_ARGS', `Flag ${token} requires a value.`);
+  }
+  const parsed = Number(value);
+
+  if (
+    !Number.isFinite(parsed) ||
+    (typeof definition.min === 'number' && parsed < definition.min) ||
+    (typeof definition.max === 'number' && parsed > definition.max)
+  ) {
+    throw invalidFlagValue(definition, token, value);
+  }
+  return definition.type === 'int' ? Math.floor(parsed) : parsed;
+}
+
 function labelForFlag(token: string): string {
   return token.replace(/^-+/, '');
+}
+
+/** Why the parser refused a flag value before any command ran. */
+const FLAG_VALUE_REFUSAL_REASONS = {
+  // The value is not a number, falls outside the flag's range, or is not one of its enum values.
+  invalid: { reason: 'flag_value_invalid' },
+} as const satisfies ReasonTable<'command flags'>;
+
+function invalidFlagValue(definition: FlagDefinition, token: string, value: string): AppError {
+  // An int flag takes any number in range and floors it, so `--timeout 1.5` is accepted.
+  const accepted =
+    definition.type === 'int'
+      ? `${describeAcceptedValues({ ...definition, type: 'number' })} (rounded down to an integer)`
+      : describeAcceptedValues(definition);
+  // Echo a value only when it is a number. An enum value or arbitrary text in a
+  // numeric slot may be a credential the caller typed into the wrong place, and
+  // the flag name plus the accepted set is enough to correct it.
+  const echoValue =
+    definition.type !== 'enum' && value.trim() !== '' && Number.isFinite(Number(value));
+  return new AppError(
+    'INVALID_ARGS',
+    `Invalid ${labelForFlag(token)}${echoValue ? `: ${value}` : ''}. Expected ${accepted}.`,
+    {
+      reason: FLAG_VALUE_REFUSAL_REASONS.invalid.reason,
+      flag: token,
+      ...(definition.type === 'enum'
+        ? { allowed: definition.enumValues }
+        : { min: definition.min, max: definition.max }),
+    },
+  );
 }
 
 function looksLikeFlagToken(value: string): boolean {
@@ -354,7 +433,7 @@ function shouldConsumeOptionalPathValue(value: string): boolean {
   return false;
 }
 
-function shouldTreatUnknownDashTokenAsPositional(
+function isNegativeNumericPositional(
   command: string | null,
   positionals: string[],
   arg: string,
@@ -407,26 +486,61 @@ function stripFlagsTheCommandTreatsAsExplicitOnly(parsed: RawParsedArgs, flags: 
 }
 
 /**
+ * Drops a config/env/remote-config `holdMs` for `gesture pan` unless the command line typed it.
+ * A config default must never change a gesture kind it was not requested for: a press-oriented
+ * `"holdMs": 300` would otherwise make every one-finger pan hold first and fail every two-finger
+ * pan with INVALID_ARGS for a flag nobody passed. `gesture tap` keeps the config default, and a
+ * typed `--hold-ms` always wins.
+ */
+function stripConfigSourcedGesturePanHold(parsed: RawParsedArgs, flags: CliFlags): void {
+  if (parsed.command !== 'gesture' || parsed.positionals[0] !== 'pan') return;
+  if (parsed.providedFlags.some((entry) => entry.key === 'holdMs')) return;
+  delete (flags as Record<string, unknown>).holdMs;
+}
+
+/**
  * The typed options the selected action of a command cannot read.
  *
  * Only the options the table splits across actions are its business: a global flag such as `--json`
  * or `--no-record` is read by every action, and refusing one would refuse the command itself. A
- * command without the table, or an action it does not list, is left to the rest of the parser.
+ * command without the table, or positionals that select none of its actions, is left to the rest of
+ * the parser.
  *
  * Config, env, and remote-config defaults never appear in `providedFlags`, which is why
  * `AGENT_DEVICE_FPS=30` does not fail `record stop`: a default the action ignores was never requested.
  */
-function findFlagsTheActionCannotRead(parsed: RawParsedArgs): ParsedFlagRecord[] {
+function findFlagsTheActionCannotRead(
+  parsed: RawParsedArgs,
+): { action: string; flags: ParsedFlagRecord[] } | undefined {
   const flagsByAction = getCommandSchema(parsed.command)?.flagsByAction;
-  const action = parsed.positionals[0];
-  if (flagsByAction === undefined || action === undefined) return [];
-  if (!Object.hasOwn(flagsByAction, action)) return [];
-  const reads = flagsByAction[action];
-  if (reads === undefined) return [];
+  if (flagsByAction === undefined) return undefined;
+  const action = selectAction(Object.keys(flagsByAction), parsed.positionals);
+  const reads = action === undefined ? undefined : flagsByAction[action];
+  if (action === undefined || reads === undefined) return undefined;
   const actionScoped = new Set(Object.values(flagsByAction).flat());
-  return parsed.providedFlags.filter(
+  const flags = parsed.providedFlags.filter(
     (entry) => actionScoped.has(entry.key) && !reads.includes(entry.key),
   );
+  return flags.length > 0 ? { action, flags } : undefined;
+}
+
+/**
+ * The longest action whose words lead the positionals, so `perf cpu profile stop out.trace` selects
+ * `cpu profile stop` and `perf frames sample` selects `frames`.
+ */
+function selectAction(
+  actions: readonly string[],
+  positionals: readonly string[],
+): string | undefined {
+  let selected: { action: string; words: number } | undefined;
+  for (const action of actions) {
+    const words = action.split(' ');
+    if (selected !== undefined && words.length <= selected.words) continue;
+    if (words.every((word, index) => positionals[index] === word)) {
+      selected = { action, words: words.length };
+    }
+  }
+  return selected?.action;
 }
 
 function formatUnreadActionFlagMessage(
@@ -438,15 +552,24 @@ function formatUnreadActionFlagMessage(
   return `${command} ${action} does not read ${tokens}. Run \`${command} ${action} --help\` for the options it reads.`;
 }
 
-function formatUnsupportedFlagMessage(command: string | null, unsupported: string[]): string {
+function formatUnsupportedFlagMessage(
+  command: string | null,
+  disallowed: ParsedFlagRecord[],
+): string {
+  const unsupported = disallowed.map(({ token }) => token);
   if (!command) {
     return unsupported.length === 1
       ? `Flag ${unsupported[0]} requires a command that supports it.`
       : `Flags ${unsupported.join(', ')} require a command that supports them.`;
   }
-  return unsupported.length === 1
-    ? `Flag ${unsupported[0]} is not supported for command ${command}.`
-    : `Flags ${unsupported.join(', ')} are not supported for command ${command}.`;
+  const message =
+    unsupported.length === 1
+      ? `Flag ${unsupported[0]} is not supported for command ${command}.`
+      : `Flags ${unsupported.join(', ')} are not supported for command ${command}.`;
+  const hints = getCommandSchema(command)?.text.refusedFlagHints;
+  if (!hints) return message;
+  const details = new Set(disallowed.map(({ key }) => hints[key]).filter(Boolean));
+  return details.size > 0 ? [message, ...details].join(' ') : message;
 }
 
 // Usage text lives in cli-help.ts, which pulls the full command schema surface.
@@ -459,6 +582,16 @@ export async function usage(): Promise<string> {
 export async function usageForCommand(command: string): Promise<string | null> {
   const { buildCommandUsageText } = await import('../../commands/schema/cli-help.ts');
   return buildCommandUsageText(normalizeCommandAlias(command));
+}
+
+/**
+ * What a help read for an unknown name prints after its error line: the short
+ * pointer when the suggestion names one command, the root decision card when it
+ * lists several candidates or none.
+ */
+export async function usageForUnknownCommand(command: string): Promise<string> {
+  if (hasSingleCommandSuggestion(command)) return UNKNOWN_COMMAND_POINTER;
+  return `${await usage()}\n`;
 }
 
 /** The one-line synopsis of a command or alias, or `null` for an unknown or retired name. */

@@ -6,7 +6,7 @@ extension RunnerTests {
     Response(
       ok: false,
       error: ErrorPayload(
-        code: "INVALID_ARGS",
+        code: RunnerWireErrorCode.invalidArgs,
         message: "\(commandName) requires direction up|down|left|right"
       )
     )
@@ -21,7 +21,7 @@ extension RunnerTests {
     return Response(
       ok: false,
       error: ErrorPayload(
-        code: "INVALID_ARGS",
+        code: RunnerWireErrorCode.invalidArgs,
         message: "\(commandName) durationMs must be between 0 and 10000"
       )
     )
@@ -49,7 +49,7 @@ extension RunnerTests {
       durationMs: durationMs,
       message: message,
       synthesizedContext: context,
-      synthesized: (profile: scrollDragProfile(releaseBehavior: releaseBehavior), policyKind: .scroll)
+      synthesizedProfile: scrollDragProfile(releaseBehavior: releaseBehavior)
     )
 #else
     return try executeDragGesture(
@@ -64,8 +64,10 @@ extension RunnerTests {
 #endif
   }
 
-  /// Shared coordinate drag execution. Callers that pass `synthesized` take the iOS synthesized
-  /// lane with that profile and fallback policy; the rest perform an XCTest coordinate drag.
+  /// Shared coordinate drag execution. On iOS, callers that pass `synthesizedProfile` take the
+  /// synthesized lane with that profile, and a failed synthesis refuses; the rest perform an XCTest
+  /// coordinate drag. Off iOS no synthesized lane exists, so every caller performs the XCTest
+  /// coordinate drag, with the profile only choosing its hold.
   @MainActor
   func executeDragGesture(
     activeApp: XCUIApplication,
@@ -76,17 +78,17 @@ extension RunnerTests {
     durationMs: Double?,
     message: String,
     synthesizedContext: SynthesizedCoordinateContext? = nil,
-    synthesized: (profile: SynthesizedDragProfile, policyKind: SynthesizedGesturePolicyKind)? = nil
+    synthesizedProfile: SynthesizedDragProfile? = nil
   ) throws -> Response {
     let durationMs = durationMs ?? runnerDefaultDragDurationMs
     let commandName = dragCommandName(message: message)
     guard x.isFinite, y.isFinite, x2.isFinite, y2.isFinite else {
       return Response(
         ok: false,
-        error: ErrorPayload(code: "INVALID_ARGS", message: "\(commandName) requires finite coordinates")
+        error: ErrorPayload(code: RunnerWireErrorCode.invalidArgs, message: "\(commandName) requires finite coordinates")
       )
     }
-    if let synthesized, let synthesizedResponse = try executeSynthesizedDragGesture(
+    if let synthesizedProfile, let synthesizedResponse = try executeSynthesizedDragGesture(
       activeApp: activeApp,
       x: x,
       y: y,
@@ -95,8 +97,7 @@ extension RunnerTests {
       durationMs: durationMs,
       message: message,
       context: synthesizedContext,
-      policyKind: synthesized.policyKind,
-      profile: synthesized.profile
+      profile: synthesizedProfile
     ) {
       return synthesizedResponse
     }
@@ -106,14 +107,14 @@ extension RunnerTests {
       y: y,
       x2: x2,
       y2: y2,
-      holdDuration: synthesized == nil
+      holdDuration: synthesizedProfile == nil
         ? coordinateDragHoldDuration()
-        : synthesizedSwipeFallbackHoldDuration(durationMs: durationMs),
+        : profiledCoordinateDragHoldDuration(durationMs: durationMs),
       message: message
     )
   }
 
-  /// Callers own the hold duration; only synthesized fallback attaches `fallback` evidence.
+  /// Callers own the hold duration.
   @MainActor
   private func executeCoordinateDrag(
     activeApp: XCUIApplication,
@@ -122,8 +123,7 @@ extension RunnerTests {
     x2: Double,
     y2: Double,
     holdDuration: TimeInterval,
-    message: String,
-    fallback: GestureFallback? = nil
+    message: String
   ) throws -> Response {
     let dragPoints = try keyboardAvoidingDragPoints(app: activeApp, x: x, y: y, x2: x2, y2: y2)
     let dragFrame = try resolvedDragVisualizationFrame(
@@ -146,7 +146,7 @@ extension RunnerTests {
     if let response = unsupportedResponse(for: outcome) {
       return response
     }
-    return gestureResponse(message: message, timing: timing, frame: .drag(dragFrame), fallback: fallback)
+    return gestureResponse(message: message, timing: timing, frame: .drag(dragFrame))
   }
 
   @MainActor
@@ -159,7 +159,6 @@ extension RunnerTests {
     durationMs: Double,
     message: String,
     context: SynthesizedCoordinateContext?,
-    policyKind: SynthesizedGesturePolicyKind,
     profile: SynthesizedDragProfile
   ) throws -> Response? {
 #if os(iOS)
@@ -173,11 +172,10 @@ extension RunnerTests {
       context: context
     )
     else {
-      logSynthesizedGesturePolicyDecision(kind: policyKind, context: context, fallbackAttempted: false)
       return Response(
         ok: false,
         error: ErrorPayload(
-          code: "INVALID_ARGS",
+          code: RunnerWireErrorCode.invalidArgs,
           message: "\(dragCommandName(message: message)) could not resolve a finite synthesized coordinate frame"
         )
       )
@@ -191,7 +189,7 @@ extension RunnerTests {
       referenceWidth: Double(plan.context.geometry.windowOnScreen.rect.width),
       referenceHeight: Double(plan.context.geometry.windowOnScreen.rect.height)
     )
-    switch try performSynthesizedGesture(activeApp, kind: policyKind, context: plan.context, synthesize: {
+    switch try performSynthesizedGesture({
       try synthesizedDragAt(
         app: activeApp,
         x: plan.points.x,
@@ -205,17 +203,6 @@ extension RunnerTests {
     }) {
     case .performed(let timing):
       return gestureResponse(message: message, timing: timing, frame: .drag(dragFrame))
-    case .xctestFallback(let fallbackMessage, let hint):
-      return try executeCoordinateDrag(
-        activeApp: activeApp,
-        x: plan.points.x,
-        y: plan.points.y,
-        x2: plan.points.x2,
-        y2: plan.points.y2,
-        holdDuration: synthesizedSwipeFallbackHoldDuration(durationMs: durationMs),
-        message: message,
-        fallback: GestureFallback(strategy: "xctest-coordinate-drag", message: fallbackMessage, hint: hint)
-      )
     case .refused(_, let refusal):
       return refusalResponse(refusal)
     }

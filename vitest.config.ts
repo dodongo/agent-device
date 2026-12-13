@@ -87,14 +87,19 @@ export const SETUP_FILES = [
   'src/__tests__/hermetic-env-setup.ts',
   'src/__tests__/hermetic-signal-setup.ts',
   'src/__tests__/process-memo-setup.ts',
+  'src/__tests__/replay-plugin-setup.ts',
 ];
+
+// Redirects TMPDIR to one per-run directory for the whole invocation (all
+// projects, every worker), names the run's checkout-local directory, and removes
+// both once at the end — see the file for why a single global hook beats per-file
+// cleanup here. Imported by vitest.mutation.config.ts: a test that needs the
+// checkout-local directory fails on CI in a lane that leaves this out.
+export const GLOBAL_SETUP = ['scripts/vitest-tmpdir-global-setup.ts'];
 
 export default defineConfig({
   test: {
-    // Redirects TMPDIR to one per-run directory for the whole invocation (all
-    // projects, every worker) and removes it once at the end — see the file
-    // for why a single global hook beats per-file cleanup here.
-    globalSetup: ['scripts/vitest-tmpdir-global-setup.ts'],
+    globalSetup: GLOBAL_SETUP,
     // Wall-clock discipline: unit tests must not wait real time. Measured
     // 2026-07-04: the suite's duration was bounded by files sleeping through
     // production timeout budgets. slowTestThreshold surfaces creep in local
@@ -133,6 +138,7 @@ export default defineConfig({
           // unit suite without waking every ad-hoc *.test.ts under scripts/.
           include: [
             'src/**/*.test.ts',
+            'website/src/components/site/dither-host.test.ts',
             'packages/*/src/**/*.test.ts',
             // The maestro conformance projection is test-tree code beside its harness; its own
             // test stays in the fast lane rather than the node:test conformance script.
@@ -197,6 +203,8 @@ export default defineConfig({
             // helper families are rebuilt through the shared release/size-report owner.
             'scripts/__tests__/prepare-publish-assets.test.ts',
             'scripts/__tests__/build-package-xcuitest.test.ts',
+            // The release local runner's xctestrun portability rule, over the plist shape Xcode writes.
+            'scripts/__tests__/ios-local-runner-xctestrun.test.ts',
             // The packager's Swift comment scanner: pure string transform, and the only place a
             // literal that looks like a comment (a URL, a raw or multi-line literal) is proven
             // to survive packaging before the npm package ships unbuildable Swift.
@@ -220,6 +228,7 @@ export default defineConfig({
             'scripts/__tests__/release-version.test.ts',
             'scripts/__tests__/release-plan.test.ts',
             'scripts/__tests__/release-publish.test.ts',
+            'scripts/__tests__/install-workspace-replay-plugins.test.ts',
             'scripts/ios-snapshot-benchmark/*.test.ts',
             // The perf suite's pure logic, without a device.
             'scripts/perf/*.test.ts',
@@ -243,10 +252,14 @@ export default defineConfig({
             // The Android failed-step evidence reader: it replays adb output through the probe
             // seam, so the crash/process/activity selectors need no emulator to be pinned.
             'test/integration/android-emulator-e2e/device-evidence.test.ts',
+            'test/integration/android-emulator-e2e/live-automation-scenario.test.ts',
             'test/integration/android-emulator-e2e/live-ime-window.test.ts',
             // The Home/Recents surface-transition wait (#4710): replays scripted captures through
             // the capture seam under fake timers, so the deadline and delayed change need no emulator.
             'test/integration/android-emulator-e2e/live-surface-transition.test.ts',
+            // The Back snapshot-diff wait: replays scripted diffs through the step seam under fake
+            // timers, so the chained diffs and the deadline need no emulator.
+            'test/integration/android-emulator-e2e/live-snapshot-transition.test.ts',
             // The same wait driven through the real scenario wiring with a scripted device (#4710
             // review): proves Home and Recents poll via the scenario, not just the helper.
             'test/integration/android-emulator-e2e/live-automation-scenario.test.ts',
@@ -352,7 +365,6 @@ export default defineConfig({
         '**/types.ts',
         'src/sdk/**',
         'src/bin.ts',
-        'src/client/client-types.ts',
         'src/core/interactor-types.ts',
         'packages/remote/src/remote-config.ts',
       ],

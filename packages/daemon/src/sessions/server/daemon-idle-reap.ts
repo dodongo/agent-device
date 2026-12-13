@@ -1,6 +1,5 @@
 import {
   DAEMON_LIFECYCLE_REASONS,
-  DAEMON_SHUTTING_DOWN_REASON,
   DAEMON_QUIESCE_COMMAND,
   readDaemonLifecycleFence,
   type DaemonLifecycleCensus,
@@ -11,6 +10,7 @@ import { emitDiagnostic } from '@agent-device/host-kit/diagnostics';
 import { timingSafeStringEqual } from '@agent-device/host-kit/transport';
 import type { DaemonResponse } from '@agent-device/kernel/contracts';
 import { AppError, normalizeError } from '@agent-device/kernel/errors';
+import { shouldLockSessionExecution } from '../../core/daemon-command-registry.ts';
 import type { DaemonInvokeFn, DaemonRequest } from '../../core/daemon-request.ts';
 import type { LeaseRegistry } from '../../resources/lease-registry.ts';
 import type { SessionStore } from '../../core/session-store.ts';
@@ -203,7 +203,7 @@ export function daemonShuttingDownResponse(): DaemonResponse {
     error: {
       code: 'COMMAND_FAILED',
       message: 'Daemon is shutting down.',
-      details: { reason: DAEMON_SHUTTING_DOWN_REASON },
+      details: { reason: DAEMON_LIFECYCLE_REASONS.shuttingDown.reason },
     },
   };
 }
@@ -217,6 +217,7 @@ export function createDaemonLifecycleAdmission(params: {
   inFlightRequestCount: () => number;
   /** Whether the daemon has yet to build the drain path `drain` runs. */
   startingUp: () => boolean;
+  startupRecovered?: Promise<void>;
   /** Starts the drain once, after sending the response. */
   drain: () => void;
   /** Who owns this process and may close it. */
@@ -280,6 +281,11 @@ export function createDaemonLifecycleAdmission(params: {
         return refuse(new AppError('UNAUTHORIZED', 'Invalid daemon token.'));
       }
       if (req.command === DAEMON_QUIESCE_COMMAND) return leave(req);
+      if (
+        params.startingUp() &&
+        (req.command === 'lease_allocate' || shouldLockSessionExecution(req.command))
+      )
+        await params.startupRecovered;
       return admitting ? await handler(req) : daemonShuttingDownResponse();
     },
   };
@@ -297,14 +303,14 @@ function isHeld(census: DaemonLifecycleCensus): boolean {
 
 function busy(census: DaemonLifecycleCensus): AppError {
   return new AppError('COMMAND_FAILED', 'Daemon is busy and was not asked to leave.', {
-    reason: DAEMON_LIFECYCLE_REASONS.busy,
+    reason: DAEMON_LIFECYCLE_REASONS.busy.reason,
     ...census,
   });
 }
 
 function instanceMismatch(): AppError {
   return new AppError('COMMAND_FAILED', 'A lifecycle request names a different daemon instance.', {
-    reason: DAEMON_LIFECYCLE_REASONS.instanceMismatch,
+    reason: DAEMON_LIFECYCLE_REASONS.instanceMismatch.reason,
   });
 }
 
@@ -312,6 +318,6 @@ function ownerEmbedded(): AppError {
   return new AppError(
     'COMMAND_FAILED',
     'A host process owns this daemon, so only that host can retire it.',
-    { reason: DAEMON_LIFECYCLE_REASONS.ownerEmbedded },
+    { reason: DAEMON_LIFECYCLE_REASONS.ownerEmbedded.reason },
   );
 }

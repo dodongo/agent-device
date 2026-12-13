@@ -15,7 +15,10 @@ enum CommandType: String, Codable, CaseIterable {
   case findText
   case querySelector
   case readText
+  /// Hit-tests the screen at a point and reads the receiving element up to the target's frame.
+  case touchReceiver
   case snapshot
+  case accessibilityAudit
   case screenshot
   case backInApp
   case home
@@ -24,6 +27,8 @@ enum CommandType: String, Codable, CaseIterable {
   case actionButton
   case volumeUp
   case volumeDown
+  case lockScreen
+  case unlockScreen
   case keyboardDismiss
   case keyboardReturn
   case keyboardStatus
@@ -78,7 +83,7 @@ enum CommandLaunchPolicy: Equatable {
   case mayLaunch
 }
 
-/// Runner command traits — see CONTEXT.md ("Runner command traits").
+/// Runner command traits.
 ///
 /// Single source of truth for how the runner classifies one request. Each fact names the one
 /// decision that reads it, so opting a command out of a decision is a declaration about that
@@ -249,11 +254,14 @@ struct Command: Codable {
   let selectorValue: String?
   /// `querySelector` only: answer the lean per-element hittability read instead of a node.
   let hittabilityProbe: Bool?
+  /// `touchReceiver` only: the frame of the element the press means to reach.
+  let targetRect: SnapshotRect?
   let allowNonHittableCoordinateFallback: Bool?
   let delayMs: Int?
   let textEntryMode: String?
   let action: String?
   let includesKeyboard: Bool?
+  let displayViewport: Bool?
   let x: Double?
   let y: Double?
   let button: String?
@@ -302,7 +310,8 @@ extension Command {
          .keyboardDismiss, .keyboardReturn, .sequence, .gesture:
       return .interaction
 
-    case .findText, .readText, .gestureViewport, .keyboardStatus:
+    case .findText, .readText, .touchReceiver, .gestureViewport, .keyboardStatus,
+         .accessibilityAudit:
       return .appRead(retainsJournalResponseJson: true)
 
     case .snapshot:
@@ -332,7 +341,9 @@ extension Command {
     case .pasteboardWrite:
       return .deviceState
 
-    case .actionButton, .volumeUp, .volumeDown:
+    // The lock screen belongs to the system: activating the session app first would dismiss the
+    // lock screen `lockScreen` shows, or bring forward the app `unlockScreen` must leave in place.
+    case .actionButton, .volumeUp, .volumeDown, .lockScreen, .unlockScreen:
       return .presentedSurfaceMutation
 
     case .querySelector:
@@ -426,6 +437,9 @@ struct SequenceStep: Codable {
   /// For `tap` steps on iOS non-tv: use the synthesized HID fast path instead of the
   /// drag-based XCUICoordinate path, matching the individual command behavior.
   let synthesized: Bool?
+  /// For a synthesized `tap` step after the first of one press series, in any chunk: on a
+  /// simulator its contact goes down no sooner than 50 ms after the series' previous tap lifted.
+  var continuesSeries: Bool? = nil
 }
 
 /// Per-step result for a `sequence` response. `ok:false` carries the failing step's
@@ -501,6 +515,7 @@ struct TargetActivationFactPayload: Codable {
 }
 
 struct DataPayload: Codable {
+  var auditIssues: [NativeAuditIssuePayload]?
   var message: String?
   var imageBase64: String?
   var text: String?
@@ -555,9 +570,6 @@ struct DataPayload: Codable {
   /// readable. Absent when the key carries none, or there is no key to read.
   var keyboardReturnKeyLabel: String?
   var orientation: String?
-  var gestureFallback: String?
-  var gestureFallbackMessage: String?
-  var gestureFallbackHint: String?
   // Scroll keyboard avoidance evidence (#2500): the swipe was clipped to the band above an
   // on-screen keyboard, and where that band ended. `referenceHeight` already names the clipped axis.
   var keyboardAvoided: Bool?
@@ -597,6 +609,31 @@ struct DataPayload: Codable {
   var matchCount: Int?
   var hittable: Bool?
   var rect: SnapshotRect?
+  /// The `touchReceiver` read: `measured` beside `receiverChain`, `windowed` when the app does
+  /// not fill the screen, or `failed` when the hit test or a read failed.
+  var receiverRead: String?
+  /// The element hit-tested at the point, then its ancestors, nearest first, up to the first
+  /// one whose frame holds the target's frame.
+  var receiverChain: [TouchReceiverElementPayload]?
+}
+
+/// One element of a `touchReceiver` chain, in screen points.
+struct TouchReceiverElementPayload: Codable, Equatable {
+  let identifier: String?
+  let label: String?
+  let rect: SnapshotRect
+
+  init?(_ entry: [String: Any]) {
+    guard let rect = entry["rect"] as? [String: Any],
+      let x = (rect["x"] as? NSNumber)?.doubleValue,
+      let y = (rect["y"] as? NSNumber)?.doubleValue,
+      let width = (rect["width"] as? NSNumber)?.doubleValue,
+      let height = (rect["height"] as? NSNumber)?.doubleValue
+    else { return nil }
+    self.identifier = entry["identifier"] as? String
+    self.label = entry["label"] as? String
+    self.rect = SnapshotRect(x: x, y: y, width: width, height: height)
+  }
 }
 
 /// Mirrors the TS `FillVerificationTarget`; its nullable identity fields encode as explicit nulls.

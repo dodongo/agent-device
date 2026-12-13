@@ -28,7 +28,10 @@ import {
   executeAndroidTouchHelperPlan,
   readAndroidTouchHelperViewportReading,
 } from '../touch-helper.ts';
-import { ANDROID_SNAPSHOT_HELPER_FIXTURE_ARTIFACT } from './test-utils/android-snapshot-helper.ts';
+import {
+  ANDROID_SNAPSHOT_HELPER_FIXTURE_ARTIFACT,
+  trustedInstalledSnapshotHelperResult,
+} from './test-utils/android-snapshot-helper.ts';
 import {
   ANDROID_TOUCH_HELPER_MANIFEST as manifest,
   androidTouchHelperResultRecord as resultRecord,
@@ -372,13 +375,8 @@ test('a provider artifact that mismatches the live session helper stops it and r
       // Artifact B is already current on the device, so no install happens: the session started
       // by artifact A must be invalidated by the helper-identity guard, not the install path.
       exec: async (args) => {
-        if (args.includes('--show-versioncode')) {
-          return {
-            exitCode: 0,
-            stdout: `package:${providerArtifact.manifest.packageName} versionCode:999999`,
-            stderr: '',
-          };
-        }
+        const installedHelper = trustedInstalledSnapshotHelperResult(args, providerArtifact);
+        if (installedHelper) return installedHelper;
         instrumentArgs = [...args];
         return {
           exitCode: 0,
@@ -443,13 +441,8 @@ test('a same-version artifact with a different sha stops the live session and ru
       // A is reported already current by versionCode, so no install occurs: only the sha in the
       // session helper identity can reveal that the live session runs B's binary.
       exec: async (args) => {
-        if (args.includes('--show-versioncode')) {
-          return {
-            exitCode: 0,
-            stdout: `package:${artifactA.manifest.packageName} versionCode:999999`,
-            stderr: '',
-          };
-        }
+        const installedHelper = trustedInstalledSnapshotHelperResult(args, artifactA);
+        if (installedHelper) return installedHelper;
         instrumentArgs = [...args];
         return {
           exitCode: 0,
@@ -799,10 +792,12 @@ test('fresh helper focus answers app guards while system windows retain ANR diag
       windowType: systemWindow ? '3' : '1',
     });
   });
-  const runAdb = vi.fn(async () => ({
+  const runAdb = vi.fn(async (_device: unknown, args: readonly string[]) => ({
     exitCode: 0,
     stderr: '',
-    stdout: 'mCurrentFocus=Window{1 u0 Application Not Responding: com.example.app}',
+    stdout: args.includes('processes')
+      ? '  *APP* UID 10146 ProcessRecord{9b0c5a1 4563:com.example.app/u0a146}\n    packageList={com.example.app}'
+      : 'mCurrentFocus=Window{1 u0 Application Not Responding: com.example.app}',
   }));
   const observer = createAndroidObservationAdapter({
     runAdb,
@@ -820,7 +815,10 @@ test('fresh helper focus answers app guards while system windows retain ANR diag
         packageName: manifest.packageName,
         instrumentationRunner: manifest.instrumentationRunner,
       });
-      assert.deepEqual(await observer.readBlockingDialog(device), { status: 'clear' });
+      assert.deepEqual(await observer.readBlockingDialog(device), {
+        status: 'clear',
+        focusedPackage: 'com.example.app',
+      });
       assert.equal(
         await observer.readAppFocus(device, 'com.example.app', { requireNoBlockingDialog: true }),
         true,
@@ -830,7 +828,7 @@ test('fresh helper focus answers app guards while system windows retain ANR diag
       const blocked = await observer.readBlockingDialog(device);
       assert.equal(blocked.status, 'dialog');
       if (blocked.status === 'dialog') assert.equal(blocked.focus.package, 'com.example.app');
-      assert.equal(runAdb.mock.calls.length, 1);
+      assert.equal(runAdb.mock.calls.length, 2);
     },
   );
 });

@@ -5,41 +5,15 @@ import {
   toAppErrorCode,
   type AppErrorCode,
   type DispatchDisclosure,
+  type ReasonTable,
 } from '@agent-device/kernel/errors';
 import crypto from 'node:crypto';
-import {
-  ALERT_BUTTON_NOT_FOUND_RUNNER_CODE,
-  ALERT_NOT_FOUND_RUNNER_CODE,
-  ALERT_UNRESOLVED_RUNNER_CODE,
-} from '@agent-device/contracts/alert-contract';
-import type { DeviceRotation } from '@agent-device/contracts/device';
-import type { SnapshotPreferredBackend } from '@agent-device/kernel/snapshot';
-import type { ClickButton } from '@agent-device/contracts/click-button';
 import type {
-  CoordinateTapTextInputEvidence,
-  ElementSelectorKey,
-} from '@agent-device/contracts/interactor-types';
-import type { GesturePlan } from '@agent-device/contracts/gesture-plan-types';
-import type { ScrollDirection } from '@agent-device/contracts/scroll-gesture';
-import type { ScrollReleaseBehavior } from '@agent-device/contracts/scroll-command';
+  RunnerCommand,
+  RunnerSequenceOrientation,
+  RunnerSequenceStep,
+} from './runner-command-types.ts';
 import { getRequestSignal, isRequestCanceled } from './host.ts';
-
-/**
- * The runner's own code for "an earlier command exceeded the execution watchdog and its abandoned
- * main-thread work is still draining" (#1105). It is transient by construction — past the wedge
- * threshold the runner escalates to `RUNNER_WEDGED` instead — so every host path must publish it
- * as retriable.
- */
-export const RUNNER_BUSY_RUNNER_CODE = 'RUNNER_BUSY';
-
-/**
- * The runner's own code for the command that just tripped the execution watchdog: its main-thread
- * work was abandoned and the thread is now occupied (#2552). Unlike `RUNNER_BUSY` (a fast refusal
- * of a *later* command), this is the error the *stalling* command itself returns, so it is the only
- * typed signal available before any refusal happens. Not retriable: the wait already elapsed and an
- * immediate retry would only meet `RUNNER_BUSY`.
- */
-export const MAIN_THREAD_TIMEOUT_RUNNER_CODE = 'MAIN_THREAD_TIMEOUT';
 
 /**
  * The runner's own code for refusing a repeat of a `commandId` it already finished, when that
@@ -47,7 +21,8 @@ export const MAIN_THREAD_TIMEOUT_RUNNER_CODE = 'MAIN_THREAD_TIMEOUT';
  * command ran for the repeat. It is therefore silent about the runner's main thread, and a caller
  * must not read it as drained occupancy ({@link runnerMainThreadOccupancyReport}).
  */
-export const COMMAND_ALREADY_FINISHED_RUNNER_CODE = 'COMMAND_ALREADY_FINISHED';
+export const COMMAND_ALREADY_FINISHED_RUNNER_CODE: RunnerTableErrorCode =
+  'COMMAND_ALREADY_FINISHED';
 
 /** The longest readiness preflight a ready runner session pays before a conservative command. */
 export const RUNNER_READY_PREFLIGHT_TIMEOUT_MS = 1_000;
@@ -56,174 +31,14 @@ export const RUNNER_READY_PREFLIGHT_TIMEOUT_MS = 1_000;
  * The runner's own code for a command it refused because abandoned main-thread work has occupied it
  * past the wedge threshold (#1105). Like `RUNNER_BUSY`, the refused command never ran.
  */
-export const RUNNER_WEDGED_RUNNER_CODE = 'RUNNER_WEDGED';
+export const RUNNER_WEDGED_RUNNER_CODE: RunnerTableErrorCode = 'RUNNER_WEDGED';
 
-/**
- * The runner's own code for a read whose session app is not running. No runner read launches the
- * app — a bare launch would drop the payload of a launch still pending, such as a deep link held
- * behind SpringBoard's confirmation — so the runner refuses any command carrying its read-only
- * trait, including a mutation's leading read (a gesture's viewport read, a selector's resolving
- * capture). Only the iOS runner refuses (`#if os(iOS)`); the macOS, tvOS and visionOS runners keep the
- * activate repair. The refusal describes one poll: the launch that confirmation releases may still be
- * starting when the next read arrives, so it is retriable for a `wait`, while the transport reads
- * it as a definite answer and never resends it.
- */
-const APP_NOT_RUNNING_RUNNER_CODE = 'APP_NOT_RUNNING';
-
-export type RunnerCommand = {
-  coordinateTapTextInputEvidence?: CoordinateTapTextInputEvidence;
-  command:
-    | 'tap'
-    | 'mouseClick'
-    | 'longPress'
-    | 'drag'
-    | 'remotePress'
-    | 'type'
-    | 'swipe'
-    // Fused frame-resolve + drag scroll (non-tvOS). Intentionally mutating in runner command
-    // traits so it routes through single-send, command-id tracking, and lost-response status
-    // recovery like other gestures.
-    | 'scroll'
-    // macOS-only frame-resolve + desktop wheel scroll. Kept distinct from `scroll` so mobile
-    // touch drag semantics remain stable.
-    | 'desktopScroll'
-    | 'findText'
-    | 'querySelector'
-    | 'readText'
-    | 'snapshot'
-    | 'screenshot'
-    | 'backInApp'
-    | 'home'
-    | 'rotate'
-    | 'gesture'
-    | 'gestureViewport'
-    | 'appSwitcher'
-    | 'actionButton'
-    | 'volumeUp'
-    | 'volumeDown'
-    | 'keyboardDismiss'
-    | 'keyboardReturn'
-    // Reads the software keyboard and the focused field's return key. A read: it reports what is on
-    // screen, and presses nothing.
-    | 'keyboardStatus'
-    | 'alert'
-    | 'sequence'
-    | 'recordStart'
-    | 'recordStop'
-    | 'status'
-    | 'uptime'
-    // The session app's XCUIApplication.state by name. A lifecycle read: it skips the activation
-    // preflight, so it reports the state the app is in rather than the one a repair leaves.
-    | 'appState'
-    // Reads the Simulator AX bridge tree in the runner process, off its journal and command queue.
-    | 'snapshotBridge'
-    // Sets the device's general pasteboard from the runner's own process: a simulator's
-    // `simctl pbcopy` only promises its data from a process that exits before anything reads it.
-    | 'pasteboardWrite'
-    | 'activate'
-    | 'terminate'
-    | 'targetReset'
-    | 'shutdown';
-  commandId?: string;
-  statusCommandId?: string;
-  appBundleId?: string;
-  text?: string;
-  selectorKey?: ElementSelectorKey;
-  selectorValue?: string;
-  /** `querySelector` only: answer the lean per-element hittability read instead of a node. */
-  hittabilityProbe?: boolean;
-  allowNonHittableCoordinateFallback?: boolean;
-  delayMs?: number;
-  textEntryMode?: 'append' | 'replace';
-  action?: 'get' | 'accept' | 'dismiss';
-  includesKeyboard?: boolean;
-  x?: number;
-  y?: number;
-  button?: ClickButton;
-  remoteButton?: 'select' | 'menu' | 'home' | 'up' | 'down' | 'left' | 'right';
-  x2?: number;
-  y2?: number;
-  durationMs?: number;
-  /** Remaining request budget for runner work that performs bounded XCTest queries. */
-  timeoutMs?: number;
-  direction?: ScrollDirection;
-  amount?: number;
-  pixels?: number;
-  scrollReleaseBehavior?: ScrollReleaseBehavior;
-  orientation?: DeviceRotation;
-  /** Canonical pointer samples planned by the portable gesture runtime. */
-  gesturePlan?: GesturePlan;
-  outPath?: string;
-  fps?: number;
-  interactiveOnly?: boolean;
-  /** Pin the snapshot capture backend (same-backend evidence probes). */
-  preferredBackend?: SnapshotPreferredBackend;
-  /**
-   * Read accessibility custom actions for merged leaves. Opt-in: each element
-   * costs its own AX round trip, and the runner pins the private-AX backend
-   * because no other backend can carry them.
-   */
-  customActions?: boolean;
-  observeOnly?: boolean;
-  depth?: number;
-  scope?: string;
-  raw?: boolean;
-  fullscreen?: boolean;
-  inlineScreenshot?: boolean;
-  synthesized?: boolean;
-  /**
-   * The lit panel's display and native box in points, sent only for a multi-panel device on a
-   * command that resolves a screen (ADR 0025).
-   */
-  litPanel?: { displayId: number; widthPt: number; heightPt: number };
-  sequenceOrientation?: RunnerSequenceOrientation;
-  steps?: RunnerSequenceStep[];
-  snapshotBridge?: RunnerSnapshotBridgeRequest;
-};
-
-/**
- * One request to the Simulator AX bridge reader that the runner serves. `target` names the foreground
- * process of `appBundleId`. `describe` reads that process's tree under the guest bridge's own bounds,
- * and refuses a process other than `expectedPid` and `expectedProcessStartTime` as a stale target, so
- * it cannot be sent without them.
- */
-export type RunnerSnapshotBridgeRequest =
-  | { verb: 'target'; requestId: string; maxDurationMs?: number }
-  | {
-      verb: 'describe';
-      requestId: string;
-      generation: string;
-      expectedPid: number;
-      expectedProcessStartTime: string;
-      maxDepth?: number;
-      maxNodes?: number;
-      maxDurationMs?: number;
-      maxResponseBytes?: number;
-      nativeLevelsHint?: number;
-      /**
-       * System surface host executables whose running process on this Simulator refuses the read with
-       * `system-surface-host-present`. The runner names its own Simulator.
-       */
-      surfaceHostExecutables?: readonly string[];
-    };
-
-/**
- * One allowlisted coordinate gesture step inside a fused `sequence` runner command.
- * The kind set is intentionally narrow (tap/doubleTap/longPress) and validated on both the
- * daemon and runner sides — see `parseRunnerSequenceResult` below (the single interpretation point).
- */
-export type RunnerSequenceStep = {
-  kind: 'tap' | 'doubleTap' | 'longPress';
-  x: number;
-  y: number;
-  durationMs?: number;
-  pauseMs?: number;
-  /**
-   * For `tap` steps on iOS non-tv: use the synthesized HID tap (synthesizedTapAt) fast path
-   * instead of the drag-based XCUICoordinate tapAt, matching the individual `tap` command.
-   */
-  synthesized?: boolean;
-};
+export type {
+  RunnerCommand,
+  RunnerSequenceOrientation,
+  RunnerSequenceStep,
+  RunnerSnapshotBridgeRequest,
+} from './runner-command-types.ts';
 
 export function resolveRunnerRequestSignal(options: {
   requestId?: string;
@@ -292,210 +107,325 @@ export function resolveRunnerStartupSignal(
 /**
  * The code the XCTest runner answers with when it declines to place a scroll gesture under the
  * on-screen keyboard (#2500). It is the runner's own vocabulary, so it is declared here beside the
- * set that keeps it off the wire, and the Apple scroll owner matches it on `details.runnerErrorCode`
- * rather than on error text.
+ * table row that keeps it off the wire, and the Apple scroll owner matches it on
+ * `details.runnerErrorCode` rather than on error text.
  */
-export const SCROLL_KEYBOARD_OCCLUDES_SURFACE_RUNNER_CODE = 'SCROLL_KEYBOARD_OCCLUDES_SURFACE';
-
-/** The Apple runner left the visible keyboard alone. */
-export const KEYBOARD_DISMISS_UNAVAILABLE_RUNNER_CODE = 'KEYBOARD_DISMISS_UNAVAILABLE';
-
-/** A Return attempt on the focused input could not be confirmed. */
-export const KEYBOARD_RETURN_UNAVAILABLE_RUNNER_CODE = 'KEYBOARD_RETURN_UNAVAILABLE';
+export const SCROLL_KEYBOARD_OCCLUDES_SURFACE_RUNNER_CODE: RunnerTableErrorCode =
+  'SCROLL_KEYBOARD_OCCLUDES_SURFACE';
 
 /**
- * The runner's own code refusing a press of a hardware or Siri Remote control its target cannot
- * perform. Today that is the Action Button on an iPhone or iPad model without one: the daemon admits
- * `action-button` for every iPhone and iPad and lets the runner answer whether the hardware is there.
- * A volume key on a simulator and a remote button off tvOS are refused by runtime admission before the
- * runner is reached, so those refusals carry `unsupported-device-kind` and `unsupported-platform-leaf`.
- * Each refusal comes from the press helper answering false, which it does before pressing anything, so
- * the reply proves nothing was sent. One code covers the family because the recovery is one question —
- * does this target have that control — and the message names the control.
- */
-export const HARDWARE_CONTROL_UNAVAILABLE_RUNNER_CODE = 'HARDWARE_CONTROL_UNAVAILABLE';
-
-/**
- * The runner's own code refusing macOS `back` when the app's tree exposes no in-app back control. The
- * refusal answered with no code at all before, which left the caller reading prose; it keeps the
- * `COMMAND_FAILED` code such a code-less reply always produced.
- */
-export const IN_APP_BACK_CONTROL_UNAVAILABLE_RUNNER_CODE = 'IN_APP_BACK_CONTROL_UNAVAILABLE';
-
-/**
- * The codes the XCTest runner answers with when a resolved-display capture it was asked to make did
- * not happen (#2728): no window resolved so no display could be named, the resolved window named no
- * display, or the resolved display handed back an image it could not encode upright. The runner emits
- * them from every consumer of that helper — the `screenshot` command's fallback, `record start`'s
- * required first frame, and an optional visual check such as the `back` fallback's before/after
- * sample. They are the runner's own vocabulary, so they are declared here beside the set that keeps
- * them off the wire; a required capture fails closed on them rather than falling back to a screen
- * nobody is on, and an optional one reports the refusal as an unknown. Only the `screenshot` route
- * consumes the set for its own simctl-to-runner decision, but the set names the whole family.
- */
-const RUNNER_SCREEN_WINDOW_UNRESOLVED_RUNNER_CODE = 'APP_SCREEN_WINDOW_UNRESOLVED';
-const RUNNER_SCREEN_UNRESOLVED_RUNNER_CODE = 'APP_SCREEN_UNRESOLVED';
-const RUNNER_SCREEN_CAPTURE_UNRENDERABLE_RUNNER_CODE = 'APP_SCREEN_CAPTURE_UNRENDERABLE';
-const RUNNER_SCREEN_OFF_LIT_PANEL_RUNNER_CODE = 'APP_SCREEN_OFF_LIT_PANEL';
-
-/**
- * Every runner code meaning "this capture did not happen", covering the display, the image, and the
- * panel: on a foldable, a target app whose windows are all on the dark panel is refused.
- */
-export const RUNNER_SCREEN_CAPTURE_REFUSAL_RUNNER_CODES: ReadonlySet<string> = new Set([
-  RUNNER_SCREEN_WINDOW_UNRESOLVED_RUNNER_CODE,
-  RUNNER_SCREEN_UNRESOLVED_RUNNER_CODE,
-  RUNNER_SCREEN_CAPTURE_UNRENDERABLE_RUNNER_CODE,
-  RUNNER_SCREEN_OFF_LIT_PANEL_RUNNER_CODE,
-]);
-
-/**
- * The runner's own code refusing a coordinate `fill` whose point identified no text input (#1721).
- * The synthesized first-responder replacement this route would otherwise take has no element, so its
- * clear and its typed text reach whichever field already holds focus. The runner refuses before
- * dispatching the focus tap, so the reply proves nothing ran.
- */
-export const NO_TEXT_INPUT_AT_POINT_RUNNER_CODE = 'NO_TEXT_INPUT_AT_POINT';
-
-/**
- * The runner code refusing a coordinate `fill` whose pre-tap input lookup could not answer on the
- * degraded channel. Like NO_TEXT_INPUT_AT_POINT it answers before the focus tap, and it is not a
- * claim that the point has no input — only that the runner could not tell.
- */
-export const TEXT_INPUT_PROBE_UNAVAILABLE_RUNNER_CODE = 'TEXT_INPUT_PROBE_UNAVAILABLE';
-
-/**
- * The runner codes for a synthesized long press, scroll, or planned gesture on iOS; the CLI `swipe` is
- * a planned fling gesture.
+ * The runner codes for a synthesized tap, long press, scroll, or planned gesture on iOS; the CLI `swipe` is
+ * a planned fling gesture. Both are rows of {@link RUNNER_ERROR_CODES}.
  * NOT_DISPATCHED: the event synthesis refused before any of its events reached XCTest, so the
  * command sent nothing. OUTCOME_UNKNOWN: failed after its events reached XCTest, so it may have run;
  * the runner never falls back to repeat it. Any other refusal, a platform one included, keeps
  * UNSUPPORTED_OPERATION.
  */
-const SYNTHESIZED_GESTURE_NOT_DISPATCHED_RUNNER_CODE = 'SYNTHESIZED_GESTURE_NOT_DISPATCHED';
-const SYNTHESIZED_GESTURE_OUTCOME_UNKNOWN_RUNNER_CODE = 'SYNTHESIZED_GESTURE_OUTCOME_UNKNOWN';
+const SYNTHESIZED_GESTURE_OUTCOME_UNKNOWN_RUNNER_CODE: RunnerTableErrorCode =
+  'SYNTHESIZED_GESTURE_OUTCOME_UNKNOWN';
 
 /**
- * The runner codes for an iOS `back` swipe. BACK_SWIPE_NO_CHANGE: the swipe was sent and the screen
- * did not change. BACK_SWIPE_UNVERIFIED: the swipe was sent but the screen kept changing before it
- * or could not be sampled after it. Both ran the swipe, so they stay `unknown`.
- * BACK_SWIPE_NOT_DISPATCHED: the swipe was refused before any touch went down.
+ * The runner codes for an iOS `back` swipe, rows of {@link RUNNER_ERROR_CODES}. BACK_SWIPE_NO_CHANGE:
+ * the swipe was sent and the screen did not change. BACK_SWIPE_UNVERIFIED: the swipe was sent but
+ * the screen kept changing before it or could not be sampled after it. Both ran the swipe, so they
+ * stay `unknown`. BACK_SWIPE_NOT_DISPATCHED: the swipe was refused before any touch went down.
  */
-const BACK_SWIPE_NO_CHANGE_RUNNER_CODE = 'BACK_SWIPE_NO_CHANGE';
-const BACK_SWIPE_UNVERIFIED_RUNNER_CODE = 'BACK_SWIPE_UNVERIFIED';
-const BACK_SWIPE_NOT_DISPATCHED_RUNNER_CODE = 'BACK_SWIPE_NOT_DISPATCHED';
+const BACK_SWIPE_NO_CHANGE_RUNNER_CODE: RunnerTableErrorCode = 'BACK_SWIPE_NO_CHANGE';
 
 /**
- * Runner codes that classify a failure for the host without renaming it on the wire. They stay
- * `COMMAND_FAILED` unless `DIAGNOSTIC_RUNNER_ERROR_WIRE_CODES` names the code the caller already
- * reads the family under, and survive as `details.runnerErrorCode`, which is what family policy
- * reads: `RUNNER_BUSY` for retriable contention, `ALERT_NOT_FOUND` for an alert that is not there
- * yet, the scroll keyboard refusal for a surface the runner declined to swipe under the keys, and
- * the retriable `APP_NOT_RUNNING` for a read the runner refused rather than launch the session app.
+ * One row per runner error code: the single declaration of what the host does with a reported
+ * code, replacing the four parallel maps this file used to keep. A new runner refusal is one row
+ * here: `pnpm generate:runner-error-codes` writes the Swift `RunnerWireErrorCode` enum from the
+ * keys, and the `runner-error-codes` gate fails while the generated file is stale. A row holds:
+ * - `dispatched`: what the reply proves about reaching the device — refusals answer before the
+ *   command runs (selector refusals included; `INVALID_ARGS` comes only from request decoding,
+ *   ahead of any gesture); every other code, and a reply without one, is `unknown`.
+ * - `reason`: the `details.reason` a consumer acts on instead of `details.runnerErrorCode`; the
+ *   union below is derived from the rows.
+ * - `diagnosticOnly`: the code classifies a failure without renaming it on the wire — it stays
+ *   `COMMAND_FAILED` unless `wireCode` names the family code the caller already reads (the
+ *   keyboard and hardware refusals stay `UNSUPPORTED_OPERATION`) — and survives as
+ *   `details.runnerErrorCode`, which family policy reads (`RUNNER_BUSY` retriable contention,
+ *   `ALERT_NOT_FOUND`, the scroll keyboard refusal, retriable `APP_NOT_RUNNING`).
  */
-const DIAGNOSTIC_ONLY_RUNNER_ERROR_CODES: ReadonlyMap<
-  string,
-  Readonly<{ retriable?: true }>
-> = new Map([
-  [RUNNER_BUSY_RUNNER_CODE, { retriable: true }],
-  [MAIN_THREAD_TIMEOUT_RUNNER_CODE, {}],
-  [APP_NOT_RUNNING_RUNNER_CODE, { retriable: true }],
-  [ALERT_NOT_FOUND_RUNNER_CODE, {}],
-  [SCROLL_KEYBOARD_OCCLUDES_SURFACE_RUNNER_CODE, {}],
-  [KEYBOARD_DISMISS_UNAVAILABLE_RUNNER_CODE, {}],
-  [KEYBOARD_RETURN_UNAVAILABLE_RUNNER_CODE, {}],
-  [HARDWARE_CONTROL_UNAVAILABLE_RUNNER_CODE, {}],
-  [IN_APP_BACK_CONTROL_UNAVAILABLE_RUNNER_CODE, {}],
-  [SYNTHESIZED_GESTURE_NOT_DISPATCHED_RUNNER_CODE, {}],
-  [SYNTHESIZED_GESTURE_OUTCOME_UNKNOWN_RUNNER_CODE, {}],
-  [BACK_SWIPE_NO_CHANGE_RUNNER_CODE, {}],
-  [BACK_SWIPE_UNVERIFIED_RUNNER_CODE, {}],
-  [BACK_SWIPE_NOT_DISPATCHED_RUNNER_CODE, {}],
-  ...[...RUNNER_SCREEN_CAPTURE_REFUSAL_RUNNER_CODES].map((code) => [code, {}] as const),
-]);
+export type RunnerErrorCodeRow = Readonly<{
+  dispatched: DispatchDisclosure;
+  reason?: string;
+  diagnosticOnly?: Readonly<{
+    retriable?: boolean;
+    wireCode?: AppErrorCode;
+  }>;
+}>;
 
 /**
- * Diagnostic-only codes that keep the wire code their command already refuses with instead of
- * `COMMAND_FAILED`: the keyboard-dismiss, keyboard-return and hardware-control refusals stay
- * `UNSUPPORTED_OPERATION`, the code each of those commands already refuses with. A macOS in-app back
- * that found no control is absent here on purpose: that refusal carried no code at all, which the host
- * read as `COMMAND_FAILED`, and adding a row must not move the command to a new code.
+ * The `details.reason` values the host publishes for Apple runner failures: the reasons the rows of
+ * {@link RUNNER_ERROR_CODES} map runner codes to (the runner itself writes no reason), and the
+ * refusals this module raises before or around a runner exchange.
  */
-const DIAGNOSTIC_RUNNER_ERROR_WIRE_CODES: ReadonlyMap<string, AppErrorCode> = new Map([
-  [KEYBOARD_DISMISS_UNAVAILABLE_RUNNER_CODE, 'UNSUPPORTED_OPERATION'],
-  [KEYBOARD_RETURN_UNAVAILABLE_RUNNER_CODE, 'UNSUPPORTED_OPERATION'],
-  [HARDWARE_CONTROL_UNAVAILABLE_RUNNER_CODE, 'UNSUPPORTED_OPERATION'],
-]);
+export const RUNNER_ERROR_REASONS = {
+  // The runner was still busy with an earlier command and refused this one; retry it.
+  runnerBusy: { reason: 'runner_busy' },
+  // The command's work on the app's main thread did not finish in time, so it may have run.
+  mainThreadTimeout: { reason: 'runner_main_thread_timeout' },
+  // A coordinate `fill` point identified no text input, so nothing was tapped or typed.
+  noTextInputAtPoint: { reason: 'no_text_input_at_point', commands: ['fill'] },
+  // The runner could not tell whether a coordinate `fill` point holds a text input; nothing was tapped.
+  textInputProbeUnavailable: { reason: 'text_input_probe_unavailable', commands: ['fill'] },
+  // The runner refused the gesture before its events reached XCTest, so nothing was sent.
+  synthesizedGestureNotDispatched: { reason: 'synthesized_gesture_not_dispatched' },
+  // The gesture failed after its events reached XCTest, so it may have run.
+  synthesizedGestureOutcomeUnknown: { reason: 'synthesized_gesture_outcome_unknown' },
+  // The back swipe ran and left the app's screen unchanged.
+  backSwipeNoChange: { reason: 'back_swipe_no_change', commands: ['back'] },
+  // The back swipe ran, but the screen was already changing or could not be sampled afterwards.
+  backSwipeUnverified: { reason: 'back_swipe_unverified', commands: ['back'] },
+  // The back swipe was refused before it reached the device.
+  backSwipeNotDispatched: { reason: 'back_swipe_not_dispatched', commands: ['back'] },
+  // A Return on the focused input could not be confirmed; a tap on the field may have landed.
+  keyboardReturnUnavailable: { reason: 'keyboard_return_unavailable' },
+  // The target has no such hardware control, such as an Action Button, so nothing was pressed.
+  hardwareControlUnavailable: { reason: 'hardware_control_unavailable' },
+  // On macOS, the app's accessibility tree exposes no in-app back control.
+  inAppBackControlUnavailable: { reason: 'in_app_back_control_unavailable', commands: ['back'] },
+  // Apple's audit failed while a system alert covered the app; answer the alert, then retry.
+  nativeAuditBlockedByAlert: { reason: 'native_audit_blocked_by_alert', commands: ['audit'] },
+  // The runner build does not require a listener token; rebuild it with this agent-device version.
+  tokenUnsupported: { reason: 'runner_token_unsupported' },
+  // The daemon refused a runner action sequence before sending it, so nothing reached the device.
+  sequenceInvalid: { reason: 'runner_sequence_invalid' },
+  // Another request took over the Apple runner session before this command was sent.
+  sessionOwnershipChanged: { reason: 'runner_session_ownership_changed' },
+} as const satisfies ReasonTable<'apple runner'>;
+
+export const RUNNER_ERROR_CODES = {
+  INVALID_ARGS: { dispatched: 'no' },
+  ELEMENT_NOT_FOUND: { dispatched: 'no' },
+  ELEMENT_OFFSCREEN: { dispatched: 'no' },
+  AMBIGUOUS_MATCH: { dispatched: 'no' },
+  OBSERVATION_UNAVAILABLE: { dispatched: 'no' },
+  // Transient by construction (#1105) — past the wedge threshold the runner escalates to
+  // RUNNER_WEDGED — so every host path publishes this refusal as retriable.
+  RUNNER_BUSY: {
+    dispatched: 'no',
+    reason: RUNNER_ERROR_REASONS.runnerBusy.reason,
+    diagnosticOnly: { retriable: true },
+  },
+  RUNNER_WEDGED: { dispatched: 'no' },
+  // A repeat of a `commandId` the runner already finished, when that command keeps no response body
+  // to replay. Nothing ran for the repeat, but only the runner knows whether an earlier send of that
+  // id reached the device, so the disclosure stays `unknown`.
+  COMMAND_ALREADY_FINISHED: { dispatched: 'unknown' },
+  // A read whose session app is not running: no runner read launches the app (a bare launch would
+  // drop a pending launch's payload), so the runner refuses the read-only command. The refusal
+  // describes one poll, so it is retriable for a `wait` while the transport never resends it.
+  APP_NOT_RUNNING: { dispatched: 'no', diagnosticOnly: { retriable: true } },
+  MAIN_THREAD_TIMEOUT: {
+    // This is the answer the stalling command itself gives: its main-thread work was abandoned and the
+    // thread is now occupied (#2552), so the command may have run. Unlike RUNNER_BUSY, the fast refusal
+    // of a later command, this is the only typed signal available before any refusal happens. It is not
+    // retriable: the wait already elapsed and an immediate retry would only meet RUNNER_BUSY.
+    dispatched: 'unknown',
+    reason: RUNNER_ERROR_REASONS.mainThreadTimeout.reason,
+    diagnosticOnly: {},
+  },
+  SCROLL_KEYBOARD_OCCLUDES_SURFACE: { dispatched: 'no', diagnosticOnly: {} },
+  ALERT_NOT_FOUND: { dispatched: 'no', diagnosticOnly: {} },
+  // The XCUITest runner refused an `accept` or `dismiss` because no button on the alert fits the
+  // action: `dismiss` found no label on its decline list, and tapping anything else could answer an
+  // affirmative (#3627). The refusal is made in the button choice, before any activation.
+  ALERT_BUTTON_NOT_FOUND: { dispatched: 'no' },
+  // Required alert acquisition failed or exhausted its deadline. It establishes no absence and
+  // activates nothing.
+  ALERT_UNRESOLVED: { dispatched: 'no' },
+  // A coordinate `fill` whose point identified no text input (#1721). The synthesized first-responder
+  // replacement this route would otherwise take has no element, so its clear and its typed text reach
+  // whichever field already holds focus. The refusal answers before the focus tap.
+  NO_TEXT_INPUT_AT_POINT: {
+    dispatched: 'no',
+    reason: RUNNER_ERROR_REASONS.noTextInputAtPoint.reason,
+  },
+  // A coordinate `fill` whose pre-tap input lookup could not answer on the degraded channel. Like
+  // NO_TEXT_INPUT_AT_POINT it answers before the focus tap, and it is not a claim that the point has
+  // no input — only that the runner could not tell.
+  TEXT_INPUT_PROBE_UNAVAILABLE: {
+    dispatched: 'no',
+    reason: RUNNER_ERROR_REASONS.textInputProbeUnavailable.reason,
+  },
+  // Refused before the gesture's events reached XCTest, so the command sent nothing.
+  SYNTHESIZED_GESTURE_NOT_DISPATCHED: {
+    dispatched: 'no',
+    reason: RUNNER_ERROR_REASONS.synthesizedGestureNotDispatched.reason,
+    diagnosticOnly: {},
+  },
+  // Failed after the gesture's events reached XCTest, so it may have run.
+  SYNTHESIZED_GESTURE_OUTCOME_UNKNOWN: {
+    dispatched: 'unknown',
+    reason: RUNNER_ERROR_REASONS.synthesizedGestureOutcomeUnknown.reason,
+    diagnosticOnly: {},
+  },
+  // The swipe ran and left the app's screen unchanged.
+  BACK_SWIPE_NO_CHANGE: {
+    dispatched: 'unknown',
+    reason: RUNNER_ERROR_REASONS.backSwipeNoChange.reason,
+    diagnosticOnly: {},
+  },
+  // The swipe ran, but the screen kept changing on its own beforehand or could not be sampled after.
+  BACK_SWIPE_UNVERIFIED: {
+    dispatched: 'unknown',
+    reason: RUNNER_ERROR_REASONS.backSwipeUnverified.reason,
+    diagnosticOnly: {},
+  },
+  BACK_SWIPE_NOT_DISPATCHED: {
+    dispatched: 'no',
+    reason: RUNNER_ERROR_REASONS.backSwipeNotDispatched.reason,
+    diagnosticOnly: {},
+  },
+  // The Apple runner left the visible keyboard alone: it exposes no dismiss key, and a background tap
+  // is never attempted, so the refusal proves nothing was pressed.
+  KEYBOARD_DISMISS_UNAVAILABLE: {
+    dispatched: 'no',
+    reason: 'keyboard_dismiss_unavailable',
+    diagnosticOnly: { wireCode: 'UNSUPPORTED_OPERATION' },
+  },
+  // A Return attempt on the focused input could not be confirmed. The row keeps `unknown`: the
+  // sole-text-field route taps the field before typing the return, so a refusal can follow a tap that
+  // landed.
+  KEYBOARD_RETURN_UNAVAILABLE: {
+    dispatched: 'unknown',
+    reason: RUNNER_ERROR_REASONS.keyboardReturnUnavailable.reason,
+    diagnosticOnly: { wireCode: 'UNSUPPORTED_OPERATION' },
+  },
+  // A press of a hardware or Siri Remote control this target cannot perform. Today that is the Action
+  // Button on an iPhone or iPad model without one: the daemon admits `action-button` for every iPhone
+  // and iPad and lets the runner answer whether the hardware is there. A volume key on a simulator and
+  // a remote button off tvOS are refused by runtime admission before the runner is reached, so those
+  // refusals carry `unsupported-device-kind` and `unsupported-platform-leaf`. The press helper answers
+  // false before pressing anything, so the reply proves nothing was sent. One code covers the family
+  // because the recovery is one question — does this target have that control — and the message names
+  // the control.
+  HARDWARE_CONTROL_UNAVAILABLE: {
+    dispatched: 'no',
+    reason: RUNNER_ERROR_REASONS.hardwareControlUnavailable.reason,
+    diagnosticOnly: { wireCode: 'UNSUPPORTED_OPERATION' },
+  },
+  // The two `lock-screen` outcomes the iOS runner reports after its dispatch, so either may have
+  // changed the screen. The reasons are the spellings LOCK_SCREEN_REASONS declares in
+  // contracts/device-rotation.ts, which the Android owner raises too; a literal keeps that module
+  // out of this one's eager closure, as KEYBOARD_DISMISS_UNAVAILABLE does for its reason.
+  // SpringBoard still reports the previous lock state after the lock button or the unlock swipe.
+  LOCK_SCREEN_UNVERIFIED: {
+    dispatched: 'unknown',
+    reason: 'lock-screen-unverified',
+    diagnosticOnly: {},
+  },
+  // The unlock swipe raised a passcode prompt. The runner typed nothing, so the screen stays locked.
+  LOCK_SCREEN_SECURE: {
+    dispatched: 'unknown',
+    reason: 'lock-screen-secure',
+    diagnosticOnly: { wireCode: 'UNSUPPORTED_OPERATION' },
+  },
+  // macOS `back` where the app's tree exposes no in-app back control. That refusal answered with no
+  // code at all before, which left the caller reading prose, and the host read the reply as
+  // `COMMAND_FAILED`. There is no wire-code override on purpose: the `UNSUPPORTED_OPERATION` family is
+  // the wrong home for it and this row must not move the command to a code its callers never saw.
+  IN_APP_BACK_CONTROL_UNAVAILABLE: {
+    dispatched: 'no',
+    reason: RUNNER_ERROR_REASONS.inAppBackControlUnavailable.reason,
+    diagnosticOnly: {},
+  },
+  // `audit` asked a runner that cannot run Apple's audit for it: an OS older than iOS 17, or a
+  // platform other than iOS. The host reads the code and answers with the heuristic findings alone,
+  // so the row publishes no reason. It keeps `unknown`, the disclosure it had before the table.
+  NATIVE_AUDIT_UNAVAILABLE: {
+    dispatched: 'unknown',
+    diagnosticOnly: { wireCode: 'UNSUPPORTED_OPERATION' },
+  },
+  // Apple's audit failed while a system alert covered the app. The runner names the alert and its
+  // hint tells the caller to answer it. The audit types the runner requests change nothing in the
+  // app, so the reply proves no effect reached it.
+  NATIVE_AUDIT_BLOCKED_BY_ALERT: {
+    dispatched: 'no',
+    reason: RUNNER_ERROR_REASONS.nativeAuditBlockedByAlert.reason,
+    diagnosticOnly: {},
+  },
+  // The four runner codes meaning "this capture did not happen" (#2728), covering the display, the
+  // image, and the panel. The runner emits them from every consumer of its one screen-capture helper —
+  // the `screenshot` command's fallback, `record start`'s required first frame, and an optional visual
+  // check such as the `back` fallback's before/after sample. A required capture fails closed on them
+  // rather than falling back to a screen nobody is on, and an optional one reports the refusal as an
+  // unknown. Only the `screenshot` route reads the family for its own simctl-to-runner decision.
+  // No window resolved, so no display could be named.
+  APP_SCREEN_WINDOW_UNRESOLVED: { dispatched: 'no', diagnosticOnly: {} },
+  // The resolved window named no display, the window list could not be read or placed, or the
+  // lit-panel walk found no window and recorded an XCTest issue.
+  APP_SCREEN_UNRESOLVED: { dispatched: 'no', diagnosticOnly: {} },
+  // The resolved display handed back an image it could not encode upright.
+  APP_SCREEN_CAPTURE_UNRENDERABLE: { dispatched: 'no', diagnosticOnly: {} },
+  // On a foldable, every window of the target app is on the dark panel.
+  APP_SCREEN_OFF_LIT_PANEL: { dispatched: 'no', diagnosticOnly: {} },
+} as const satisfies Record<string, RunnerErrorCodeRow>;
 
 /**
- * `details.reason` for the runner codes a consumer acts on, so it reads one field instead of
- * `details.runnerErrorCode`, which stays for the runner's own vocabulary. Both the codes that stay
- * off the wire and the codes that travel under their own name are answered from this one table.
+ * A code with a row in {@link RUNNER_ERROR_CODES}. The code constants are typed with it, so a
+ * constant naming no row fails to compile. Runner codes the host passes through unclassified get
+ * no row here; {@link RUNNER_PASS_THROUGH_CODES} declares them.
  */
-const RUNNER_REPORTED_ERROR_REASONS: ReadonlyMap<string, RunnerReportedErrorReason> = new Map([
-  [RUNNER_BUSY_RUNNER_CODE, 'runner_busy'],
-  [MAIN_THREAD_TIMEOUT_RUNNER_CODE, 'runner_main_thread_timeout'],
-  [NO_TEXT_INPUT_AT_POINT_RUNNER_CODE, 'no_text_input_at_point'],
-  [TEXT_INPUT_PROBE_UNAVAILABLE_RUNNER_CODE, 'text_input_probe_unavailable'],
-  [SYNTHESIZED_GESTURE_NOT_DISPATCHED_RUNNER_CODE, 'synthesized_gesture_not_dispatched'],
-  [SYNTHESIZED_GESTURE_OUTCOME_UNKNOWN_RUNNER_CODE, 'synthesized_gesture_outcome_unknown'],
-  [BACK_SWIPE_NO_CHANGE_RUNNER_CODE, 'back_swipe_no_change'],
-  [BACK_SWIPE_UNVERIFIED_RUNNER_CODE, 'back_swipe_unverified'],
-  [BACK_SWIPE_NOT_DISPATCHED_RUNNER_CODE, 'back_swipe_not_dispatched'],
-  [KEYBOARD_DISMISS_UNAVAILABLE_RUNNER_CODE, 'keyboard_dismiss_unavailable'],
-  [KEYBOARD_RETURN_UNAVAILABLE_RUNNER_CODE, 'keyboard_return_unavailable'],
-  [HARDWARE_CONTROL_UNAVAILABLE_RUNNER_CODE, 'hardware_control_unavailable'],
-  [IN_APP_BACK_CONTROL_UNAVAILABLE_RUNNER_CODE, 'in_app_back_control_unavailable'],
-]);
+export type RunnerTableErrorCode = keyof typeof RUNNER_ERROR_CODES;
 
 /**
- * Runner codes whose reply proves the command never reached the device. The refusals answer before
- * the command runs, the selector refusals included: the runner resolves the element and refuses
- * before any gesture. `INVALID_ARGS` comes only from request decoding and argument validation,
- * each ahead of any gesture. Every other code, and a reply without one, is `unknown`:
- * `UNSUPPORTED_OPERATION` is also what an element or coordinate tap reports after it ran.
+ * The runner codes the host does not classify: they get no row of {@link RUNNER_ERROR_CODES}, so
+ * {@link classifyRunnerReportedError} hands each one to `toAppErrorCode`, which publishes it
+ * verbatim as the command's own `AppError.code`. No host policy reads them: no reason, no
+ * retriable flag, no dispatch disclosure beyond the generic one. The list exists so that
+ * `pnpm generate:runner-error-codes` can write the Swift `RunnerPassThroughErrorCode` enum the
+ * emitters use. A code the host learns to branch on moves to a table row.
  */
-const RUNNER_ERROR_CODE_DISPATCH: ReadonlyMap<string, DispatchDisclosure> = new Map([
-  ['INVALID_ARGS', 'no'],
-  ['ELEMENT_NOT_FOUND', 'no'],
-  ['ELEMENT_OFFSCREEN', 'no'],
-  ['AMBIGUOUS_MATCH', 'no'],
-  [RUNNER_BUSY_RUNNER_CODE, 'no'],
-  [RUNNER_WEDGED_RUNNER_CODE, 'no'],
-  [APP_NOT_RUNNING_RUNNER_CODE, 'no'],
-  ['OBSERVATION_UNAVAILABLE', 'no'],
-  [SCROLL_KEYBOARD_OCCLUDES_SURFACE_RUNNER_CODE, 'no'],
-  [ALERT_NOT_FOUND_RUNNER_CODE, 'no'],
-  [NO_TEXT_INPUT_AT_POINT_RUNNER_CODE, 'no'],
-  [TEXT_INPUT_PROBE_UNAVAILABLE_RUNNER_CODE, 'no'],
-  [ALERT_BUTTON_NOT_FOUND_RUNNER_CODE, 'no'],
-  [ALERT_UNRESOLVED_RUNNER_CODE, 'no'],
-  [SYNTHESIZED_GESTURE_NOT_DISPATCHED_RUNNER_CODE, 'no'],
-  [BACK_SWIPE_NOT_DISPATCHED_RUNNER_CODE, 'no'],
-  [KEYBOARD_DISMISS_UNAVAILABLE_RUNNER_CODE, 'no'],
-  [HARDWARE_CONTROL_UNAVAILABLE_RUNNER_CODE, 'no'],
-  [IN_APP_BACK_CONTROL_UNAVAILABLE_RUNNER_CODE, 'no'],
-  ...[...RUNNER_SCREEN_CAPTURE_REFUSAL_RUNNER_CODES].map((code) => [code, 'no'] as const),
-]);
+export const RUNNER_PASS_THROUGH_CODES = [
+  'TEXT_ENTRY_MISMATCH', // `fill` read-back found different text than it typed
+  'TEXT_INPUT_NOT_FOCUSED',
+  'TEXT_INPUT_SYNTHESIS_UNAVAILABLE',
+  'TEXT_INPUT_COMMIT_NOT_OBSERVED',
+  'TEXT_INPUT_CLEAR_NOT_OBSERVED',
+  'TEXT_INPUT_SYNTHESIS_BUDGET_EXCEEDED',
+  'XCTEST_RECORDED_FAILURE', // the failure was recorded by XCTest itself
+  'ALERT_DEADLINE_EXCEEDED',
+  'ALERT_CONFIRMATION_UNAVAILABLE',
+  'IOS_TREE_CAPTURE_TIMEOUT',
+  'IOS_AX_SNAPSHOT_FAILED',
+  'IOS_RAW_SNAPSHOT_TOO_LARGE',
+  'IOS_SNAPSHOT_TOO_LARGE',
+  'IOS_SNAPSHOT_PROJECTION_MISMATCH',
+  'IOS_SNAPSHOT_PRESENTATION_FAILED',
+] as const;
 
 /**
- * `details.reason` for the runner codes a consumer acts on, so it reads one field instead of
- * `details.runnerErrorCode`, which stays for the runner's own vocabulary.
+ * `details.reason` for the runner codes a consumer acts on, derived from {@link RUNNER_ERROR_CODES}
+ * so the published union cannot drift from the rows that publish it.
  */
-type RunnerReportedErrorReason =
-  | 'runner_busy'
-  | 'runner_main_thread_timeout'
-  | 'no_text_input_at_point'
-  | 'text_input_probe_unavailable'
-  | 'synthesized_gesture_not_dispatched'
-  | 'synthesized_gesture_outcome_unknown'
-  | 'back_swipe_no_change'
-  | 'back_swipe_unverified'
-  | 'back_swipe_not_dispatched'
-  | 'keyboard_dismiss_unavailable'
-  | 'keyboard_return_unavailable'
-  | 'hardware_control_unavailable'
-  | 'in_app_back_control_unavailable';
+export type RunnerReportedErrorReason = {
+  [Code in keyof typeof RUNNER_ERROR_CODES]: (typeof RUNNER_ERROR_CODES)[Code] extends {
+    reason: infer Reason;
+  }
+    ? Reason
+    : never;
+}[keyof typeof RUNNER_ERROR_CODES];
+
+/** A row of {@link RUNNER_ERROR_CODES} as a reader sees it, with the reason union applied. */
+export type RunnerErrorCodeRowView = Readonly<{
+  dispatched: DispatchDisclosure;
+  reason?: RunnerReportedErrorReason;
+  diagnosticOnly?: Readonly<{ retriable?: boolean; wireCode?: AppErrorCode }>;
+}>;
+
+/** The one row for a runner-reported code, or undefined for a code the table does not declare. */
+function runnerErrorCodeRow(
+  runnerErrorCode: string | undefined,
+): RunnerErrorCodeRowView | undefined {
+  if (runnerErrorCode === undefined || !Object.hasOwn(RUNNER_ERROR_CODES, runnerErrorCode)) {
+    return undefined;
+  }
+  return RUNNER_ERROR_CODES[runnerErrorCode as keyof typeof RUNNER_ERROR_CODES];
+}
 
 /** Wire code plus the details every path must publish for one runner-reported error code. */
 export type RunnerReportedErrorClass = Readonly<{
@@ -508,35 +438,27 @@ export type RunnerReportedErrorClass = Readonly<{
   }>;
 }>;
 
-/**
- * The one reading of a runner-reported error code (#2484 follow-up). A runner failure reaches the
- * host by two routes — the command's own response, and the lifecycle journal a status probe reads
- * back after the transport response was lost — and both must classify it identically, or the same
- * runner condition surfaces under two codes with only one of them marked retriable.
- */
+/** Classifies live and retained runner failures from the original protocol code. */
 export function classifyRunnerReportedError(
   runnerErrorCode: string | undefined,
+  scrubText?: (text: string) => string,
 ): RunnerReportedErrorClass {
-  const diagnosticOnly =
-    runnerErrorCode === undefined
-      ? undefined
-      : DIAGNOSTIC_ONLY_RUNNER_ERROR_CODES.get(runnerErrorCode);
-  const wireCode =
-    runnerErrorCode === undefined
-      ? undefined
-      : DIAGNOSTIC_RUNNER_ERROR_WIRE_CODES.get(runnerErrorCode);
-  const reason =
-    runnerErrorCode === undefined ? undefined : RUNNER_REPORTED_ERROR_REASONS.get(runnerErrorCode);
+  const row = runnerErrorCodeRow(runnerErrorCode);
+  // A code the table does not declare carries no dispatch evidence, so it publishes `unknown`.
+  const dispatched = row?.dispatched ?? 'unknown';
   return Object.freeze({
-    code: diagnosticOnly ? (wireCode ?? 'COMMAND_FAILED') : toAppErrorCode(runnerErrorCode),
+    code:
+      row?.diagnosticOnly !== undefined
+        ? (row.diagnosticOnly.wireCode ?? 'COMMAND_FAILED')
+        : toAppErrorCode(runnerErrorCode),
     details: Object.freeze({
-      runnerErrorCode,
-      ...(diagnosticOnly?.retriable === true ? { retriable: true as const } : {}),
-      ...(reason === undefined ? {} : { reason }),
-      dispatched:
-        (runnerErrorCode === undefined
-          ? undefined
-          : RUNNER_ERROR_CODE_DISPATCH.get(runnerErrorCode)) ?? 'unknown',
+      runnerErrorCode:
+        row || runnerErrorCode === undefined
+          ? runnerErrorCode
+          : (scrubText?.(runnerErrorCode) ?? runnerErrorCode),
+      ...(row?.diagnosticOnly?.retriable === true ? { retriable: true as const } : {}),
+      ...(row?.reason === undefined ? {} : { reason: row.reason }),
+      dispatched,
     }),
   });
 }
@@ -603,26 +525,21 @@ function backDismissHint(controls: readonly BackDismissControl[]): string | unde
     : 'Press one of details.dismissControls by its selector to dismiss this screen; back only pops the navigation stack.';
 }
 
-/**
- * The one decoding of a runner response body (#2662). The envelope arrives at three readers — a
- * command's own response, the lifecycle journal a status probe reads back after the transport
- * response was lost, and the adoption `uptime` probe — and all three must agree on what is
- * readable, or a body one of them refuses becomes an answer for another.
- *
- * Only a JSON object can be an envelope. A body that is not JSON at all, and a JSON scalar or array
- * that carries no `ok`, are both transport-shaped: neither is something the runner's encoder emits,
- * and reading either as an empty reply would let a proxy page or a half-written body answer for a
- * command the runner may still be executing.
- */
-export function decodeRunnerResponseBody(text: string): RunnerResponsePayload {
+/** Decodes command, retained journal, and adoption replies with the same envelope rules. */
+export function decodeRunnerResponseBody(
+  text: string,
+  scrubText?: (text: string) => string,
+): RunnerResponsePayload {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
-    throw new AppError('COMMAND_FAILED', 'Invalid runner response', { text });
+    parsed = undefined;
   }
   if (!isRunnerEnvelopeObject(parsed)) {
-    throw new AppError('COMMAND_FAILED', 'Invalid runner response', { text });
+    throw new AppError('COMMAND_FAILED', 'Invalid runner response', {
+      text: scrubText?.(text) ?? text,
+    });
   }
   return parsed;
 }
@@ -644,15 +561,20 @@ export function readRunnerResponseData(payload: RunnerResponsePayload): Record<s
 export function buildRunnerResponseError(
   payload: RunnerResponsePayload,
   logPath?: string,
+  diagnostics?: NonNullable<RunnerEndpoint['http']>['diagnostics'],
 ): AppError {
-  const runnerErrorCode = readRunnerErrorCode(payload.error?.code);
+  const rawCode = payload.error?.code;
+  const runnerErrorCode = typeof rawCode === 'string' ? rawCode.trim() || undefined : undefined;
+  const text = diagnostics?.scrubText ?? ((value) => value);
   const errorMessage =
-    typeof payload.error?.message === 'string' ? payload.error.message : undefined;
-  const hint = typeof payload.error?.hint === 'string' ? payload.error.hint : undefined;
-  const classification = classifyRunnerReportedError(runnerErrorCode);
-  const dismissControls = readBackDismissControls(runnerErrorCode, payload.error);
+    typeof payload.error?.message === 'string' ? text(payload.error.message) : undefined;
+  const hint = typeof payload.error?.hint === 'string' ? text(payload.error.hint) : undefined;
+  const classification = classifyRunnerReportedError(runnerErrorCode, text);
+  const dismissControls = readBackDismissControls(runnerErrorCode, payload.error).filter(
+    (control) => !diagnostics || diagnostics.scrubPayload(control) === control,
+  );
   return new AppError(classification.code, errorMessage ?? 'Runner error', {
-    runner: payload,
+    runner: diagnostics ? diagnostics.scrubPayload(payload) : payload,
     ...classification.details,
     ...(dismissControls.length > 0 ? { dismissControls } : {}),
     xcodebuild: {
@@ -663,10 +585,6 @@ export function buildRunnerResponseError(
     hint: backDismissHint(dismissControls) ?? hint,
     logPath,
   });
-}
-
-function readRunnerErrorCode(rawCode: unknown): string | undefined {
-  return typeof rawCode === 'string' && rawCode.trim().length > 0 ? rawCode.trim() : undefined;
 }
 
 export function withRunnerCommandId(command: RunnerCommand): RunnerCommand {
@@ -684,18 +602,23 @@ export function assertRunnerRequestActive(requestId: string | undefined): void {
   throw createRequestCanceledError();
 }
 
-// ── Listener endpoint and token ─────────────────────────────────────────────────────────────────
 const RUNNER_TOKEN_HEADER = 'X-Agent-Device-Runner-Token';
 const RUNNER_TOKEN_ENFORCED_HEADER = 'X-Agent-Device-Runner-Auth';
 const RUNNER_TOKEN_BYTES = 24;
-export const RUNNER_TOKEN_UNSUPPORTED_REASON = 'runner_token_unsupported';
 
 /** How to reach one runner generation: its listener port and the token it requires. */
 export type RunnerEndpoint = Readonly<{
   port: number;
   token: string;
   /** A provider's authenticated forwarding route; omitted for local and USB runners. */
-  http?: Readonly<{ url: string; headers?: Readonly<Record<string, string>> }>;
+  http?: Readonly<{
+    url: string;
+    headers?: Readonly<Record<string, string>>;
+    diagnostics?: Readonly<{
+      scrubText(text: string): string;
+      scrubPayload(payload: unknown): unknown;
+    }>;
+  }>;
 }>;
 
 export function mintRunnerToken(): string {
@@ -725,12 +648,10 @@ export function runnerRequestHeaders(endpoint: RunnerEndpoint): Record<string, s
 export function requireTokenEnforcingRunner(response: Response): Response {
   if (response.headers.get(RUNNER_TOKEN_ENFORCED_HEADER) === 'required') return response;
   throw new AppError('COMMAND_FAILED', 'XCTest runner does not require a listener token', {
-    reason: RUNNER_TOKEN_UNSUPPORTED_REASON,
+    reason: RUNNER_ERROR_REASONS.tokenUnsupported.reason,
     hint: 'Rebuild the runner with this agent-device version. A configured iosXctestrunFile must come from the same version.',
   });
 }
-
-// --- Sequence commands ---
 
 export const SEQUENCEABLE_RUNNER_STEP_KINDS = ['tap', 'doubleTap', 'longPress'] as const;
 export type SequenceableRunnerStepKind = (typeof SEQUENCEABLE_RUNNER_STEP_KINDS)[number];
@@ -770,8 +691,6 @@ export type ParsedRunnerSequenceResult = {
   sequenceOrientation?: RunnerSequenceOrientation;
 };
 
-export type RunnerSequenceOrientation = 1 | 2 | 3 | 4;
-
 function isSequenceableKind(kind: unknown): kind is SequenceableRunnerStepKind {
   return (
     typeof kind === 'string' && (SEQUENCEABLE_RUNNER_STEP_KINDS as readonly string[]).includes(kind)
@@ -781,7 +700,10 @@ function isSequenceableKind(kind: unknown): kind is SequenceableRunnerStepKind {
 /** A sequence the daemon refuses before sending it: nothing reached the runner. */
 function invalidSequence(message: string, details: Record<string, unknown>): AppError {
   return discloseDispatch(
-    new AppError('INVALID_ARGS', message, { ...details, reason: 'runner_sequence_invalid' }),
+    new AppError('INVALID_ARGS', message, {
+      ...details,
+      reason: RUNNER_ERROR_REASONS.sequenceInvalid.reason,
+    }),
     'no',
   );
 }
@@ -950,11 +872,12 @@ function buildSequenceStepError(
 }
 
 function sequenceStepClassifiesDispatch(code: string | undefined): boolean {
-  return (
-    code !== undefined &&
-    (RUNNER_ERROR_CODE_DISPATCH.has(code) ||
-      code === SYNTHESIZED_GESTURE_OUTCOME_UNKNOWN_RUNNER_CODE)
-  );
+  if (code === undefined) return false;
+  // The outcome-unknown gesture code classifies on its own, exactly as it does on a standalone
+  // command, even though its row keeps the `unknown` wire verdict.
+  if (code === SYNTHESIZED_GESTURE_OUTCOME_UNKNOWN_RUNNER_CODE) return true;
+  const row = runnerErrorCodeRow(code);
+  return row !== undefined && row.dispatched !== 'unknown';
 }
 
 function readSequenceResults(value: unknown): RunnerSequenceStepResult[] {
@@ -973,4 +896,15 @@ function readSequenceResults(value: unknown): RunnerSequenceStepResult[] {
         typeof record.gestureEndUptimeMs === 'number' ? record.gestureEndUptimeMs : undefined,
     };
   });
+}
+
+/**
+ * True when the runner answered that it cannot run Apple's accessibility audit
+ * (`NATIVE_AUDIT_UNAVAILABLE`): its OS is older than iOS 17, or it is not an iOS runner.
+ */
+export function isRunnerNativeAuditUnavailableError(error: unknown): boolean {
+  return (
+    error instanceof AppError &&
+    error.details?.runnerErrorCode === ('NATIVE_AUDIT_UNAVAILABLE' satisfies RunnerTableErrorCode)
+  );
 }

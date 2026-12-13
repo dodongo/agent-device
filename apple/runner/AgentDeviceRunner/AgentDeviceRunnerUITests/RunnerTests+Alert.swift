@@ -43,10 +43,10 @@ extension RunnerTests {
 #endif
     do {
 #if !os(macOS)
-      let systemResolution = resolveBlockingSystemModal(deadline: deadline)
-      switch systemResolution {
+      switch resolveBlockingSystemModal(deadline: deadline) {
       case .absent: break
-      case .resolved, .unresolved, .notActionable: return systemResolution
+      case .unresolved: return .unresolved
+      case .resolved(let alert): return .resolved(alert)
       }
 #endif
       let state = try readModalValue(deadline: deadline) { activeApp.state }
@@ -212,7 +212,7 @@ extension RunnerTests {
           // Never fall back to the owner app's first window: on a foldable it can be another panel.
           guard let context = SynthesizedCoordinateContext(
             validating: surfaceGeometry(windowFrame: safely("ALERT_WINDOW", CGRect.null) { window.frame }, app: alert.ownerApp),
-            resolvedWindow: window,
+            windowSource: .resolved(window, fillsSoleScreen: false),
             accessibilityHealth: mainOwned.accessibilityHealth
           ) else {
             outcome = .unsupported(
@@ -232,6 +232,9 @@ extension RunnerTests {
             context: hostContext,
             deadline: deadline
           )
+        } catch let refusal as RunnerUnsupportedOperationRefusal where refusal.kind == .gestureNotSent {
+          outcome = .unsupported(message: refusal.message, hint: refusal.hint)
+          return
         } catch {
           activationError = error
           return

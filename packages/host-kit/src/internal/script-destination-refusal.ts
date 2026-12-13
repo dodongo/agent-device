@@ -1,8 +1,9 @@
-import { AppError } from '@agent-device/kernel/errors';
+import { AppError, type ReasonTable } from '@agent-device/kernel/errors';
 
 /** The ways a step can be unsafe; `untrustedGroundWording` words each one for the caller. */
 export type ScriptAncestryExposure =
   | 'foreign_owned'
+  | 'not_private'
   | 'world_writable'
   | 'shared_group_writable'
   | 'shared_parent'
@@ -13,12 +14,12 @@ export type ScriptAncestryExposure =
   | 'relative_destination'
   | 'unnamed_entry'
   | 'unresolvable_parent'
-  | 'unreachable_parent'
-  | 'parent_replaced';
+  | 'unreachable_parent';
 
 /** Why each exposure makes that ground unsafe, in the caller's terms. */
 const untrustedGroundWording: Record<ScriptAncestryExposure, string> = {
   foreign_owned: 'another local user owns that part of the path.',
+  not_private: 'its group or other permission bits let other accounts read it.',
   world_writable: 'any local user can write that part of the path.',
   shared_group_writable:
     'the group can write that part of the path, and agent-device cannot tell who else belongs to that group.',
@@ -37,56 +38,61 @@ const untrustedGroundWording: Record<ScriptAncestryExposure, string> = {
     'the script path names a directory that does not exist and steps back out of it with `..`, so where the script would land is not established.',
   unreachable_parent:
     'the directory the script path names does not exist, so the script has nowhere to be written.',
-  parent_replaced:
-    'that directory was replaced while the script was staged, so the script may not be created in what stands there now.',
 };
 
 /**
- * The typed reasons a destination-ancestry refusal answers with, named here rather than spelled again by
- * whoever reads them.
+ * Why a script destination was refused before anything was written: the ground the path runs
+ * through cannot be trusted to hold the file. ADR 0016.
  */
-export const SCRIPT_ANCESTRY_REASONS = [
-  'script_ancestor_untrusted',
-  'script_ancestry_replaced',
-] as const;
+export const SCRIPT_ANCESTRY_REASONS = {
+  // The script path is not one absolute file name under existing directories private to this user.
+  untrusted: { reason: 'script_ancestor_untrusted' },
+} as const satisfies ReasonTable<'script publication'>;
 
-/** A reason this rule answers with, or `undefined` for an error that came from somewhere else. */
-export function scriptAncestryReason(error: unknown): string | undefined {
+/** The reason this rule answers with. */
+export type ScriptAncestryReason =
+  (typeof SCRIPT_ANCESTRY_REASONS)[keyof typeof SCRIPT_ANCESTRY_REASONS]['reason'];
+
+/** The reason this rule answers with, or `undefined` for an error that came from somewhere else. */
+export function scriptAncestryReason(error: unknown): ScriptAncestryReason | undefined {
   if (!(error instanceof AppError)) return undefined;
   const reason = error.details?.reason;
-  return typeof reason === 'string' &&
-    (SCRIPT_ANCESTRY_REASONS as readonly string[]).includes(reason)
-    ? reason
-    : undefined;
+  if (typeof reason !== 'string') return undefined;
+  return Object.values(SCRIPT_ANCESTRY_REASONS).find((row) => row.reason === reason)?.reason;
 }
 
 export function scriptAncestryFailure(
   destination: string,
   ancestor: string,
   exposure: ScriptAncestryExposure,
+  /** Whether the judgment found `ancestor` owned by the caller, who can then change its mode. */
+  callerOwnsAncestor = false,
 ): AppError {
   // A path that names no file is the caller's input to correct; every other refusal is about the ground.
   return new AppError(
     exposure === 'unnamed_entry' ? 'INVALID_ARGS' : 'COMMAND_FAILED',
     `Refusing to save the script under ${ancestor}: ${untrustedGroundWording[exposure]}`,
     {
-      reason:
-        exposure === 'parent_replaced' ? SCRIPT_ANCESTRY_REASONS[1] : SCRIPT_ANCESTRY_REASONS[0],
+      reason: SCRIPT_ANCESTRY_REASONS.untrusted.reason,
       exposure,
       path: destination,
       ancestor,
-      hint: ancestryHint(exposure, ancestor),
+      hint: ancestryHint(exposure, ancestor, callerOwnsAncestor),
     },
   );
 }
 
-/** What to do about it. A group-writable directory is the one refusal the caller can fix in place. */
-function ancestryHint(exposure: ScriptAncestryExposure, ancestor: string): string {
-  if (exposure === 'parent_replaced') {
-    return 'Re-record with open --save-script, or save under a directory nobody else can write.';
-  }
+/** What to do about it. A group-writable directory the caller owns is the one refusal they can fix in place. */
+function ancestryHint(
+  exposure: ScriptAncestryExposure,
+  ancestor: string,
+  callerOwnsAncestor: boolean,
+): string {
   if (exposure === 'unnamed_entry') {
     return 'End the script path in a valid file name, such as `--save-script=./workflows/journey.ad`.';
+  }
+  if (exposure === 'shared_group_writable' && !callerOwnsAncestor) {
+    return 'Root owns that directory, so you cannot close it to its group. Save the script under a directory you own.';
   }
   if (exposure === 'shared_group_writable') {
     return `Close the directory to its group with \`chmod g-w ${ancestor}\`, or save the script under a directory only you can write.`;

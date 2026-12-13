@@ -26,8 +26,8 @@ const retryActual = await vi.importActual<typeof import('@agent-device/host-kit/
 );
 const simulatorActual = await vi.importActual<typeof import('../simulator.ts')>('../simulator.ts');
 
-import { IOS_NO_DATA_CONTAINER_REASON, setIosSetting } from '../app-settings.ts';
-import { withMockedMacOsHelper } from './macos-helper-test-utils.ts';
+import { APP_SETTINGS_REASONS, setIosSetting } from '../app-settings.ts';
+import { bindMacOsLeafFixture } from '../../__tests__/macos-leaf.fixtures.ts';
 import { ensureBootedSimulator } from '../simulator.ts';
 import {
   AppError,
@@ -209,81 +209,34 @@ test('setIosSetting touchid reports COMMAND_FAILED with the notifyutil attempt w
   );
 });
 
-test('setIosSetting appearance toggle queries current osascript appearance on macOS', async () => {
-  await withFakeAppleTool(
-    (args) => {
-      if (args[0] !== 'osascript' || args[1] !== '-e') return unexpectedArgs(args);
-      const script = args[2] ?? '';
-      if (script.includes('get dark mode')) return 'true';
-      if (script.includes('set dark mode to false')) return '';
-      return unexpectedArgs(args);
-    },
-    async ({ calls }) => {
-      await setIosSetting(
-        MACOS_TEST_DEVICE,
-        'appearance',
-        'toggle',
-        undefined,
-        undefined,
-        process.env,
-      );
-      const flat = calls.map((args) => args.join(' '));
-      assert.equal(
-        flat.some((line) => line.includes('get dark mode')),
-        true,
-        flat.join('; '),
-      );
-      assert.equal(
-        flat.some((line) => line.includes('set dark mode to false')),
-        true,
-        flat.join('; '),
-      );
-    },
-  );
-});
+test('setIosSetting on macOS delegates appearance and permission to the installed leaf', async () => {
+  const granted = {
+    action: 'grant' as const,
+    granted: true,
+    openedSettings: false,
+    requested: true,
+    target: 'accessibility' as const,
+  };
+  const leaf = bindMacOsLeafFixture({
+    setAppearance: async () => {},
+    runPermissionAction: async () => granted,
+  });
 
-test('setIosSetting permission grant accessibility uses macOS helper', async () => {
-  await withMockedMacOsHelper(
-    [
-      '#!/bin/sh',
-      String.raw`printf "%s\n" "$@" > "$AGENT_DEVICE_TEST_ARGS_FILE"`,
-      "cat <<'JSON'",
-      '{"ok":true,"data":{"target":"accessibility","action":"grant","granted":true,"requested":true,"openedSettings":false}}',
-      'JSON',
-      '',
-    ].join('\n'),
-    async ({ tmpDir }) => {
-      const argsLogPath = path.join(tmpDir, 'args.log');
-      const previousArgsFile = process.env.AGENT_DEVICE_TEST_ARGS_FILE;
-      process.env.AGENT_DEVICE_TEST_ARGS_FILE = argsLogPath;
-
-      try {
-        const result = await setIosSetting(
-          MACOS_TEST_DEVICE,
-          'permission',
-          'grant',
-          undefined,
-          {
-            permissionTarget: 'accessibility',
-          },
-          process.env,
-        );
-        const logged = await fs.readFile(argsLogPath, 'utf8');
-        assert.equal(logged, 'permission\ngrant\naccessibility\n');
-        assert.deepEqual(result, {
-          action: 'grant',
-          granted: true,
-          openedSettings: false,
-          requested: true,
-          target: 'accessibility',
-        });
-      } finally {
-        if (previousArgsFile === undefined) delete process.env.AGENT_DEVICE_TEST_ARGS_FILE;
-        else process.env.AGENT_DEVICE_TEST_ARGS_FILE = previousArgsFile;
-      }
-    },
-    { tempPrefix: 'agent-device-macos-permission-grant-test-' },
+  await setIosSetting(MACOS_TEST_DEVICE, 'appearance', 'toggle', undefined, undefined, process.env);
+  const result = await setIosSetting(
+    MACOS_TEST_DEVICE,
+    'permission',
+    'grant',
+    undefined,
+    { permissionTarget: 'accessibility' },
+    process.env,
   );
+
+  assert.deepEqual(result, granted);
+  assert.deepEqual(leaf.calls, [
+    { operation: 'setAppearance', args: ['toggle'] },
+    { operation: 'runPermissionAction', args: ['grant', 'accessibility', process.env] },
+  ]);
 });
 
 test('setIosSetting rejects unsupported macOS permission deny action', async () => {
@@ -344,7 +297,7 @@ test('setIosSetting clear-app-state refuses an appless session with the publishe
           ),
         {
           code: 'INVALID_ARGS',
-          reason: PRE_DISPATCH_REFUSAL_REASONS.sessionAppRequired,
+          reason: PRE_DISPATCH_REFUSAL_REASONS.sessionAppRequired.reason,
           dispatched: 'no',
         },
       );
@@ -407,7 +360,7 @@ test('setIosSetting clear-app-state refuses a system app whose simctl answer is 
       assert.ok(thrown instanceof AppError);
       assert.equal(thrown.code, 'UNSUPPORTED_OPERATION');
       // The refusal is keyed on the typed reason, not on prose a driver must not match.
-      assert.equal(thrown.details?.reason, IOS_NO_DATA_CONTAINER_REASON);
+      assert.equal(thrown.details?.reason, APP_SETTINGS_REASONS.noDataContainer.reason);
       assert.equal(thrown.details?.appBundleId, 'com.apple.Preferences');
       assert.equal(thrown.details?.deviceId, 'sim-1');
       // Normalization keeps the reason, hint, and typed details intact through the wire shape.
@@ -415,7 +368,7 @@ test('setIosSetting clear-app-state refuses a system app whose simctl answer is 
       assert.equal(normalized.code, 'UNSUPPORTED_OPERATION');
       assert.match(normalized.message, /com\.apple\.Preferences has no data container to clear/);
       assert.match(normalized.hint ?? '', /Clear the app under test instead/);
-      assert.equal(normalized.details?.reason, IOS_NO_DATA_CONTAINER_REASON);
+      assert.equal(normalized.details?.reason, APP_SETTINGS_REASONS.noDataContainer.reason);
       assert.equal(normalized.details?.appBundleId, 'com.apple.Preferences');
 
       const flat = calls.map((args) => args.join(' '));
@@ -457,7 +410,7 @@ test('setIosSetting clear-app-state refuses an empty container answer with the s
           ),
         {
           code: 'UNSUPPORTED_OPERATION',
-          reason: IOS_NO_DATA_CONTAINER_REASON,
+          reason: APP_SETTINGS_REASONS.noDataContainer.reason,
         },
       );
     },
@@ -550,6 +503,36 @@ test('setIosSetting reset-keychain resets the whole simulator keychain', async (
   );
 });
 
+test.for([
+  ['wifi', 'off'],
+  ['airplane', 'on'],
+] as const)(
+  'setIosSetting %s %s warns that only the status bar changed',
+  async ([setting, state]) => {
+    await withFakeAppleTool(
+      (args) => {
+        if (isSimctlListDevices(args)) return BOOTED_SIM_LIST_JSON;
+        if (args[0] === 'simctl' && args[1] === 'status_bar') return '';
+        return unexpectedArgs(args);
+      },
+      async () => {
+        const result = await setIosSetting(
+          IOS_TEST_SIMULATOR,
+          setting,
+          state,
+          undefined,
+          undefined,
+          process.env,
+        );
+        assert.ok(Array.isArray(result?.warnings));
+        assert.equal(result.warnings.length, 1);
+        assert.match(result.warnings[0], new RegExp(`^settings ${setting} `));
+        assert.match(result.warnings[0], /status bar/);
+      },
+    );
+  },
+);
+
 test('setIosSetting reset-keychain rejects unsupported state', async () => {
   await withFakeAppleTool(
     (args) => {
@@ -582,7 +565,7 @@ test('setIosSetting permission runs the simctl plan on the simulator udid and su
   await withFakeAppleTool(
     (args) => {
       if (isSimctlListApps(args)) return INSTALLED_APPS_JSON;
-      if (args.join(' ') === 'simctl privacy sim-1 revoke notifications com.example.app') {
+      if (args.join(' ') === 'simctl privacy sim-1 revoke camera com.example.app') {
         return { stderr: 'Failed to revoke access\nOperation not permitted', exitCode: 1 };
       }
       return unexpectedArgs(args);
@@ -596,13 +579,13 @@ test('setIosSetting permission runs the simctl plan on the simulator udid and su
             'deny',
             'com.example.app',
             {
-              permissionTarget: 'notifications',
+              permissionTarget: 'camera',
             },
             process.env,
           ),
         {
           code: 'UNSUPPORTED_OPERATION',
-          message: /does not support setting notifications permission/i,
+          message: /does not support setting camera permission/i,
         },
       );
       assert.deepEqual(calls.at(-1), [
@@ -610,7 +593,7 @@ test('setIosSetting permission runs the simctl plan on the simulator udid and su
         'privacy',
         'sim-1',
         'revoke',
-        'notifications',
+        'camera',
         'com.example.app',
       ]);
     },
@@ -713,7 +696,7 @@ test.for([
           ),
         {
           code: 'APP_NOT_INSTALLED',
-          reason: PRE_DISPATCH_REFUSAL_REASONS.appNotInstalled,
+          reason: PRE_DISPATCH_REFUSAL_REASONS.appNotInstalled.reason,
           dispatched: 'no',
           hint: /apps --all/,
         },
@@ -742,7 +725,7 @@ test('setIosSetting permission keeps a failed app listing distinct from a missin
       ).catch((error: unknown) => error);
       assert.ok(thrown instanceof AppError);
       assert.equal(thrown.code, 'COMMAND_FAILED');
-      assert.notEqual(thrown.details?.reason, PRE_DISPATCH_REFUSAL_REASONS.appNotInstalled);
+      assert.notEqual(thrown.details?.reason, PRE_DISPATCH_REFUSAL_REASONS.appNotInstalled.reason);
       assert.equal(thrown.details?.dispatched, 'no');
       assert.deepEqual(calls, [['simctl', 'listapps', 'sim-1']]);
     },

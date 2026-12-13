@@ -145,6 +145,16 @@ export const MATRIX_SECTIONS: readonly MatrixSection[] = [
         link: docs('commands', 'pointer-and-gestures'),
         advertises: ['performGesturePlan', 'captureSnapshot'],
         note: 'Multi-touch plans are part of `gesture` where the target runs them; a plan using an operation the target lacks fails at that step.',
+        cells: {
+          'revyl-ios': {
+            text: 'One-finger only, on a worker that reports drag duration',
+            admits: ['performGesturePlan', 'captureSnapshot'],
+          },
+          'revyl-android': {
+            text: 'One-finger only, on a worker that reports drag duration',
+            admits: ['performGesturePlan', 'captureSnapshot'],
+          },
+        },
       },
       {
         id: 'hover-viewport',
@@ -303,7 +313,7 @@ export const MATRIX_SECTIONS: readonly MatrixSection[] = [
         label: 'Screen recording',
         commands: ['record'],
         link: docs('commands', 'media-and-logs'),
-        note: 'An iOS physical device records runner screenshots, not a native video stream: no audio, and dropped frames are expected. An Android clip covers 180 seconds, and a longer recording arrives as chunks.',
+        note: 'A cabled iPhone or iPad records its USB screen-capture source near 60 fps when the app that runs the daemon has macOS camera access and its capture source appears. agent-device learns the source of a device on a recording when every other Apple device and capture source with the device name is learned for another device; later recordings of that device open the learned source while it has the device name, and otherwise match by name; only a newer exact match replaces what was learned. It falls back to runner screenshots before its first frame otherwise: no audio, the screen must be awake and unlocked, and frames are dropped while the screen is turned away from the orientation it started in. Otherwise an iOS physical device records runner screenshots, not a native video stream: no audio, and dropped frames are expected. An Android clip covers 180 seconds, and a longer recording arrives as chunks.',
       },
       {
         id: 'logs',
@@ -365,7 +375,7 @@ export const MATRIX_SECTIONS: readonly MatrixSection[] = [
         commands: ['audio'],
         link: docs('debugging-profiling', 'audio-probes'),
         advertises: ['audioProbeStart', 'audioProbeReattach', 'audioProbeCleanup'],
-        note: 'A simulator, emulator, or macOS desktop session samples host system audio, which works on a macOS agent host and needs Screen Recording permission there.',
+        note: 'A simulator, emulator, or macOS desktop session samples host system audio, which works on a macOS agent host and needs Screen Recording permission there. The sampler is the `@agent-device/macos` plugin, so every one of those sessions needs the plugin installed.',
         cells: {
           'web-browser': {
             text: 'Page media probe only; host capture unsupported',
@@ -486,6 +496,19 @@ export const MATRIX_SECTIONS: readonly MatrixSection[] = [
         },
       },
       {
+        id: 'shake',
+        label: 'Shake',
+        commands: ['shake'],
+        link: docs('commands', 'navigation'),
+      },
+      {
+        id: 'lock-screen',
+        label: 'Lock screen',
+        commands: ['lock-screen'],
+        link: docs('commands', 'navigation'),
+        note: 'Unlock refuses a lock that asks for a PIN, pattern, password, or passcode.',
+      },
+      {
         id: 'fold',
         label: 'Foldable pose',
         commands: ['fold'],
@@ -532,6 +555,11 @@ export const MATRIX_SECTIONS: readonly MatrixSection[] = [
           },
           'harmonyos-device': {
             text: 'Clear app state only; other settings and reads unsupported',
+            admits: ['setSetting'],
+            refuses: ['readSetting'],
+          },
+          'ios-device': {
+            text: 'USB-connected CoreDevice phones: Wi-Fi and Airplane Mode switches; other settings and reads unsupported',
             admits: ['setSetting'],
             refuses: ['readSetting'],
           },

@@ -1,8 +1,17 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { DeviceInfo } from '@agent-device/kernel/device';
-import type { ShellWord } from '@agent-device/kernel/device-shell';
-import { AppError } from '@agent-device/kernel/errors';
-import { runCmd } from '@agent-device/host-kit/command';
-import { runHarmonyShell } from './hdc.ts';
+import { shellQuoteIfNeeded, type ShellWord } from '@agent-device/kernel/device-shell';
+import { AppError, type ReasonTable } from '@agent-device/kernel/errors';
+import type {
+  OpenApplicationInput,
+  OpenApplicationOutcome,
+  OpenForegroundVerification,
+} from '@agent-device/contracts/application-lifecycle-runtime';
+import { isDeepLinkTarget } from '@agent-device/contracts/command';
+import { parseHarmonyForegroundRead } from './app-state.ts';
+import { remainingReadBudgetMs } from './read-budget.ts';
+import type { HarmonyCommandRunner } from './command-host.ts';
+import type { HarmonyHdcRunner } from './hdc.ts';
 import { invalidateHarmonyGestureViewport } from './snapshot.ts';
 
 export function parseHarmonyBundleList(rawOutput: string): string[] {
@@ -43,10 +52,11 @@ interface HarmonyAppListOptions {
 
 /** Reads the bundle identity embedded in a signed HAP archive. */
 export async function resolveHarmonyArchiveBundleName(
+  commands: HarmonyCommandRunner,
   archivePath: string,
   signal?: AbortSignal,
 ): Promise<string | undefined> {
-  const result = await runCmd('unzip', ['-p', archivePath, 'module.json'], {
+  const result = await commands.run('unzip', ['-p', archivePath, 'module.json'], {
     allowFailure: true,
     timeoutMs: 15_000,
     signal,
@@ -88,12 +98,13 @@ function parseHarmonyBundleDump(rawOutput: string): HarmonyBundleDump | undefine
 }
 
 export async function listHarmonyApps(
+  hdc: HarmonyHdcRunner,
   device: DeviceInfo,
   filter: 'all' | 'user-installed',
   options: HarmonyAppListOptions = {},
 ): Promise<Array<{ package: string; name: string }>> {
   if (filter === 'all') {
-    const result = await runHarmonyShell(device, ['bm', 'dump', '-a'], {
+    const result = await hdc.runShell(device, ['bm', 'dump', '-a'], {
       timeoutMs: 15_000,
       signal: options.signal,
     });
@@ -107,12 +118,17 @@ export async function listHarmonyApps(
   );
   const signal = combineHarmonySignals(options.signal, deadlineController.signal);
   try {
-    const result = await runHarmonyShell(device, ['bm', 'dump', '-a'], {
+    const result = await hdc.runShell(device, ['bm', 'dump', '-a'], {
       timeoutMs: 15_000,
       signal,
     });
     const packages = parseHarmonyBundleList(result.stdout);
-    const userInstalledPackages = await listHarmonyUserInstalledPackages(device, packages, signal);
+    const userInstalledPackages = await listHarmonyUserInstalledPackages(
+      hdc,
+      device,
+      packages,
+      signal,
+    );
     return harmonyAppEntries(userInstalledPackages);
   } catch (error) {
     if (deadlineController.signal.aborted) {
@@ -138,6 +154,7 @@ function harmonyAppEntries(packages: string[]): Array<{ package: string; name: s
 }
 
 async function listHarmonyUserInstalledPackages(
+  hdc: HarmonyHdcRunner,
   device: DeviceInfo,
   packages: string[],
   parentSignal: AbortSignal | undefined,
@@ -157,7 +174,7 @@ async function listHarmonyUserInstalledPackages(
         if (packageIndex >= packages.length) return;
         const bundleName = packages[packageIndex];
         if (!bundleName) return;
-        const result = await runHarmonyShell(device, ['bm', 'dump', '-n', bundleName], {
+        const result = await hdc.runShell(device, ['bm', 'dump', '-n', bundleName], {
           timeoutMs: 15_000,
           signal,
         });
@@ -202,26 +219,68 @@ function combineHarmonySignals(
 /** A module.json5 ability name: a letter, then letters, digits, `_`, or `.`. */
 const HARMONY_ABILITY_NAME = /^[A-Za-z][A-Za-z0-9_.]*$/;
 
+/**
+ * aa start's typed refusal when a secure keyguard blocks the launch. The unlock
+ * attempt fails on a locked unit, so no launch happened and the foreground poll
+ * never runs; the failure belongs to the open-not-foreground class.
+ */
+const HARMONY_LOCKED_SCREEN_LAUNCH_ERROR = /Error Code: ?10106102/;
+
+/** Why a HarmonyOS app-open argument is refused before any device is touched. */
+const HARMONY_LIFECYCLE_REFUSAL_REASONS = {
+  // --activity is not an ability name the module.json5 format can carry.
+  invalidAbilityName: { reason: 'invalid-harmony-ability-name' },
+  // A HarmonyOS --launch-args entry is not a nonempty plain word of letters, digits, and _@%+=:,./-.
+  launchArgNotPlainWord: { reason: 'launch-arg-not-a-plain-word' },
+} as const satisfies ReasonTable<'open'>;
+
+/** Why a HarmonyOS open reports that the launched app did not take the foreground. */
+const HARMONY_OPEN_FOREGROUND_REASONS = {
+  // The launch was refused (a locked screen) or the poll answered without the app.
+  notForeground: { reason: 'open-not-foreground' },
+} as const satisfies ReasonTable<'open'>;
+
 function requireHarmonyAbilityName(ability: string): void {
   if (HARMONY_ABILITY_NAME.test(ability)) return;
   throw new AppError('INVALID_ARGS', `Invalid HarmonyOS ability name: ${ability}`, {
-    reason: 'invalid-harmony-ability-name',
+    reason: HARMONY_LIFECYCLE_REFUSAL_REASONS.invalidAbilityName.reason,
     ability,
     hint: 'Pass --activity as the ability name from module.json5, such as EntryAbility.',
   });
 }
 
+/**
+ * Refuses a `--launch-args` entry that is not a nonempty plain word. Such a word needs no shell
+ * quoting, so it reaches `aa start` as one literal operand whether or not hdc quotes the elements
+ * it forwards. The open lifecycle runs this before any app operation, a relaunch force-stop included.
+ */
+export function requireHarmonyPlainLaunchArgs(launchArgs: readonly string[] | undefined): void {
+  for (const word of launchArgs ?? []) requireHarmonyPlainLaunchWord(word);
+}
+
+function requireHarmonyPlainLaunchWord(word: string): void {
+  if (shellQuoteIfNeeded(word) === word) return;
+  throw new AppError('INVALID_ARGS', `Invalid HarmonyOS launch argument: ${word}`, {
+    reason: HARMONY_LIFECYCLE_REFUSAL_REASONS.launchArgNotPlainWord.reason,
+    launchArg: word,
+    dispatched: 'no',
+    hint: 'Pass each HarmonyOS --launch-args entry as a plain word of letters, digits, and _@%+=:,./-.',
+  });
+}
+
+/** Launches a bundle's ability; each `launchArgs` entry lands as one `aa start` argument, after the open lifecycle checked it. */
 export async function openHarmonyApp(
+  hdc: HarmonyHdcRunner,
   device: DeviceInfo,
   bundleId: string,
-  options?: { activity?: string; signal?: AbortSignal },
+  options?: { activity?: string; launchArgs?: string[]; signal?: AbortSignal },
 ): Promise<void> {
   if (options?.activity !== undefined) requireHarmonyAbilityName(options.activity);
   const launchTarget = options?.activity
     ? { ability: options.activity }
     : parseHarmonyLaunchTarget(
         (
-          await runHarmonyShell(device, ['bm', 'dump', '-n', bundleId], {
+          await hdc.runShell(device, ['bm', 'dump', '-n', bundleId], {
             signal: options?.signal,
             timeoutMs: 15_000,
           })
@@ -238,8 +297,19 @@ export async function openHarmonyApp(
   }
   const words: ShellWord[] = ['aa', 'start', '-a', launchTarget.ability, '-b', bundleId];
   if (launchTarget.module) words.push('-m', launchTarget.module);
-  const result = await runHarmonyShell(device, words, { signal: options?.signal });
+  words.push(...(options?.launchArgs ?? []));
+  const result = await hdc.runShell(device, words, { signal: options?.signal });
   if (!result.stdout.includes('start ability successfully')) {
+    if (HARMONY_LOCKED_SCREEN_LAUNCH_ERROR.test(result.stdout)) {
+      throw new AppError(
+        'COMMAND_FAILED',
+        `HarmonyOS refused to launch ${bundleId}: the device screen is locked`,
+        {
+          reason: HARMONY_OPEN_FOREGROUND_REASONS.notForeground.reason,
+          hint: 'Unlock the device screen, then run the open again.',
+        },
+      );
+    }
     throw new AppError('COMMAND_FAILED', `Failed to start ${bundleId}`, {
       details: { output: result.stdout.trim() },
     });
@@ -247,7 +317,135 @@ export async function openHarmonyApp(
   invalidateHarmonyGestureViewport(device);
 }
 
-export async function closeHarmonyApp(device: DeviceInfo, bundleId: string): Promise<void> {
-  await runHarmonyShell(device, ['aa', 'force-stop', bundleId]);
+/** How long an open may keep re-reading the foreground before it accepts what it last saw. */
+export const HARMONY_OPEN_FOREGROUND_POLL_BUDGET_MS = 5_000;
+/** One foreground read per interval until the budget runs out; the first read costs no wait. */
+const HARMONY_OPEN_FOREGROUND_POLL_INTERVAL_MS = 500;
+
+/** One `aa dump -l` read; a read never outlives the poll's own budget remainder. */
+const HARMONY_OPEN_FOREGROUND_READ_TIMEOUT_MS = 5_000;
+
+/**
+ * Reads which HarmonyOS mission holds the foreground until the launched bundle does, the poll
+ * budget runs out, or the request is aborted. Answers the contract's verification fact when the
+ * budget closed unconfirmed, and `undefined` when the launched bundle held the foreground.
+ */
+export async function pollHarmonyOpenForeground(
+  hdc: HarmonyHdcRunner,
+  device: DeviceInfo,
+  bundleId: string,
+  options: Readonly<{
+    signal?: AbortSignal;
+    pollBudgetMs?: number;
+    pollIntervalMs?: number;
+  }> = {},
+): Promise<OpenForegroundVerification | undefined> {
+  const pollBudgetMs = options.pollBudgetMs ?? HARMONY_OPEN_FOREGROUND_POLL_BUDGET_MS;
+  const pollIntervalMs = options.pollIntervalMs ?? HARMONY_OPEN_FOREGROUND_POLL_INTERVAL_MS;
+  const deadlineAtMs = Date.now() + pollBudgetMs;
+  let foregroundPackage: string | undefined;
+  let sawReadable = false;
+  while (true) {
+    options.signal?.throwIfAborted();
+    // Each read is bounded by the budget's remainder, so one slow read cannot
+    // push the poll past its deadline.
+    const remainingMs = deadlineAtMs - Date.now();
+    if (remainingMs <= 0) break;
+    const missionRead = await readHarmonyForegroundMission(
+      hdc,
+      device,
+      options.signal,
+      Math.min(remainingMs, HARMONY_OPEN_FOREGROUND_READ_TIMEOUT_MS),
+    );
+    if (missionRead.kind === 'foreground') {
+      sawReadable = true;
+      if (missionRead.package === bundleId) return undefined;
+      foregroundPackage = missionRead.package;
+    } else if (missionRead.kind === 'no-foreground-mission') {
+      // A read that answered with no FOREGROUND mission is the lock-screen
+      // shape: evidence the app stayed behind a system surface, not a probe
+      // that failed to run.
+      sawReadable = true;
+    }
+    const remainingAfterRead = deadlineAtMs - Date.now();
+    if (remainingAfterRead <= 0) break;
+    await sleep(Math.min(pollIntervalMs, remainingAfterRead), undefined, {
+      signal: options.signal,
+    });
+  }
+  if (!sawReadable) return { state: 'probe-failed' };
+  if (foregroundPackage !== undefined) {
+    return { state: 'other-foreground', foregroundPackage };
+  }
+  return { state: 'no-foreground' };
+}
+
+/**
+ * One foreground read. `no-foreground-mission` is the lock-screen shape; `failed` is a read that
+ * threw, timed out, or produced output with no parseable mission list.
+ */
+type HarmonyForegroundMissionRead =
+  | { kind: 'foreground'; package: string }
+  | { kind: 'no-foreground-mission' }
+  | { kind: 'failed' };
+
+async function readHarmonyForegroundMission(
+  hdc: HarmonyHdcRunner,
+  device: DeviceInfo,
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+): Promise<HarmonyForegroundMissionRead> {
+  try {
+    const result = await hdc.runShell(device, ['aa', 'dump', '-l'], {
+      signal,
+      timeoutMs,
+    });
+    const parse = parseHarmonyForegroundRead(result.stdout);
+    if (parse.kind === 'foreground') return { kind: 'foreground', package: parse.package };
+    return parse.kind === 'no-foreground-mission'
+      ? { kind: 'no-foreground-mission' }
+      : { kind: 'failed' };
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return { kind: 'failed' };
+  }
+}
+
+/**
+ * The HarmonyOS open post-check: a successful `aa start` dispatch says the launch was accepted,
+ * not that the app is visible. When the launched bundle never holds the foreground, the open
+ * carries the read beside its warning.
+ */
+export async function verifyHarmonyOpenForeground(
+  hdc: HarmonyHdcRunner,
+  input: OpenApplicationInput,
+  outcome: OpenApplicationOutcome,
+  device: DeviceInfo,
+  signal: AbortSignal,
+): Promise<OpenApplicationOutcome> {
+  const bundleId = outcome.appBundleId ?? input.appBundleId;
+  if (bundleId === undefined || isDeepLinkTarget(bundleId)) return outcome;
+  // The poll never outlives the request's own deadline: whatever the budget
+  // has less room for wins, and a budget with no room for one read falls to
+  // probe-failed.
+  const requestDeadlineAtMs = input.execution.requestDeadlineAtMs;
+  const pollBudgetMs = remainingReadBudgetMs(
+    HARMONY_OPEN_FOREGROUND_POLL_BUDGET_MS,
+    requestDeadlineAtMs,
+  );
+  const verification = await pollHarmonyOpenForeground(hdc, device, bundleId, {
+    signal,
+    pollBudgetMs,
+  });
+  if (verification === undefined) return outcome;
+  return { ...outcome, timing: { ...outcome.timing, foregroundVerification: verification } };
+}
+
+export async function closeHarmonyApp(
+  hdc: HarmonyHdcRunner,
+  device: DeviceInfo,
+  bundleId: string,
+): Promise<void> {
+  await hdc.runShell(device, ['aa', 'force-stop', bundleId]);
   invalidateHarmonyGestureViewport(device);
 }

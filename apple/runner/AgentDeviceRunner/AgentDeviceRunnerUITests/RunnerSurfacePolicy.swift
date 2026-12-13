@@ -11,11 +11,12 @@ extension CommandType {
   var surfacePolicy: RunnerSurfacePolicy {
     switch self {
     case .mouseClick, .remotePress, .desktopScroll, .snapshotBridge, .home, .rotate,
-      .actionButton, .volumeUp, .volumeDown, .keyboardReturn, .recordStop, .status, .uptime,
-      .appState, .pasteboardWrite, .activate, .terminate, .targetReset, .shutdown:
+      .actionButton, .volumeUp, .volumeDown, .lockScreen, .unlockScreen, .keyboardReturn,
+      .recordStop, .status, .uptime, .appState, .touchReceiver, .pasteboardWrite, .activate, .terminate,
+      .targetReset, .shutdown:
       return .none
     case .tap, .longPress, .drag, .type, .swipe, .scroll, .findText, .querySelector, .readText,
-      .snapshot, .backInApp, .gesture, .gestureViewport, .appSwitcher,
+      .snapshot, .accessibilityAudit, .backInApp, .gesture, .gestureViewport, .appSwitcher,
       .keyboardDismiss, .keyboardStatus, .sequence:
       return .appWindows
     case .screenshot, .recordStart:

@@ -4,7 +4,10 @@ import type { EnvMap, HostEnvironment } from '@agent-device/kernel/source-value'
 import { inspectProcessLock, type ProcessLockInspection } from '@agent-device/host-kit/file';
 import { classifyOwnerLiveness, isProcessAlive } from '@agent-device/host-kit/process';
 import { sleep } from '@agent-device/host-kit/retry';
+import { settleWithin } from '@agent-device/host-kit/settle-within';
 import { emitDiagnostic } from '@agent-device/host-kit/diagnostics';
+import { DAEMON_TEARDOWN_GRACE_MS } from '@agent-device/daemon-contracts/daemon-process';
+import { escapeTerminalText } from '@agent-device/kernel/redaction';
 import { type ExecDetachedExit } from '@agent-device/host-kit/command';
 import {
   DAEMON_STARTUP_EXIT_CODES,
@@ -15,14 +18,13 @@ import {
   type DaemonStartupLaunch,
 } from '@agent-device/daemon-contracts/daemon-registration-owner';
 import {
-  readDaemonStartupPhaseMarkers,
-  removeDaemonStartupPhasesFile,
-  resolveDaemonStartupPhasesPath,
+  parseDaemonStartupProgressMessage,
   type DaemonStartupPhase,
 } from '@agent-device/daemon-contracts/daemon-startup-phases';
-import type {
-  DaemonPaths,
-  DaemonTransportPreference,
+import {
+  serverModeAnswersTransport,
+  type DaemonPaths,
+  type DaemonTransportPreference,
 } from '@agent-device/daemon-contracts/daemon-resolution';
 import { resolveDaemonLaunchSpec, resolveDaemonTakeover } from './daemon-launch-spec.ts';
 import {
@@ -32,19 +34,33 @@ import {
   type DaemonObservationSettings,
   type DaemonObservationOptions,
   observedDaemonIdentityOf,
+  formatDaemonTakeoverNotice,
   readDaemonInfo,
   type DaemonInfo,
 } from './daemon-client-metadata.ts';
-import { canConnect, isDaemonTransportUnavailableError } from './daemon-client-transport.ts';
 import {
+  isDaemonTransportUnavailableError,
+  probeDaemonReachability,
+} from './daemon-client-transport.ts';
+import type { DaemonProbeVerdict, LoopbackConnectDenial } from './daemon-client-loopback-probe.ts';
+import {
+  resolveDaemonLoopbackDeniedHint,
+  DAEMON_UNAVAILABLE_REASONS,
   daemonContendedError,
+  daemonIncompatibleError,
+  daemonServerModeServesNoClientTransportError,
   daemonTakeoverRetirementError,
   daemonStopCommand,
+  daemonConnectDeniedError,
   daemonRegistrationUnprovenError,
   getDaemonMetadataState,
   resolveDaemonStartupHint,
 } from './daemon-lifecycle-errors.ts';
-import type { DaemonClientSettings, EnsuredDaemon } from './daemon-client-lifecycle.ts';
+import type {
+  DaemonClientSettings,
+  DaemonTakeoverNotice,
+  EnsuredDaemon,
+} from './daemon-client-lifecycle.ts';
 
 type DaemonStartupWaitResult =
   | { kind: 'ready'; daemon: EnsuredDaemon }
@@ -57,7 +73,8 @@ type DaemonStartupWaitResult =
 
 type StartupPhaseObservation = {
   spawnedAtMs: number;
-  markers: Partial<Record<DaemonStartupPhase, number>>;
+  /** Receipt time of each phase on this launcher's clock, keeping the first receipt per phase. */
+  receipts: Partial<Record<DaemonStartupPhase, number>>;
 };
 
 /** The ceiling on one local daemon startup; `AGENT_DEVICE_DAEMON_STARTUP_TIMEOUT_MS` overrides it. */
@@ -68,7 +85,11 @@ const MINIMUM_DAEMON_TAKEOVER_BUDGET_MS = 5_000;
 
 const DAEMON_STARTUP_TIMEOUT_ENV = 'AGENT_DEVICE_DAEMON_STARTUP_TIMEOUT_MS';
 
-type DaemonStartupFailureReason = 'startup-exited' | 'startup-stalled' | 'startup-ceiling';
+type DaemonStartupFailureReason =
+  | typeof DAEMON_UNAVAILABLE_REASONS.startupExited.reason
+  | typeof DAEMON_UNAVAILABLE_REASONS.startupListenDenied.reason
+  | typeof DAEMON_UNAVAILABLE_REASONS.startupStalled.reason
+  | typeof DAEMON_UNAVAILABLE_REASONS.startupCeiling.reason;
 
 function resolveDaemonStartupTimeoutMs(env: Readonly<EnvMap>): number {
   const raw = env[DAEMON_STARTUP_TIMEOUT_ENV]?.trim();
@@ -88,7 +109,6 @@ const LIVE_DAEMON_PROBE_RETRIES = 3;
 const LIVE_DAEMON_PROBE_RETRY_DELAY_MS = 200;
 const DAEMON_STARTUP_ATTEMPTS = 2;
 const DAEMON_STARTUP_LOG_TAIL_BYTES = 64_000;
-const DAEMON_STARTUP_MARKER_TAIL_BYTES = 16_000;
 
 /** Judges the registered daemon against this client, changing nothing. */
 export async function observeLocalDaemon(
@@ -102,11 +122,28 @@ export async function observeLocalDaemon(
     return null;
 
   const decision = await resolveDaemonTakeover(existing, {
-    onClientTransport: () =>
-      canReachReusableDaemon(existing, settings.transportPreference, deadline),
-    onAnyAdvertisedTransport: () => canReachReusableDaemon(existing, 'auto', deadline),
+    onClientTransport: () => probeReusableDaemon(existing, settings.transportPreference, deadline),
+    onAnyAdvertisedTransport: () => probeReusableDaemon(existing, 'auto', deadline),
+    refusedByHost: () => readRefusedAdvertisedConnect(existing),
   });
   return { info: existing, decision: await refineReplacement(existing, decision, options) };
+}
+
+/**
+ * Whether the host refuses this client's connects to the registered daemon's advertised ports — the
+ * guard a retirement takes out before it acts. One bare connect per advertised port, so it adds no
+ * health request and no wait step to a takeover. Loaded here, never at module scope: the CLI's eager
+ * closure must not pay for a verdict only a probe reads.
+ */
+async function readRefusedAdvertisedConnect(
+  info: DaemonInfo,
+): Promise<LoopbackConnectDenial | undefined> {
+  const { readAdvertisedConnectDenial } = await import('./daemon-client-loopback-probe.ts');
+  return await readAdvertisedConnectDenial({
+    port: info.port,
+    httpPort: info.httpPort,
+    remote: Boolean(info.baseUrl),
+  });
 }
 
 async function refineReplacement(
@@ -116,13 +153,28 @@ async function refineReplacement(
 ): Promise<DaemonTakeoverDecision> {
   if (!options.refineUnreachable || decision.kind !== 'replace') return decision;
   if (!isProcessAlive(info.pid)) return { ...decision, cause: 'unreachable' };
-  if (
-    decision.cause === 'unreachable' &&
-    (await canReachReusableDaemon(info, 'auto', options.deadline))
-  ) {
-    return { ...decision, cause: 'transport' };
+  if (decision.cause === 'unreachable') {
+    // The ladder probed the advertised endpoints before it answered `replace`. It is asked again
+    // here, so a refusal observed at this point still withholds the death verdict, and a live pid
+    // that answers now is judged a transport mismatch rather than a dead daemon.
+    const probe = await probeReusableDaemon(info, 'auto', options.deadline);
+    if (probe.denial) return { kind: 'connectDenied', denial: probe.denial };
+    if (probe.reachable) return { ...decision, cause: 'transport' };
   }
   return decision;
+}
+
+/**
+ * Refuses a server-mode and transport pair no daemon can satisfy, and so before this client starts,
+ * retires or quiesces one. The pair is judged on its own: it says nothing about a daemon already
+ * registered, which is why a client that can reach one reuses it, and why this is asked only where a
+ * daemon would be changed.
+ */
+export function assertServerModeAnswersClientTransport(
+  settings: Pick<DaemonClientSettings, 'serverMode' | 'transportPreference'>,
+): void {
+  if (!serverModeAnswersTransport(settings.serverMode, settings.transportPreference))
+    throw daemonServerModeServesNoClientTransportError(settings);
 }
 
 export async function readReusableLocalDaemon(
@@ -134,15 +186,39 @@ export async function readReusableLocalDaemon(
   if (!observed) return null;
   const { info: existing, decision } = observed;
   if (decision.kind === 'reuse') return existing;
-  if (decision.kind === 'refuseNewer') {
-    throw newerDaemonRefusedError(existing, decision, settings.paths.baseDir);
-  }
-
+  // Ordered before the contended and newer-daemon refusals: a connect the host refused is about this
+  // client's sandbox, and neither re-judging the race nor replacing what it cannot see is the answer.
+  if (decision.kind === 'connectDenied')
+    throw daemonConnectDeniedError({
+      info: existing,
+      denial: decision.denial,
+      env: settings.host.env,
+      stateDir: settings.paths.baseDir,
+    });
+  // Ordered before the newer-daemon refusal on purpose: a client that may not retire a contender
+  // reports the race and lets `ensureDaemon` judge the winner again, where that refusal belongs.
   if (!settings.retireIncompatibleContender) throw daemonContendedError();
-
+  if (decision.kind === 'refuseNewer') {
+    throw await newerDaemonRefusedError(existing, decision, settings.paths.baseDir);
+  }
   if (remainingStartupBudget(deadline) < MINIMUM_DAEMON_TAKEOVER_BUDGET_MS) return null;
-  emitDaemonTakeoverNotice(existing, decision.reason, settings.paths.baseDir);
-  await retireDaemonForTakeover(existing, settings.paths);
+  // Asked here, and nowhere earlier: a daemon this client can reach was returned above, and a daemon
+  // it may not retire was refused above. This is the first point a takeover would end the registered
+  // daemon, and a configuration that cannot produce a usable one is not a reason to end it.
+  assertServerModeAnswersClientTransport(settings);
+  const notice = {
+    stateDir: settings.paths.baseDir,
+    previous: { pid: existing.pid, ...(existing.version ? { version: existing.version } : {}) },
+    reason: decision.reason,
+  };
+  if (settings.onTakeover) settings.onTakeover(notice);
+  else emitDaemonTakeoverNotice(notice);
+  await retireDaemonForTakeover(
+    existing,
+    settings.paths,
+    'graceful',
+    remainingStartupBudget(deadline),
+  );
   return null;
 }
 
@@ -150,20 +226,24 @@ async function isAwaitingDaemonStartup(
   info: DaemonInfo,
   deadline: number | undefined,
 ): Promise<boolean> {
-  return (
-    isProcessAlive(info.pid) && !(await canConnect(info, 'auto', remainingStartupBudget(deadline)))
-  );
+  if (!isProcessAlive(info.pid)) return false;
+  const probe = await probeReusableDaemonOnce(info, 'auto', deadline);
+  // A denied probe says nothing about the daemon, so it is not "still starting": the caller has to
+  // reach the takeover's connectDenied answer instead.
+  return !probe.reachable && !probe.denial;
 }
 
 export async function stopDaemonForTakeover(
   existing: DaemonInfo,
   paths: DaemonPaths,
   mode: 'graceful' | 'force' = 'graceful',
+  budgetMs = Number.POSITIVE_INFINITY,
 ): Promise<DaemonRetirementResult> {
   return await stopAndRetireDaemon({
     paths: paths,
     observed: observedDaemonIdentityOf(existing),
     mode,
+    termTimeoutMs: Math.min(DAEMON_TEARDOWN_GRACE_MS, budgetMs),
   });
 }
 
@@ -171,33 +251,41 @@ export async function retireDaemonForTakeover(
   existing: DaemonInfo,
   paths: DaemonPaths,
   mode: 'graceful' | 'force' = 'graceful',
+  budgetMs?: number,
 ): Promise<void> {
-  const retirement = await stopDaemonForTakeover(existing, paths, mode);
+  const retirement = await stopDaemonForTakeover(existing, paths, mode, budgetMs);
   if (retirement.status === 'retained')
     throw daemonTakeoverRetirementError(retirement, existing, paths);
 }
 
-/** A live pid is probed again before being judged unreachable; liveness is signal 0, not `ps`. */
-async function canReachReusableDaemon(
+/**
+ * A live pid is probed again before being judged unreachable; liveness is signal 0, not `ps`. A probe
+ * the host refused is returned at once: the refusal comes from this client's own sandbox, so waiting
+ * cannot turn it into an answer.
+ */
+async function probeReusableDaemon(
   info: DaemonInfo,
   preference: DaemonTransportPreference,
   deadline?: number,
-): Promise<boolean> {
-  if (await canConnectReusableDaemon(info, preference, deadline)) return true;
+): Promise<DaemonProbeVerdict> {
+  const first = await probeReusableDaemonOnce(info, preference, deadline);
+  if (first.reachable || first.denial) return first;
   for (let retry = 1; retry <= LIVE_DAEMON_PROBE_RETRIES; retry += 1) {
     if (!isProcessAlive(info.pid) || (deadline !== undefined && Date.now() >= deadline))
-      return false;
+      return first;
     await sleep(Math.min(LIVE_DAEMON_PROBE_RETRY_DELAY_MS, remainingStartupBudget(deadline)));
-    if (await canConnectReusableDaemon(info, preference, deadline)) {
+    const again = await probeReusableDaemonOnce(info, preference, deadline);
+    if (again.reachable) {
       emitDiagnostic({
         level: 'warn',
         phase: 'daemon_probe_recovered',
         data: { pid: info.pid, retry },
       });
-      return true;
+      return again;
     }
+    if (again.denial) return again;
   }
-  return false;
+  return first;
 }
 
 /**
@@ -218,7 +306,7 @@ export async function assertDaemonPolicyMatches(
     'COMMAND_FAILED',
     'The running daemon does not enforce the daemon policy named by AGENT_DEVICE_DAEMON_POLICY.',
     {
-      reason: 'DAEMON_POLICY_MISMATCH',
+      reason: DAEMON_UNAVAILABLE_REASONS.policyMismatch.reason,
       expectedPolicyDigest: expected,
       daemonPolicyDigest: existing.policyDigest ?? null,
       hint: `Stop the running daemon (${daemonStopCommand(stateDir)}), then retry so a daemon starts with this policy.`,
@@ -226,29 +314,33 @@ export async function assertDaemonPolicyMatches(
   );
 }
 
-async function canConnectReusableDaemon(
+async function probeReusableDaemonOnce(
   info: DaemonInfo,
   preference: DaemonTransportPreference,
   deadline?: number,
-): Promise<boolean> {
+): Promise<DaemonProbeVerdict> {
   try {
-    return await canConnect(info, preference, remainingStartupBudget(deadline));
+    return await probeDaemonReachability(info, preference, remainingStartupBudget(deadline));
   } catch (error) {
-    if (isDaemonTransportUnavailableError(error)) return false;
+    if (isDaemonTransportUnavailableError(error)) return { reachable: false };
     throw error;
   }
 }
 
-function newerDaemonRefusedError(
+async function newerDaemonRefusedError(
   info: DaemonInfo,
   decision: Extract<DaemonTakeoverDecision, { kind: 'refuseNewer' }>,
   stateDir: string,
-): AppError {
+): Promise<AppError> {
   const { daemonVersion, clientVersion } = decision;
+  // The canonical details of the reason (both identities, the state directory); the managed route keeps
+  // its own message and hint.
+  const canonical = await daemonIncompatibleError({ info, mismatch: 'newer', stateDir });
   return new AppError(
     'COMMAND_FAILED',
     `Daemon (pid ${info.pid}, v${daemonVersion}) is newer than this client (v${clientVersion}); refusing to replace it.`,
     {
+      ...canonical.details,
       daemonPid: info.pid,
       daemonVersion,
       clientVersion,
@@ -257,10 +349,10 @@ function newerDaemonRefusedError(
   );
 }
 
-function emitDaemonTakeoverNotice(info: DaemonInfo, reason: string, stateDir: string): void {
+/** The notice for a caller that passed no `onTakeover`, escaped like every terminal write. */
+function emitDaemonTakeoverNotice(notice: DaemonTakeoverNotice): void {
   try {
-    const identity = info.version ? `pid ${info.pid}, v${info.version}` : `pid ${info.pid}`;
-    process.stderr.write(`Replacing daemon (${identity}) in ${stateDir}: ${reason}\n`);
+    process.stderr.write(escapeTerminalText(formatDaemonTakeoverNotice(notice)));
   } catch {}
 }
 
@@ -275,6 +367,11 @@ type FailedDaemonStartup = {
 };
 
 export async function startLocalDaemon(settings: DaemonClientSettings): Promise<EnsuredDaemon> {
+  // Asked before the first launch: a daemon whose server mode opens no listener this client will call
+  // can never be observed as ready over the endpoint it needs, so this client would retire it and
+  // report an unavailable endpoint on every later call. Naming a mode that cannot answer the client's
+  // own transport is a configuration to fix, not a daemon to start and take away again.
+  assertServerModeAnswersClientTransport(settings);
   const startupTimeoutMs = resolveDaemonStartupTimeoutMs(settings.host.env);
   const deadline = Date.now() + startupTimeoutMs;
   const cleanupResults: DaemonRetirementResult[] = [];
@@ -291,7 +388,8 @@ export async function startLocalDaemon(settings: DaemonClientSettings): Promise<
   }
   const { startError, startupError, daemonProcess, reason, phases }: Partial<FailedDaemonStartup> =
     failure ?? {};
-  const effectiveReason: DaemonStartupFailureReason = reason ?? 'startup-exited';
+  const effectiveReason: DaemonStartupFailureReason =
+    reason ?? DAEMON_UNAVAILABLE_REASONS.startupExited.reason;
   const state = getDaemonMetadataState(settings.paths);
   const daemonLogTail = readRecentLogTail(settings.paths.logPath);
   throw new AppError('COMMAND_FAILED', 'Failed to start daemon', {
@@ -310,11 +408,27 @@ export async function startLocalDaemon(settings: DaemonClientSettings): Promise<
     ...(phases ? { phases: describeStartupPhaseTimings(phases) } : {}),
     ...(daemonLogTail ? { daemonLogTail } : {}),
     metadataState: state,
-    hint:
-      reason === 'startup-stalled' || reason === 'startup-ceiling'
-        ? resolveStartupProgressHint(reason, startupTimeoutMs)
-        : resolveDaemonStartupHint(state, settings.paths),
+    hint: resolveStartupFailureHint(effectiveReason, startupTimeoutMs, settings.host.env, () =>
+      resolveDaemonStartupHint(state, settings.paths),
+    ),
   });
+}
+
+function resolveStartupFailureHint(
+  reason: DaemonStartupFailureReason,
+  ceilingMs: number,
+  env: Readonly<EnvMap>,
+  exitedHint: () => string,
+): string {
+  switch (reason) {
+    case DAEMON_UNAVAILABLE_REASONS.startupListenDenied.reason:
+      return resolveDaemonLoopbackDeniedHint(env);
+    case DAEMON_UNAVAILABLE_REASONS.startupStalled.reason:
+    case DAEMON_UNAVAILABLE_REASONS.startupCeiling.reason:
+      return resolveStartupProgressHint(reason, ceilingMs);
+    case DAEMON_UNAVAILABLE_REASONS.startupExited.reason:
+      return exitedHint();
+  }
 }
 
 async function attemptLocalDaemonStartup(
@@ -328,21 +442,22 @@ async function attemptLocalDaemonStartup(
   } catch (error) {
     return await recoverFailedDaemonLaunch(settings, error);
   }
-  const observation: StartupPhaseObservation = { spawnedAtMs, markers: {} };
+  const observation: StartupPhaseObservation = { spawnedAtMs, receipts: {} };
+  // Only this launch's own child can reach its channel. Each phase's first receipt on this
+  // launcher's clock resets the stall window.
+  launch.channel?.onMessage((message) => {
+    const phase = parseDaemonStartupProgressMessage(message);
+    if (phase && observation.receipts[phase] === undefined)
+      observation.receipts[phase] = Date.now();
+  });
   const startup = await waitForDaemonStartup(deadline, settings, launch, observation);
   if (startup.kind === 'ready') {
-    // Winner readiness (startedByClient false) is only reachable after this launch exited busy:
-    // its own record is this client's to sweep before the handoff.
-    if (!startup.daemon.startedByClient) await discardExitedLaunchRecord(settings, launch);
     return { daemon: startup.daemon };
   }
-  refreshStartupPhaseMarkers(settings, launch.pid, observation);
   if (startup.kind === 'retry') {
-    await discardExitedLaunchRecord(settings, launch);
     return { retry: true, phases: observation };
   }
   if (startup.kind === 'unproven') {
-    await discardExitedLaunchRecord(settings, launch);
     const startupError = normalizeError(startup.error);
     return {
       retry: false,
@@ -353,16 +468,21 @@ async function attemptLocalDaemonStartup(
     };
   }
   const { cleanup, joined } = await retireStartupAttempt(settings, launch, deadline);
+  const listenDenied =
+    startup.kind === 'early_exit' &&
+    startup.exit.exitCode === DAEMON_STARTUP_EXIT_CODES.listenDenied;
   const reason: DaemonStartupFailureReason =
     startup.kind === 'stalled'
-      ? 'startup-stalled'
+      ? DAEMON_UNAVAILABLE_REASONS.startupStalled.reason
       : startup.kind === 'ceiling'
-        ? 'startup-ceiling'
-        : 'startup-exited';
+        ? DAEMON_UNAVAILABLE_REASONS.startupCeiling.reason
+        : listenDenied
+          ? DAEMON_UNAVAILABLE_REASONS.startupListenDenied.reason
+          : DAEMON_UNAVAILABLE_REASONS.startupExited.reason;
   const available = isRegistrationAvailable(inspectProcessLock(settings.paths.lockPath));
   return {
     cleanup,
-    retry: joined && startup.kind === 'early_exit' && available,
+    retry: joined && startup.kind === 'early_exit' && !listenDenied && available,
     reason,
     startError: startup.kind === 'early_exit' ? describeDaemonEarlyExit(startup.exit) : undefined,
     daemonProcess: startup.kind === 'early_exit' ? startup.exit : { pid: launch.pid },
@@ -380,6 +500,7 @@ async function recoverFailedDaemonLaunch(
         observed: null,
         mode: 'graceful',
         ownedStateDir: settings.ownedStateDir,
+        termTimeoutMs: 3_000,
         lockTimeoutMs: 0,
       })
     : await recoverAbandonedDaemonRegistration({
@@ -409,38 +530,11 @@ async function retireStartupAttempt(
     lockTimeoutMs: 0,
   });
   const joined = await joinStartup(launch);
-  // A joined exit is what licenses removing the record; without it the file stays.
-  if (joined)
-    removeDaemonStartupPhasesFile(
-      resolveDaemonStartupPhasesPath(settings.paths.baseDir, launch.pid),
-    );
   return { cleanup, joined };
 }
 
 async function joinStartup(launch: DaemonStartupLaunch): Promise<boolean> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      launch.exited.then(() => true),
-      new Promise<boolean>((resolve) => {
-        timer = setTimeout(() => resolve(false), 1_000);
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-/** Sweeps a proven-exited launch's own record after joining that exact child. */
-async function discardExitedLaunchRecord(
-  settings: DaemonClientSettings,
-  launch: DaemonStartupLaunch,
-): Promise<void> {
-  if (await joinStartup(launch)) {
-    removeDaemonStartupPhasesFile(
-      resolveDaemonStartupPhasesPath(settings.paths.baseDir, launch.pid),
-    );
-  }
+  return (await settleWithin(() => launch.exited, 1_000)).kind === 'settled';
 }
 
 function remainingStartupBudget(deadline?: number): number {
@@ -529,7 +623,6 @@ async function observeLiveDaemonStartup(
 ): Promise<DaemonStartupWaitResult | null> {
   const info = await readReadyLaunchedDaemon(settings, launch, deadline);
   if (info) return { kind: 'ready', daemon: { info, startedByClient: true } };
-  refreshStartupPhaseMarkers(settings, launch.pid, observation);
   if (
     isProcessAlive(launch.pid) &&
     Date.now() - lastStartupProgressMs(observation) >= DAEMON_STARTUP_STALL_WINDOW_MS
@@ -539,25 +632,8 @@ async function observeLiveDaemonStartup(
   return null;
 }
 
-function refreshStartupPhaseMarkers(
-  settings: DaemonClientSettings,
-  launchPid: number,
-  observation: StartupPhaseObservation,
-): void {
-  const tail = readRecentFileTail(
-    resolveDaemonStartupPhasesPath(settings.paths.baseDir, launchPid),
-    DAEMON_STARTUP_MARKER_TAIL_BYTES,
-  );
-  if (!tail) return;
-  for (const [phase, timestampMs] of Object.entries(readDaemonStartupPhaseMarkers(tail)) as Array<
-    [DaemonStartupPhase, number]
-  >) {
-    observation.markers[phase] = timestampMs;
-  }
-}
-
 function lastStartupProgressMs(observation: StartupPhaseObservation): number {
-  return Object.values(observation.markers).reduce(
+  return Object.values(observation.receipts).reduce(
     (latest, timestampMs) => Math.max(latest, timestampMs),
     observation.spawnedAtMs,
   );
@@ -565,14 +641,14 @@ function lastStartupProgressMs(observation: StartupPhaseObservation): number {
 
 function describeStartupPhaseTimings(observation: StartupPhaseObservation): Record<string, number> {
   const timings: Record<string, number> = { spawned: 0 };
-  for (const [phase, timestampMs] of Object.entries(observation.markers)) {
+  for (const [phase, timestampMs] of Object.entries(observation.receipts)) {
     timings[phase] = Math.max(0, timestampMs - observation.spawnedAtMs);
   }
   return timings;
 }
 
 function resolveStartupProgressHint(reason: DaemonStartupFailureReason, ceilingMs: number): string {
-  if (reason === 'startup-stalled') {
+  if (reason === DAEMON_UNAVAILABLE_REASONS.startupStalled.reason) {
     return (
       `The daemon is alive but made no startup progress for ${DAEMON_STARTUP_STALL_WINDOW_MS / 1000} s. ` +
       `The host can be overloaded. Retry once the host load drops; ${DAEMON_STARTUP_TIMEOUT_ENV} ` +
@@ -605,7 +681,10 @@ async function observeContendingDaemon(
   try {
     winner = await readReusableLocalDaemon(settings, { deadline, waitForLiveStartup: true });
   } catch (error) {
-    if (error instanceof AppError && error.details?.reason === 'daemon_registration_unproven')
+    if (
+      error instanceof AppError &&
+      error.details?.reason === DAEMON_UNAVAILABLE_REASONS.registrationUnproven.reason
+    )
       return { kind: 'unproven', error };
     throw error;
   }
@@ -624,14 +703,13 @@ async function readReadyLaunchedDaemon(
 ): Promise<DaemonInfo | null> {
   const info = readDaemonInfo(settings.paths.infoPath);
   if (!info || !isLaunchedDaemon(info, launch)) return null;
+  let probe: DaemonProbeVerdict;
   try {
-    return (await canConnect(
+    probe = await probeDaemonReachability(
       info,
       settings.transportPreference,
       remainingStartupBudget(deadline),
-    )) && Date.now() < deadline
-      ? info
-      : null;
+    );
   } catch (error) {
     const { cleanup, joined } = await retireStartupAttempt(settings, launch, deadline);
     emitDiagnostic({
@@ -649,6 +727,19 @@ async function readReadyLaunchedDaemon(
     }
     throw error;
   }
+  if (probe.denial) {
+    // The host refused this client's connect to the daemon it launched, so readiness cannot be
+    // observed and the outcome is terminal. It is not a failed startup: the stalled and ceiling paths
+    // call `retireStartupAttempt`, which would signal a daemon this client cannot see, and a daemon
+    // that registered is healthy — this sandbox is not.
+    throw daemonConnectDeniedError({
+      info,
+      denial: probe.denial,
+      env: settings.host.env,
+      stateDir: settings.paths.baseDir,
+    });
+  }
+  return probe.reachable && Date.now() < deadline ? info : null;
 }
 
 function isLaunchedDaemon(info: DaemonInfo, launch: DaemonStartupLaunch): boolean {

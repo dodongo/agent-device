@@ -18,7 +18,9 @@ import type {
   FoldCommandResult,
   HardwareButtonCommandResult,
   HomeCommandResult,
+  LockScreenCommandResult,
   OrientationCommandResult,
+  ShakeCommandResult,
   TvRemoteCommandResult,
 } from '@agent-device/contracts/navigation';
 import type {
@@ -79,6 +81,7 @@ export interface CommandResultMap {
   home: HomeCommandResult;
   hover: HoverCommandResponseData;
   keyboard: KeyboardCommandResult;
+  'lock-screen': LockScreenCommandResult;
   longpress: LongPressCommandResponseData;
   orientation: OrientationCommandResult;
   prepare: PrepareCommandResult;
@@ -87,6 +90,7 @@ export interface CommandResultMap {
   record: RecordingCommandResult;
   replay: ReplayCommandResult;
   scroll: ScrollCommandResult;
+  shake: ShakeCommandResult;
   shutdown: ShutdownCommandResult;
   telephony: TelephonyCommandResult;
   test: ReplaySuiteResult;

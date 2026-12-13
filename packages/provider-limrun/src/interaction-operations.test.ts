@@ -1,3 +1,4 @@
+import { bindProviderInteractionOperations } from '@agent-device/capture-kit/provider-interaction';
 import { testIosRunner } from './ios-runner.fixtures.ts';
 import { runtimeSubjectFact } from '@agent-device/contracts/platform-runtime';
 import {
@@ -5,14 +6,11 @@ import {
   parseHardwareButtonPositionals,
 } from '@agent-device/contracts/device';
 import type { Interactor, RunnerContext } from '@agent-device/contracts/interactor-types';
-import { bindAdmittedProviderInteractorOperations } from '@agent-device/contracts/interactor-operation-catalog';
+import { bindAdmittedProviderInteractorOperations } from '@agent-device/contracts/interactor-operation-binding';
+import { INTERACTOR_OPERATIONS } from '@agent-device/contracts/interactor-operation-catalog';
 import type { DeviceInfo } from '@agent-device/kernel/device';
 import { expect, test, vi } from 'vitest';
-import {
-  bindLimrunInteractionOperations,
-  limrunAndroidSettingsFacts,
-  limrunAppleSettingsFacts,
-} from './interaction-operations.ts';
+import { limrunAndroidSettingsFacts, limrunAppleSettingsFacts } from './interaction-operations.ts';
 import {
   limrunAppLogFacts,
   limrunAppLogRecoveryFacts,
@@ -140,9 +138,11 @@ test('app-event delivery is admitted on both direct-session legs', () => {
   expect(factsFor(iosDevice, false).triggerAppEvent).toEqual(liveSessionUnavailable);
 });
 
-test('iOS inherits shared settings except unavailable keychain reset', () => {
+test('iOS inherits shared settings except keychain reset, locale and time zone', () => {
   const android = limrunAndroidSettingsFacts();
   expect(runtimeSubjectFact(android.setSetting, 'animations').available).toBe(true);
+  expect(runtimeSubjectFact(android.setSetting, 'timezone').available).toBe(true);
+  expect(runtimeSubjectFact(android.setSetting, 'locale').available).toBe(true);
   const ios = limrunAppleSettingsFacts(testIosRunner.facts);
   for (const setting of [
     'appearance',
@@ -157,6 +157,14 @@ test('iOS inherits shared settings except unavailable keychain reset', () => {
     expect(runtimeSubjectFact(ios.setSetting, setting).available).toBe(true);
   }
   expect(runtimeSubjectFact(ios.setSetting, 'reset-keychain').available).toBe(false);
+  expect(runtimeSubjectFact(ios.setSetting, 'timezone')).toMatchObject({
+    available: false,
+    reason: 'unsupported-provider-mode',
+  });
+  expect(runtimeSubjectFact(ios.setSetting, 'locale')).toMatchObject({
+    available: false,
+    reason: 'unsupported-provider-mode',
+  });
   expect(runtimeSubjectFact(ios.readSetting, 'text-size').available).toBe(true);
   expect(limrunAndroidSettingsFacts(liveSessionUnavailable).setSetting).toEqual(
     liveSessionUnavailable,
@@ -223,6 +231,7 @@ test('binds only the operations the facts admitted, driving the resolved interac
   };
 
   const operations = bindAdmittedProviderInteractorOperations({
+    operations: INTERACTOR_OPERATIONS,
     device: androidTvDevice,
     signal: new AbortController().signal,
     resolveInteractor: (runner) => getInteractor(androidTvDevice, runner),
@@ -248,6 +257,7 @@ test('binding omits every operation an unavailable fact refused', () => {
     ...factsFor(iosDevice),
   };
   const operations = bindAdmittedProviderInteractorOperations({
+    operations: INTERACTOR_OPERATIONS,
     device: iosDevice,
     signal: new AbortController().signal,
     resolveInteractor: () => ({}) as unknown as Interactor,
@@ -271,7 +281,9 @@ test('long press is admitted on both direct-session legs and closed with a dead 
 
 test('a provider iOS capture refuses an explicit runner request instead of returning a provider screenshot', async () => {
   const screenshot = vi.fn(async () => ({}));
-  const operations = bindLimrunInteractionOperations({
+  const operations = bindProviderInteractionOperations({
+    pause: vi.fn(),
+    screenshotHint: 'Limrun captures through its provider endpoint',
     device: iosDevice,
     signal: new AbortController().signal,
     getInteractor: () => ({ screenshot }) as unknown as Interactor,

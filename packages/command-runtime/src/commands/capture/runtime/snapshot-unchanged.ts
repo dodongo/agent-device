@@ -120,6 +120,7 @@ const PRESENTATION_SCALAR_FIELDS = {
   value: true,
   contentDescription: true,
   text: true,
+  textClipped: true,
   identifier: true,
   enabled: true,
   editable: true,
@@ -141,6 +142,7 @@ const PRESENTATION_SCALAR_FIELDS = {
   windowTitle: true,
   surface: true,
   keyboardOwned: true,
+  inputMethodWindow: true,
   hiddenContentAbove: true,
   hiddenContentBelow: true,
   interactionBlocked: true,
@@ -170,6 +172,7 @@ function areCoveringNodesEquivalent(
     previous.kind === current.kind &&
     previous.label === current.label &&
     previous.persistentBar === current.persistentBar &&
+    previous.scrollCanReveal === current.scrollCanReveal &&
     areRectsEquivalent(previous.rect, current.rect)
   );
 }

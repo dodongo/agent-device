@@ -68,7 +68,7 @@ export const resolveDeferredProviderAppCatalogLeaseAdmissionExemption: NonNullab
 };
 
 // ADR 0014 request-sensitive ref-frame resolvers. The action is the leading
-// positional (see keyboard/alert daemon writers in packages/command-surface/src/system/index.ts
+// positional (see keyboard/alert daemon writers in packages/command-surface/src/system/keyboard.ts
 // and packages/command-surface/src/capture/alert.ts). Only the read-only status probes preserve
 // the frame; every mutating subaction crosses a device side effect.
 //
@@ -104,6 +104,14 @@ export const findRecordingEffect = (req: DispatchedCommand): RecordingEffect => 
 
 export const clipboardRecordingEffect = (req: DispatchedCommand): RecordingEffect =>
   readOnlySubactionRecordingEffect(req, new Set(['read']), '');
+
+// lock-screen actions are lock/unlock/status: status reads the lock state, and lock and unlock
+// change it. The action is required, so a request without one is classified as a change.
+const LOCK_SCREEN_READ_ONLY_ACTIONS = new Set(['status']);
+export const lockScreenRecordingEffect = (req: DispatchedCommand): RecordingEffect =>
+  readOnlySubactionRecordingEffect(req, LOCK_SCREEN_READ_ONLY_ACTIONS, '');
+export const lockScreenRefFrameEffect = (req: DispatchedCommand): RefFrameEffect =>
+  readOnlySubactionRefFrameEffect(req, LOCK_SCREEN_READ_ONLY_ACTIONS, '');
 
 // A settings request reads only when it names a readable setting with nothing after it; every other
 // settings request changes device state — including `settings text-size <category>`, which names the

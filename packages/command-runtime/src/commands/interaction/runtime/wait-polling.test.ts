@@ -297,7 +297,7 @@ test('runner restart exhaustion stays typed after an earlier readable poll', asy
     if (!result.timedOut) return;
     assert.equal(result.deadline, 'runner-restart-exhausted');
     const error = waitTimeoutError('wait timed out for text: Ready', polling, result.deadline);
-    assert.equal(error.details?.reason, WAIT_REASONS.runnerRestartExhausted);
+    assert.equal(error.details?.reason, WAIT_REASONS.runnerRestartExhausted.reason);
     assert.equal(error.details?.runnerRestarted, true);
     assert.equal(
       error.details?.runnerRestartReason,
@@ -332,7 +332,7 @@ test('runner restart exhaustion reports typed evidence without a readable poll',
     if (!result.timedOut) return;
     assert.equal(result.deadline, 'runner-restart-exhausted');
     const error = waitTimeoutError('wait timed out for text: Ready', polling, result.deadline);
-    assert.equal(error.details?.reason, WAIT_REASONS.runnerRestartExhausted);
+    assert.equal(error.details?.reason, WAIT_REASONS.runnerRestartExhausted.reason);
     assert.equal(error.details?.runnerRestarted, true);
     assert.equal(error.details?.readableCaptures, 0);
     assert.equal(error.details?.captureStalled, undefined);
@@ -362,7 +362,7 @@ test.each(['runner-start', 'target-discovery'] as const)(
       if (!result.timedOut) return;
       assert.equal(result.deadline, 'readiness-exhausted');
       const error = waitTimeoutError('wait timed out for text: Ready', polling, result.deadline);
-      assert.equal(error.details?.reason, WAIT_REASONS.readinessExhausted);
+      assert.equal(error.details?.reason, WAIT_REASONS.readinessExhausted.reason);
       assert.equal(error.details?.readinessPhase, phase);
       assert.equal(error.details?.readableCaptures, 0);
       assert.equal(error.details?.captureStalled, undefined);
@@ -390,7 +390,7 @@ test('a steady-state cancelled poll after a readable capture is deadline-exceede
     if (!result.timedOut) return;
     assert.equal(result.deadline, 'capture-truncated');
     const error = waitTimeoutError('wait timed out for text: Ready', polling, result.deadline);
-    assert.equal(error.details?.reason, WAIT_REASONS.deadlineExceeded);
+    assert.equal(error.details?.reason, WAIT_REASONS.deadlineExceeded.reason);
     assert.equal(error.details?.readableCaptures, 1);
     assert.equal(error.details?.readinessPhase, undefined);
   } finally {
@@ -459,12 +459,75 @@ test('a capture that never becomes readable reports capture-stalled', async () =
     if (!result.timedOut) return;
     assert.equal(result.deadline, 'capture-stalled');
     const error = waitTimeoutError('wait timed out for text: Ready', polling, result.deadline);
-    assert.equal(error.details?.reason, WAIT_REASONS.captureStalled);
+    assert.equal(error.details?.reason, WAIT_REASONS.captureStalled.reason);
     assert.equal(error.details?.captureStalled, true);
     assert.equal(error.details?.readableCaptures, 0);
   } finally {
     vi.useRealTimers();
   }
+});
+
+/**
+ * #4789 step 1 regression: a capture that answers after the cutoff, before the deadline timer's
+ * callback has run, is still a timeout. The wait clock decides, not which callback the harness ran
+ * first: the cutoff passes while the timer's callback is still queued, and the capture answers in
+ * that window. A late observation is also not evidence for this wait — `wait absent` decides
+ * absent from readable captures, and this caller never receives the observation.
+ */
+test('a capture that answers after the cutoff is a timeout and not a readable capture', async () => {
+  vi.useFakeTimers();
+  try {
+    let currentMs = 0;
+    const runtime = {
+      clock: { now: () => currentMs, sleep: async (_durationMs: number) => {} },
+    } as unknown as AgentDeviceRuntime;
+    const polling = createWaitPolling(runtime, {}, 10, SELECTOR_PIPELINE_POLICIES.wait);
+    await polling.capture(async () => 'readable');
+
+    let settleLateCapture!: (value: string) => void;
+    const lateAnswer = new Promise<string>((resolve) => {
+      settleLateCapture = resolve;
+    });
+    const pending = polling.capture(async () => await lateAnswer);
+
+    // The budget runs out while this capture is in flight, and its answer arrives before the
+    // deadline timer's callback gets a turn.
+    currentMs = 50;
+    settleLateCapture('late observation');
+
+    const late = await pending;
+    assert.equal(late.timedOut, true);
+    if (!late.timedOut) return;
+    // Nothing was cut off mid-capture, so the wait ends on what its earlier capture established:
+    // the target was absent. The late answer is not counted.
+    assert.equal(late.deadline, undefined);
+    const error = waitTimeoutError('wait timed out for text: Ready', polling, late.deadline);
+    assert.equal(error.details?.reason, WAIT_REASONS.targetAbsent.reason);
+    assert.equal(error.details?.readableCaptures, 1);
+    assert.equal(error.details?.captureTruncated, undefined);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('a first capture that answers after the cutoff leaves the wait with no readable capture', async () => {
+  let currentMs = 0;
+  const runtime = {
+    clock: { now: () => currentMs, sleep: async (_durationMs: number) => {} },
+  } as unknown as AgentDeviceRuntime;
+  const polling = createWaitPolling(runtime, {}, 10, SELECTOR_PIPELINE_POLICIES.wait);
+
+  const late = await polling.capture(async () => {
+    currentMs = 50;
+    return 'late observation';
+  });
+
+  assert.equal(late.timedOut, true);
+  if (!late.timedOut) return;
+  assert.equal(late.deadline, undefined);
+  const error = waitTimeoutError('wait timed out for text: Ready', polling, late.deadline);
+  assert.equal(error.details?.reason, WAIT_REASONS.captureStalled.reason);
+  assert.equal(error.details?.readableCaptures, 0);
 });
 
 test('a non-retriable producer failure still ends the wait at its first poll', async () => {

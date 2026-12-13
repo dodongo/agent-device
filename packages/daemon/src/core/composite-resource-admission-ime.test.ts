@@ -1,3 +1,4 @@
+import { getReplayBackend } from '@agent-device/replay-port/replay-backend-registry';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
@@ -75,7 +76,10 @@ test.each(['batch', 'replay'] as const)(
 
 test('Maestro stop keeps the IME and app log; capture still bars caller close', async () => {
   const helper = androidHelperWorld();
-  const world = await resourceAdmissionWorld('capture', { ime: helper.ime });
+  const world = await resourceAdmissionWorld('capture', {
+    ime: helper.ime,
+    replayBackend: await getReplayBackend('maestro'),
+  });
   try {
     assertRpcOk(await world.call('open', ['com.android.settings'], { testIme: true }));
     assertRpcOk(await world.call('logs', ['start']));
@@ -145,7 +149,8 @@ test.each(['batch', 'replay'] as const)(
       expect(failed.json.error?.data?.details).toMatchObject({
         reason: 'session_cleanup_incomplete',
         failedSteps: ['application_lifecycle'],
-        dispatchedSteps: 1,
+        // home and the session app's platform close.
+        dispatchedSteps: 2,
       });
       expect(world.home).toHaveBeenCalledOnce();
       expect(helper.currentIme()).toBe(helperIme);
@@ -285,7 +290,7 @@ function androidHelperWorld(failRestoreOnce = false) {
         packageName: 'com.callstack.agentdevice.imehelper',
         versionCode: 1,
         serviceComponent: helperIme,
-        broadcastProtocol: 'android-ime-helper-v1' as const,
+        broadcastProtocol: 'android-ime-helper-v2' as const,
       },
     },
     exec: async (args: readonly string[]) => {

@@ -233,7 +233,7 @@ export const SESSION_OPERATION_COMMAND_DESCRIPTORS = [
     name: 'clipboard',
     deviceClaimPolicy: 'require-owner',
     ...(ownerFilesEnabled
-      ? { ownerFiles: ['packages/command-surface/src/system/index.ts'] as const }
+      ? { ownerFiles: ['packages/command-surface/src/system/clipboard.ts'] as const }
       : {}),
     catalog: { group: 'public' },
     frameworkTier: 'extended',
@@ -255,7 +255,7 @@ export const SESSION_OPERATION_COMMAND_DESCRIPTORS = [
     name: 'keyboard',
     deviceClaimPolicy: 'require-owner',
     ...(ownerFilesEnabled
-      ? { ownerFiles: ['packages/command-surface/src/system/index.ts'] as const }
+      ? { ownerFiles: ['packages/command-surface/src/system/keyboard.ts'] as const }
       : {}),
     catalog: { group: 'public' },
     frameworkTier: 'extended',
@@ -338,6 +338,7 @@ export const SESSION_OPERATION_COMMAND_DESCRIPTORS = [
     daemon: {
       route: 'session',
       refFrameEffect: 'preserve',
+      ignoresSessionLease: true,
       ...REQUEST_EXECUTION_EXEMPT,
     },
     timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
@@ -382,6 +383,7 @@ export const SESSION_OPERATION_COMMAND_DESCRIPTORS = [
   },
   {
     name: 'open',
+    carriesScreenGeometry: true,
     deviceClaimPolicy: 'acquire-session',
     ...(ownerFilesEnabled
       ? { ownerFiles: ['packages/command-surface/src/management/app.ts'] as const }

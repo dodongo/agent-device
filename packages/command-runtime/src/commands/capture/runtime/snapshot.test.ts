@@ -5,7 +5,10 @@ import type {
   BackendSnapshotOptions,
   BackendSnapshotResult,
 } from '@agent-device/contracts/backend';
-import type { IosSnapshotProducer } from '@agent-device/contracts/ios-snapshot';
+import type {
+  IosSnapshotProducer,
+  KnownIosSnapshotProducer,
+} from '@agent-device/contracts/ios-snapshot';
 import { createLocalArtifactAdapter } from '@agent-device/host-kit/local-artifact-adapter';
 import { createAgentDevice } from '../../../runtime.ts';
 import { localCommandPolicy } from '@agent-device/contracts/command-policy';
@@ -29,7 +32,7 @@ test('runtime snapshot captures nodes and updates the session baseline', async (
       appName: 'Demo',
       appBundleId: 'com.example.demo',
     })),
-    artifacts: createLocalArtifactAdapter(),
+    artifacts: createLocalArtifactAdapter({ cwd: process.cwd() }),
     sessions: {
       get: () => undefined,
       set: (record) => {
@@ -74,9 +77,9 @@ test('runtime snapshot upgrades an absent truncation flag only for producers tha
     'simulator-ax-bridge': false,
     'appium-source': undefined,
     'revyl-ios-tree': undefined,
-  } as const satisfies Record<IosSnapshotProducer, boolean | undefined>;
+  } as const satisfies Record<KnownIosSnapshotProducer, boolean | undefined>;
 
-  for (const producer of Object.keys(expected) as IosSnapshotProducer[]) {
+  for (const producer of Object.keys(expected) as KnownIosSnapshotProducer[]) {
     const device = createSnapshotOnlyDevice({
       snapshot: { nodes: [], backend: 'xctest', producer, createdAt: 1 },
     });
@@ -108,7 +111,7 @@ test('runtime snapshot recognizes equivalent bounds and still updates its baseli
         comparisonSafe: true,
       }),
     })),
-    artifacts: createLocalArtifactAdapter(),
+    artifacts: createLocalArtifactAdapter({ cwd: process.cwd() }),
     sessions: {
       get: () => stored,
       set: (record) => {
@@ -165,7 +168,7 @@ test('runtime snapshot forwards interactive capture options', async () => {
         };
       },
     },
-    artifacts: createLocalArtifactAdapter(),
+    artifacts: createLocalArtifactAdapter({ cwd: process.cwd() }),
     sessions: {
       get: () => undefined,
       set: () => {},
@@ -198,7 +201,7 @@ test('runtime diff snapshot initializes and then compares against session baseli
     backend: createSnapshotBackend(() => ({
       snapshot: makeSnapshotState([{ index: 0, depth: 0, type: 'Window', label: 'After' }]),
     })),
-    artifacts: createLocalArtifactAdapter(),
+    artifacts: createLocalArtifactAdapter({ cwd: process.cwd() }),
     sessions: {
       get: () => session,
       set: (record) => {
@@ -222,7 +225,7 @@ test('runtime diff snapshot initializes baseline when no previous snapshot exist
     backend: createSnapshotBackend(() => ({
       snapshot: makeSnapshotState([{ index: 0, depth: 0, type: 'Window', label: 'Initial' }]),
     })),
-    artifacts: createLocalArtifactAdapter(),
+    artifacts: createLocalArtifactAdapter({ cwd: process.cwd() }),
     sessions: {
       get: () => undefined,
       set: (record) => {
@@ -261,26 +264,38 @@ test('runtime snapshot emits filtered Android guidance from backend analysis', a
   ]);
 });
 
-test('runtime snapshot renders the system-surface disclosure from Android annotations', async () => {
-  const device = createSnapshotOnlyDevice({
-    snapshot: makeSnapshotState(
-      [
-        { index: 0, depth: 0, type: 'FrameLayout', label: 'Quick settings' },
-        { index: 1, depth: 1, parentIndex: 0, type: 'Switch', label: 'Internet' },
-      ],
-      { truncated: false, backend: 'android' },
-    ),
-    androidSnapshot: {
-      backend: 'android-helper',
-      systemSurfaceOnly: true,
+test('runtime snapshot renders the system-surface disclosure from Android annotations or SnapshotState.systemSurface', async () => {
+  const cases = [
+    {
+      snapshot: makeSnapshotState([{ index: 0, depth: 0, type: 'FrameLayout', label: 'Shade' }], {
+        truncated: false,
+        backend: 'android',
+      }),
+      androidSnapshot: { backend: 'android-helper' as const, systemSurfaceOnly: true },
+      match: /system surface \(notification shade, quick settings[\s\S]*press back or swipe up/,
     },
-  });
-
-  const result = await device.capture.snapshot({ session: 'default' });
-
-  assert.equal(result.warnings?.length, 1);
-  assert.match(String(result.warnings?.[0]), /system surface \(notification shade, quick settings/);
-  assert.match(String(result.warnings?.[0]), /press back or swipe up/);
+    {
+      snapshot: makeSnapshotState([{ index: 0, depth: 0, type: 'FrameLayout', label: 'Shade' }], {
+        truncated: false,
+        backend: 'android',
+        systemSurface: { kind: 'android-system-overlay' as const },
+      }),
+      match: /system surface \(notification shade, quick settings/,
+    },
+    {
+      snapshot: makeSnapshotState([{ index: 0, depth: 0, type: 'Application', label: 'Sheet' }], {
+        truncated: false,
+        backend: 'xctest',
+        systemSurface: { bundleId: 'com.apple.SafariViewService', kind: 'web-auth' as const },
+      }),
+      match: /system web sign-in sheet/,
+    },
+  ];
+  for (const { match, ...input } of cases) {
+    const result = await createSnapshotOnlyDevice(input).capture.snapshot({ session: 'default' });
+    assert.equal(result.warnings?.length, 1);
+    assert.match(String(result.warnings?.[0]), match);
+  }
 });
 
 test('runtime snapshot warns when iOS interactive output is root-only', async () => {
@@ -632,7 +647,7 @@ test('runtime snapshot stale-drop warning uses the runtime clock', async () => {
         createdAt: 3_500,
       }),
     })),
-    artifacts: createLocalArtifactAdapter(),
+    artifacts: createLocalArtifactAdapter({ cwd: process.cwd() }),
     sessions: {
       get: () => session,
       set: (record) => {
@@ -678,7 +693,7 @@ test('runtime snapshot stale-drop warning uses backend snapshot timestamps when 
     backend: createSnapshotBackend(() => ({
       snapshot: currentSnapshot,
     })),
-    artifacts: createLocalArtifactAdapter(),
+    artifacts: createLocalArtifactAdapter({ cwd: process.cwd() }),
     sessions: {
       get: () => session,
       set: (record) => {
@@ -724,7 +739,7 @@ test('runtime snapshot stale-drop warning falls back to runtime clock on backend
     backend: createSnapshotBackend(() => ({
       snapshot: currentSnapshot,
     })),
-    artifacts: createLocalArtifactAdapter(),
+    artifacts: createLocalArtifactAdapter({ cwd: process.cwd() }),
     sessions: {
       get: () => session,
       set: (record) => {
@@ -759,7 +774,7 @@ function createSnapshotBackend(
 function createSnapshotOnlyDevice(result: BackendSnapshotResult) {
   return createAgentDevice({
     backend: createSnapshotBackend(() => result),
-    artifacts: createLocalArtifactAdapter(),
+    artifacts: createLocalArtifactAdapter({ cwd: process.cwd() }),
     sessions: {
       get: () => undefined,
       set: () => {},
@@ -945,6 +960,10 @@ test('runtime snapshot carries backend clickability evidence through presentatio
       [0, false],
       [1, true],
     ]),
+    longClickableByNodeIndex: new Map([
+      [0, false],
+      [1, false],
+    ]),
   } as const;
   const state = makeSnapshotState(
     [
@@ -961,7 +980,7 @@ test('runtime snapshot carries backend clickability evidence through presentatio
   let stored: Parameters<CommandSessionStore['set']>[0] | undefined;
   const device = createAgentDevice({
     backend: createSnapshotBackend(() => ({ snapshot: state })),
-    artifacts: createLocalArtifactAdapter(),
+    artifacts: createLocalArtifactAdapter({ cwd: process.cwd() }),
     sessions: {
       get: () => undefined,
       set: (record) => {

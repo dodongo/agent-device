@@ -11,10 +11,16 @@ const to = { x: 120, y: 320 };
 const pan = { kind: 'pan', origin: from, delta: { x: 0, y: 100 }, durationMs: 500 };
 
 test.each([
-  { name: 'one-finger pan', command: 'gesture', input: pan, includesKeyboard: true },
+  { name: 'one-finger pan', command: 'gesture', input: pan, scope: 'including-keyboard' },
   { name: 'two-finger pan', command: 'gesture', input: { ...pan, pointerCount: 2 } },
   { name: 'fling', command: 'gesture', input: { kind: 'fling', direction: 'down', origin: from } },
   { name: 'swipe', command: 'swipe', input: { from, to } },
+  {
+    name: 'Split View exit',
+    command: 'gesture',
+    input: { kind: 'swipe', preset: 'split-view-exit' },
+    scope: 'display',
+  },
   {
     name: 'Maestro coordinate swipe',
     command: 'gesture',
@@ -64,7 +70,48 @@ test.each([
 
   expect(response).toMatchObject({ ok: true });
   expect(gestureViewport).toHaveBeenCalledOnce();
-  expect(gestureViewport.mock.calls[0]?.[0].includesKeyboard).toBe(
-    'includesKeyboard' in scenario ? scenario.includesKeyboard : undefined,
+  expect(gestureViewport.mock.calls[0]?.[0].scope).toBe(
+    'scope' in scenario ? scenario.scope : undefined,
   );
+});
+
+test('a held pan is admitted through the target-authored-drag tier and records holdMs', async () => {
+  // With the plain plan cell unavailable, only a held pan can be admitted: the hold exists only in
+  // intermediate plan samples, so it needs the tier whose fact promises hold-preserving execution.
+  const run = async (input: Record<string, unknown>) => {
+    const sessionName = `held-pan-${input.holdMs ?? 'none'}`;
+    const sessionStore = makeSessionStore();
+    const session = makeIosSession(sessionName, { appBundleId: 'com.example.app' });
+    sessionStore.publish(sessionName, session);
+    const gestures = gestureRuntimeBindingsFixture({ unavailable: ['performGesturePlan'] });
+    const response = await handleInteractionCommands({
+      createCommandSurface: touchCreateCommandSurface,
+      platformServices: daemonPlatformServicesFixture(),
+      req: {
+        token: 't',
+        session: sessionName,
+        command: 'gesture',
+        positionals: [],
+        flags: {},
+        input,
+      },
+      sessionName,
+      sessionStore,
+      captureSnapshotForSession: async ({ session: s }) => s.snapshot!,
+      contextFromFlags: () => ({}),
+      inspectFacts: gestures.inspectFacts,
+      bindDevice: gestures.bindDevice,
+    });
+    return { response, session };
+  };
+
+  const held = await run({ ...pan, holdMs: 800 });
+  expect(held.response).toMatchObject({ ok: true });
+  expect(held.session.actions[0]?.flags).toMatchObject({ holdMs: 800 });
+
+  const unheld = await run(pan);
+  expect(unheld.response?.ok).toBe(false);
+  if (unheld.response && !unheld.response.ok) {
+    expect(unheld.response.error.code).toBe('UNSUPPORTED_OPERATION');
+  }
 });

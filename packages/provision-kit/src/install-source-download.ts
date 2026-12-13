@@ -2,7 +2,7 @@ import { createWriteStream, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { AppError } from '@agent-device/kernel/errors';
+import { AppError, type ReasonTable } from '@agent-device/kernel/errors';
 import {
   MAX_ARTIFACT_COMPRESSED_BYTES,
   createByteLimitStream,
@@ -11,6 +11,12 @@ import type { TransferPhaseWatchdog } from '@agent-device/host-kit/transport';
 
 import { approveDownloadSourceUrl } from './install-source-network.ts';
 import * as networkTransport from './install-source-network-transport.ts';
+
+/** Why a download of an app source refuses the bytes it is handed. */
+const INSTALL_SOURCE_DOWNLOAD_REASONS = {
+  // The response declared or carried more bytes than the artifact budget allows.
+  byteLimit: { reason: 'ARTIFACT_BYTE_LIMIT' },
+} as const satisfies ReasonTable<'install-from-source'>;
 
 /**
  * The transfer phase tools one download uses, loaded on demand: this module sits in the CLI's
@@ -103,8 +109,17 @@ async function requestHop(
   environment: NodeJS.ProcessEnv,
 ): Promise<networkTransport.InstallSourceNetworkResponse> {
   const { watchdog } = phases;
+  let approved: Awaited<ReturnType<typeof approveDownloadSourceUrl>>;
   try {
-    const approved = await approveDownloadSourceUrl(url, watchdog.signal);
+    approved = await approveDownloadSourceUrl(url, watchdog.signal);
+  } catch (error) {
+    // An approval refusal is a typed answer about the URL, not a transport failure.
+    throw (
+      phaseTimeout(error, phases) ??
+      (isSignalFailure(error, watchdog.signal) ? watchdog.signal.reason : error)
+    );
+  }
+  try {
     return await networkTransport.requestApprovedUrl({
       url,
       approvedAddress: approved.address,
@@ -116,22 +131,52 @@ async function requestHop(
       onConnected: () => watchdog.arm('response-headers', phases.responseHeaderTimeoutMs),
     });
   } catch (error) {
-    if (phases.isPhaseTimeout(error)) throw error;
-    const reason: unknown = watchdog.signal.reason;
-    if (reason instanceof AppError && phases.isPhaseTimeout(reason)) {
-      throw new AppError(reason.code, reason.message, reason.details, error);
-    }
-    if (error instanceof AppError) throw error;
-    const networkErrorCode = readNetworkErrorCode(error);
-    throw new AppError(
-      'COMMAND_FAILED',
-      networkErrorCode
-        ? `The daemon failed to fetch the app source (network error code: ${networkErrorCode})`
-        : 'The daemon failed to fetch the app source',
-      networkErrorCode ? { networkErrorCode } : undefined,
-      error,
-    );
+    const timeout = phaseTimeout(error, phases);
+    if (timeout) throw timeout;
+    if (isSignalFailure(error, watchdog.signal)) throw watchdog.signal.reason;
+    if (error instanceof AppError && !readNetworkErrorCode(error.cause)) throw error;
+    throw downloadNetworkError(error instanceof AppError ? error.cause : error);
   }
+}
+
+function phaseTimeout(error: unknown, phases: TransferPhaseTools): AppError | undefined {
+  const reason: unknown = phases.watchdog.signal.reason;
+  const timeout = phases.isPhaseTimeout(error) ? error : reason;
+  if (!(timeout instanceof AppError) || !phases.isPhaseTimeout(timeout)) return undefined;
+  const transferPhase = timeout.details?.transferPhase;
+  const networkErrorCode =
+    transferPhase === 'connect'
+      ? 'connect-timeout'
+      : transferPhase === 'response-headers'
+        ? 'header-timeout'
+        : 'body-timeout';
+  return new AppError(
+    timeout.code,
+    timeout.message,
+    { ...timeout.details, networkErrorCode },
+    error === timeout ? timeout.cause : error,
+  );
+}
+
+/** A raw failure from the watchdog signal. A typed error that wraps the signal reason keeps its type. */
+function isSignalFailure(error: unknown, signal: AbortSignal): boolean {
+  return (
+    signal.aborted &&
+    !(error instanceof AppError) &&
+    (error === signal.reason || (error instanceof Error && error.cause === signal.reason))
+  );
+}
+
+function downloadNetworkError(error: unknown): AppError {
+  const networkErrorCode = readNetworkErrorCode(error);
+  return new AppError(
+    'COMMAND_FAILED',
+    networkErrorCode
+      ? `The daemon failed to fetch the app source (network error code: ${networkErrorCode})`
+      : 'The daemon failed to fetch the app source',
+    networkErrorCode ? { networkErrorCode } : undefined,
+    error,
+  );
 }
 
 // Only the code crosses to the caller: a remote daemon's cause message can name
@@ -187,7 +232,7 @@ async function writeResponse(
       new AppError(
         'COMMAND_FAILED',
         `App source exceeds maximum size of ${MAX_ARTIFACT_COMPRESSED_BYTES} bytes`,
-        { reason: 'ARTIFACT_BYTE_LIMIT' },
+        { reason: INSTALL_SOURCE_DOWNLOAD_REASONS.byteLimit.reason },
       ),
   });
   // Accepted body bytes are the only progress that rearms the inactivity ceiling. The pipeline
@@ -198,22 +243,28 @@ async function writeResponse(
       callback(null, chunk);
     },
   });
+  let created = false;
+  let failureSource: 'body' | 'file' | undefined;
+  response.body.once('error', () => {
+    failureSource ??= 'body';
+  });
+  const destination = createWriteStream(destinationPath, { flags: 'wx' });
+  destination.once('open', () => {
+    created = true;
+  });
+  destination.once('error', () => {
+    failureSource ??= 'file';
+  });
   try {
-    await pipeline(
-      response.body,
-      progress,
-      byteLimit,
-      createWriteStream(destinationPath, {
-        flags: 'wx',
-      }),
-      { signal: watchdog.signal },
-    );
+    await pipeline(response.body, progress, byteLimit, destination, { signal: watchdog.signal });
     return destinationPath;
   } catch (error) {
-    await fs.rm(destinationPath, { force: true }).catch(() => {});
-    if (phases.isPhaseTimeout(error)) throw error;
-    if (phases.isPhaseTimeout(watchdog.signal.reason)) throw watchdog.signal.reason;
-    throw error;
+    if (created) await fs.rm(destinationPath, { force: true }).catch(() => {});
+    const timeout = phaseTimeout(error, phases);
+    if (timeout) throw timeout;
+    if (isSignalFailure(error, watchdog.signal)) throw watchdog.signal.reason;
+    if (error instanceof AppError || failureSource === 'file') throw error;
+    throw downloadNetworkError(error);
   }
 }
 
@@ -225,7 +276,7 @@ function validateContentLength(raw: string | null): void {
   const length = Number(raw);
   if (!Number.isSafeInteger(length) || length > MAX_ARTIFACT_COMPRESSED_BYTES) {
     throw new AppError('COMMAND_FAILED', 'App source response exceeded the byte limit', {
-      reason: 'ARTIFACT_BYTE_LIMIT',
+      reason: INSTALL_SOURCE_DOWNLOAD_REASONS.byteLimit.reason,
     });
   }
 }
@@ -290,6 +341,6 @@ function parseSourceUrl(raw: string): URL {
   return parsed;
 }
 
-export function invalidSourceUrlError(): AppError {
+function invalidSourceUrlError(): AppError {
   return new AppError('INVALID_ARGS', 'Invalid source URL');
 }

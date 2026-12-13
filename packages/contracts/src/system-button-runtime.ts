@@ -1,5 +1,12 @@
-import type { HARDWARE_BUTTON_NAME_LABELS, HardwareButton } from './device-rotation.ts';
-import { requireInteractorMethod } from './interactor-operation-binding.ts';
+import type {
+  HARDWARE_BUTTON_NAME_LABELS,
+  HardwareButton,
+  LockScreenState,
+} from './device-rotation.ts';
+import {
+  requireInteractorMethod,
+  type InteractorOperationDefinition,
+} from './interactor-operation-binding.ts';
 import type { Interactor, RunnerContext } from './interactor-types.ts';
 import type { RuntimeOperationFact, RuntimeOperationUnavailability } from './platform-runtime.ts';
 import type { SnapshotRuntimeExecution } from './snapshot-runtime.ts';
@@ -8,14 +15,22 @@ import type { SnapshotRuntimeExecution } from './snapshot-runtime.ts';
  * The system buttons: one press each, no arguments, nothing returned. `home` and `appSwitcher`
  * reach a springboard or recents surface; `actionButton` presses iPhone/iPad hardware;
  * the rest are the phone hardware keys the `hardware-button` command names — volume, power,
- * mute, the explicit sleep/wake events, and the media keys. What varies between them is which
- * owners carry the control, and that is the fact table's job, not a per-button module's: a
- * button joins this list and its owners state a cell.
+ * mute, the explicit sleep/wake events, and the media keys. `shake` is the one cell that is a
+ * device motion rather than a key: it shares the family's shape, one argumentless dispatch that
+ * returns nothing. `lockScreen` and `unlockScreen` are the two cells `lock-screen` selects; each
+ * returns only once the device reports the requested lock state, and throws otherwise. The third
+ * `lock-screen` cell, `lockScreenStatus`, returns the lock state, so it is not a button: its
+ * operation and binder sit below the family, and its fact is built alongside the family's cells.
+ * What varies between them is which owners carry the control, and that is the fact table's
+ * job, not a per-button module's: a button joins this list and its owners state a cell.
  */
 export const SYSTEM_BUTTONS = [
   'home',
   'appSwitcher',
   'actionButton',
+  'shake',
+  'lockScreen',
+  'unlockScreen',
   'volumeUp',
   'volumeDown',
   'power',
@@ -39,6 +54,9 @@ export const SYSTEM_BUTTON_LABELS = {
   home: 'home',
   appSwitcher: 'app-switcher',
   actionButton: 'action-button',
+  shake: 'shake',
+  lockScreen: 'lock-screen lock',
+  unlockScreen: 'lock-screen unlock',
   volumeUp: 'volume-up',
   volumeDown: 'volume-down',
   power: 'power',
@@ -106,14 +124,19 @@ export type SystemButtonRuntimeOperationFacts = Readonly<{
 export type SystemButtonRuntimeOperationFactsInput = Readonly<
   { unsupported: RuntimeOperationUnavailability } & {
     [Button in SystemButton]?: RuntimeOperationFact;
-  }
+  } & { lockScreenStatus?: RuntimeOperationFact }
 >;
 
+/**
+ * Builds the family's cells and the `lockScreenStatus` read beside them: an owner names that read
+ * where it names `lockScreen` and `unlockScreen`, and omission refuses it like a button.
+ */
 export function systemButtonRuntimeOperationFacts(
   input: SystemButtonRuntimeOperationFactsInput,
-): SystemButtonRuntimeOperationFacts {
-  const facts = {} as Record<SystemButton, RuntimeOperationFact>;
+): SystemButtonRuntimeOperationFacts & LockScreenStatusRuntimeOperationFacts {
+  const facts = {} as Record<SystemButton | 'lockScreenStatus', RuntimeOperationFact>;
   for (const button of SYSTEM_BUTTONS) facts[button] = input[button] ?? input.unsupported;
+  facts.lockScreenStatus = input.lockScreenStatus ?? input.unsupported;
   return Object.freeze(facts);
 }
 
@@ -145,7 +168,13 @@ const androidHardwareButtonKindUnavailable: RuntimeOperationUnavailability = Obj
 const ANDROID_AVAILABLE = Object.freeze({ available: true } as const);
 
 const ANDROID_HARDWARE_BUTTON_CELLS = SYSTEM_BUTTONS.filter(
-  (button) => button !== 'home' && button !== 'appSwitcher' && button !== 'actionButton',
+  (button) =>
+    button !== 'home' &&
+    button !== 'appSwitcher' &&
+    button !== 'actionButton' &&
+    button !== 'shake' &&
+    button !== 'lockScreen' &&
+    button !== 'unlockScreen',
 ) satisfies readonly HardwareButton[];
 
 type HardwareCellsCoverCommandVocabulary =
@@ -202,3 +231,141 @@ export function bindSystemButton<Button extends SystemButton>(
     Pick<SystemButtonRuntimeOperations, Button>
   >;
 }
+
+/**
+ * `lock-screen status`: reads the lock state the `lockScreen` and `unlockScreen` cells verify
+ * against, and changes nothing. It takes the same input as a press, but returns the state, so it
+ * is a cell of its own rather than a system button.
+ */
+export type LockScreenStatusRuntimeOperations = Readonly<{
+  lockScreenStatus(input: SystemButtonInput): Promise<LockScreenState>;
+}>;
+
+export type LockScreenStatusRuntimeOperationFacts = Readonly<{
+  lockScreenStatus: RuntimeOperationFact;
+}>;
+
+const LOCK_SCREEN_STATUS_LABEL = 'lock-screen status';
+
+/**
+ * Captures one selected owner's interactor authority and reads the lock state through it. Facts
+ * admit the read only for owners whose interactor implements it, so a missing method at read time
+ * is a runtime-contract error, never an unlocked answer.
+ */
+export function bindLockScreenStatus(
+  signal: AbortSignal,
+  resolveInteractor: (runner: RunnerContext) => Promise<Interactor>,
+): LockScreenStatusRuntimeOperations {
+  return Object.freeze({
+    lockScreenStatus: async (input: SystemButtonInput): Promise<LockScreenState> => {
+      signal.throwIfAborted();
+      const interactor = await resolveInteractor({
+        ...input.execution,
+        appBundleId: input.options?.appBundleId,
+        signal,
+      });
+      return await requireInteractorMethod(
+        interactor.lockScreenStatus,
+        LOCK_SCREEN_STATUS_LABEL,
+      ).call(interactor);
+    },
+  });
+}
+
+/** The lock state read's row for the interactor-operation adapters. */
+export const LOCK_SCREEN_STATUS_INTERACTOR_OPERATIONS = [
+  {
+    operation: 'lockScreenStatus',
+    label: LOCK_SCREEN_STATUS_LABEL,
+    bind: bindLockScreenStatus,
+  },
+] as const satisfies readonly InteractorOperationDefinition<LockScreenStatusRuntimeOperations>[];
+
+/** The family's rows for the interactor-operation adapters: one fact, one bind call. */
+export const SYSTEM_BUTTON_INTERACTOR_OPERATIONS = [
+  {
+    operation: 'home',
+    label: SYSTEM_BUTTON_LABELS.home,
+    bind: (signal, resolve) => bindSystemButton('home', signal, resolve),
+  },
+  {
+    operation: 'appSwitcher',
+    label: SYSTEM_BUTTON_LABELS.appSwitcher,
+    bind: (signal, resolve) => bindSystemButton('appSwitcher', signal, resolve),
+  },
+  {
+    operation: 'actionButton',
+    label: SYSTEM_BUTTON_LABELS.actionButton,
+    bind: (signal, resolve) => bindSystemButton('actionButton', signal, resolve),
+  },
+  {
+    operation: 'shake',
+    label: SYSTEM_BUTTON_LABELS.shake,
+    bind: (signal, resolve) => bindSystemButton('shake', signal, resolve),
+  },
+  {
+    operation: 'lockScreen',
+    label: SYSTEM_BUTTON_LABELS.lockScreen,
+    bind: (signal, resolve) => bindSystemButton('lockScreen', signal, resolve),
+  },
+  {
+    operation: 'unlockScreen',
+    label: SYSTEM_BUTTON_LABELS.unlockScreen,
+    bind: (signal, resolve) => bindSystemButton('unlockScreen', signal, resolve),
+  },
+  {
+    operation: 'volumeUp',
+    label: SYSTEM_BUTTON_LABELS.volumeUp,
+    bind: (signal, resolve) => bindSystemButton('volumeUp', signal, resolve),
+  },
+  {
+    operation: 'volumeDown',
+    label: SYSTEM_BUTTON_LABELS.volumeDown,
+    bind: (signal, resolve) => bindSystemButton('volumeDown', signal, resolve),
+  },
+  {
+    operation: 'power',
+    label: SYSTEM_BUTTON_LABELS.power,
+    bind: (signal, resolve) => bindSystemButton('power', signal, resolve),
+  },
+  {
+    operation: 'mute',
+    label: SYSTEM_BUTTON_LABELS.mute,
+    bind: (signal, resolve) => bindSystemButton('mute', signal, resolve),
+  },
+  {
+    operation: 'sleep',
+    label: SYSTEM_BUTTON_LABELS.sleep,
+    bind: (signal, resolve) => bindSystemButton('sleep', signal, resolve),
+  },
+  {
+    operation: 'wake',
+    label: SYSTEM_BUTTON_LABELS.wake,
+    bind: (signal, resolve) => bindSystemButton('wake', signal, resolve),
+  },
+  {
+    operation: 'mediaPlayPause',
+    label: SYSTEM_BUTTON_LABELS.mediaPlayPause,
+    bind: (signal, resolve) => bindSystemButton('mediaPlayPause', signal, resolve),
+  },
+  {
+    operation: 'mediaNext',
+    label: SYSTEM_BUTTON_LABELS.mediaNext,
+    bind: (signal, resolve) => bindSystemButton('mediaNext', signal, resolve),
+  },
+  {
+    operation: 'mediaPrevious',
+    label: SYSTEM_BUTTON_LABELS.mediaPrevious,
+    bind: (signal, resolve) => bindSystemButton('mediaPrevious', signal, resolve),
+  },
+  {
+    operation: 'mediaRewind',
+    label: SYSTEM_BUTTON_LABELS.mediaRewind,
+    bind: (signal, resolve) => bindSystemButton('mediaRewind', signal, resolve),
+  },
+  {
+    operation: 'mediaFastForward',
+    label: SYSTEM_BUTTON_LABELS.mediaFastForward,
+    bind: (signal, resolve) => bindSystemButton('mediaFastForward', signal, resolve),
+  },
+] as const satisfies readonly InteractorOperationDefinition<SystemButtonRuntimeOperations>[];

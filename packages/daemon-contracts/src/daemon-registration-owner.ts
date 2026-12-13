@@ -1,13 +1,23 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { runCmdDetachedMonitored, type ExecDetachedExit } from '@agent-device/host-kit/command';
-import { AppError, normalizeError, type NormalizedError } from '@agent-device/kernel/errors';
+import {
+  runCmdDetachedMonitored,
+  type ExecDetachedChannel,
+  type ExecDetachedExit,
+} from '@agent-device/host-kit/command';
+import {
+  AppError,
+  normalizeError,
+  type NormalizedError,
+  type ReasonTable,
+} from '@agent-device/kernel/errors';
 import type { EnvMap } from '@agent-device/kernel/source-value';
 import {
   stopDaemonProcess,
   waitForDaemonExit,
   type DaemonTerminationResult,
+  DAEMON_TEARDOWN_GRACE_MS,
 } from './daemon-process.ts';
 import {
   readCurrentOwnerIdentity,
@@ -16,20 +26,24 @@ import {
 } from '@agent-device/host-kit/process';
 import {
   publishFileSync,
-  inspectProcessLock,
+  readProcessLock,
   tryAcquireProcessLock,
   acquireProcessLockAcquisition,
   type ProcessLockAttempt,
   type ProcessLockAcquisition,
 } from '@agent-device/host-kit/file';
 import { emitDiagnostic } from '@agent-device/host-kit/diagnostics';
+import { settleWithin } from '@agent-device/host-kit/settle-within';
 import type { PluginInventoryEntry } from '@agent-device/contracts/plugin-inventory';
+import type { MacOsAppBackend } from '@agent-device/contracts/session';
 import { withDaemonDiagnosticsScope } from './daemon-diagnostics-scope.ts';
-import type { DaemonCodeOrigin } from '@agent-device/host-kit/code-signature';
+import type { DaemonCodeOrigin } from '@agent-device/host-kit/code-identity';
 import {
+  admitDaemonStateRoot,
   resolveDaemonPaths,
   type DaemonCapability,
   type DaemonRuntimeOwnership,
+  type HostedDaemonAttachmentIdentity,
   type DaemonPaths,
   type DaemonServerMode,
   type ObservedDaemonIdentity,
@@ -46,9 +60,31 @@ import {
   resolveDaemonShutdownReportPath,
   type DaemonShutdownOutcome,
 } from './daemon-shutdown-report.ts';
-import { sweepDeadDaemonStartupPhasesFiles } from './daemon-startup-phases.ts';
+import { DAEMON_PROGRESS_CHANNEL_ENV } from './daemon-startup-phases.ts';
 
-export const DAEMON_STARTUP_EXIT_CODES = Object.freeze({ busy: 75, unproven: 78 });
+/**
+ * Why the daemon's owner refuses to start or observe a process it cannot prove it owns. Every row
+ * is a fail-closed answer: the state dir, the startup, or the admission gate does not resolve to a
+ * lifetime this host started.
+ */
+const DAEMON_OWNERSHIP_REFUSAL_REASONS = {
+  // Replay's admission gate is closed, so no new daemon startup is allowed.
+  startupAdmissionClosed: { reason: 'daemon_startup_admission_closed' },
+  // The private replay state dir does not resolve to the one this host sealed for that capability.
+  privateStateUnowned: { reason: 'daemon_private_state_unowned' },
+  // The observed process is not one of the startups this host launched and tracks.
+  privateStartupUnowned: { reason: 'daemon_private_startup_unowned' },
+} as const satisfies ReasonTable<'daemon lifecycle'>;
+
+/**
+ * The exit codes of a daemon startup that must not run. `listenDenied`: the host refused the
+ * loopback listen (EPERM or EACCES), as a sandbox around the launching command does.
+ */
+export const DAEMON_STARTUP_EXIT_CODES = Object.freeze({
+  busy: 75,
+  listenDenied: 77,
+  unproven: 78,
+});
 export type DaemonRegistrationFields = Readonly<{
   socketPort?: number;
   httpPort?: number;
@@ -57,12 +93,15 @@ export type DaemonRegistrationFields = Readonly<{
   codeOrigin: DaemonCodeOrigin;
   codeSignature?: string;
   policyDigest?: string;
+  /** ADR 0031: the backend this daemon's macOS app sessions use; absent off macOS hosts. */
+  macOsAppBackend?: MacOsAppBackend;
   /** What this daemon can do beyond the base RPC contract; absent from daemons that predate it. */
   capabilities?: readonly DaemonCapability[];
   /** The provider plugin inventory, so a client can read what this daemon registered. */
   plugins?: readonly PluginInventoryEntry[];
   /** Who owns this process; see {@link DaemonRuntimeOwnership}. Absent records are detached daemons. */
   ownership?: DaemonRuntimeOwnership;
+  hostedAttachment?: HostedDaemonAttachmentIdentity;
 }>;
 type DaemonRegistrationRemoval =
   | Readonly<{ state: 'removed' }>
@@ -93,7 +132,6 @@ export async function tryAcquireDaemonRegistration(
   try {
     acquisition.assertHeld();
     fs.rmSync(resolveDaemonShutdownReportPath(boundPaths.baseDir), { force: true });
-    sweepDeadDaemonStartupPhasesFiles(boundPaths.baseDir);
   } catch (error) {
     await releaseRegistrationAfterFailure(acquisition, error, boundPaths.logPath);
   }
@@ -204,41 +242,13 @@ async function releaseRegistrationAfterFailure(
 }
 
 /**
- * The daemon's stdout and stderr append to this inode, so it is emptied in place, never
- * replaced. On POSIX the append handle that creates the file also permits truncation, and
- * keeping that one handle open for the whole operation is what pins the inode. A Windows
- * handle opened append-only (`'a'`) rejects `ftruncate` with EPERM, so that host empties the
- * log through a read-write handle instead (#3291). A failure at any step propagates: an
- * unreadable log must fail startup loudly.
+ * The daemon's stdout and stderr append to this inode, so it is emptied in place, never replaced. POSIX takes
+ * `ftruncate` on the append handle that also creates the file; Windows rejects that there (#3291), so the same
+ * inode is emptied by opening it for writing, which truncates as it creates. Either way it is ONE open of the
+ * name: a creation race against a reopen could otherwise drop the pin this launch holds on the inode.
  */
 function truncateDaemonLog(logPath: string): void {
-  if (process.platform === 'win32') {
-    truncateDaemonLogOnWindowsHost(logPath);
-    return;
-  }
-  const descriptor = fs.openSync(logPath, 'a', 0o600);
-  try {
-    fs.ftruncateSync(descriptor, 0);
-  } finally {
-    fs.closeSync(descriptor);
-  }
-}
-
-/**
- * `ftruncate` on Windows requires a handle opened for writing beyond append. An existing log
- * is opened `'r+'` directly, so no window exists between handles on the common path; a
- * missing log is first created through `'a'` and then reopened, and a creation race against
- * that reopen surfaces as this startup failing rather than a silently unemptied log.
- */
-function truncateDaemonLogOnWindowsHost(logPath: string): void {
-  let descriptor: number;
-  try {
-    descriptor = fs.openSync(logPath, 'r+', 0o600);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    fs.closeSync(fs.openSync(logPath, 'a', 0o600));
-    descriptor = fs.openSync(logPath, 'r+', 0o600);
-  }
+  const descriptor = fs.openSync(logPath, process.platform === 'win32' ? 'w' : 'a', 0o600);
   try {
     fs.ftruncateSync(descriptor, 0);
   } finally {
@@ -255,6 +265,11 @@ export type DaemonStartupLaunch = Readonly<{
   pid: number;
   startTime?: string;
   exited: Promise<ExecDetachedExit>;
+  /**
+   * This launch's own progress channel to the detached child, opened at spawn. The child reports
+   * each startup phase over it; the channel is unref'd, so it never holds this process alive.
+   */
+  channel?: ExecDetachedChannel;
   readIdentity(): OwnerIdentity;
 }>;
 type OwnedStartup = { launch: DaemonStartupLaunch; joined: boolean; startTime?: string };
@@ -276,27 +291,7 @@ export function createOwnedReplayStateDir(): OwnedReplayStateDir {
   return owned;
 }
 
-/**
- * Forces a pre-existing state path to the private mode, whatever mode it had. On Windows, chmod
- * only toggles the read-only bit, so it cannot make the path private. The repair never decides
- * whether the daemon starts: a path another user owns, or a mount without chmod, keeps its mode.
- */
-function repairStateMode(target: string, mode: number): void {
-  try {
-    fs.chmodSync(target, mode);
-  } catch (error) {
-    if (!MODE_REPAIR_SKIPPED_CODES.has((error as NodeJS.ErrnoException).code ?? '')) throw error;
-    emitDiagnostic({
-      level: 'warn',
-      phase: 'daemon_state_mode_repair_skipped',
-      data: { path: target, error: normalizeError(error) },
-    });
-  }
-}
-
-const MODE_REPAIR_SKIPPED_CODES = new Set(['EPERM', 'EROFS', 'ENOTSUP', 'EOPNOTSUPP']);
-
-/** Launches and monitors the actual child before recording its private-directory authority. */
+/** Launches and monitors the actual child. The root is admitted once here, before the log is opened. */
 export function launchDaemonProcess(
   input: Readonly<{
     paths: DaemonPaths;
@@ -312,21 +307,21 @@ export function launchDaemonProcess(
   const owned = input.ownedStateDir && requirePrivateReplayState(input.ownedStateDir, input.paths);
   if (owned?.sealed)
     throw new AppError('COMMAND_FAILED', 'Replay daemon startup admission is closed.', {
-      reason: 'daemon_startup_admission_closed',
+      reason: DAEMON_OWNERSHIP_REFUSAL_REASONS.startupAdmissionClosed.reason,
     });
-  fs.mkdirSync(input.paths.baseDir, { recursive: true, mode: 0o700 });
-  repairStateMode(input.paths.baseDir, 0o700);
+  admitDaemonStateRoot({ paths: input.paths, mode: 'establish' });
   const logFd = fs.openSync(input.paths.logPath, 'a', 0o600);
   try {
-    repairStateMode(input.paths.logPath, 0o600);
     const monitored = runCmdDetachedMonitored(process.execPath, input.args, {
       cwd: input.cwd,
       env: {
         ...input.env,
         AGENT_DEVICE_STATE_DIR: input.paths.baseDir,
         AGENT_DEVICE_DAEMON_SERVER_MODE: input.serverMode,
+        // Marks this launch as the one whose startup progress the IPC channel below carries.
+        [DAEMON_PROGRESS_CHANNEL_ENV]: '1',
       },
-      stdio: ['ignore', logFd, logFd],
+      stdio: ['ignore', logFd, logFd, 'ipc'],
     });
     const boundPaths = { ...input.paths };
     const startup: OwnedStartup = {
@@ -357,7 +352,7 @@ function recoverStartupBirth(paths: DaemonPaths, startup: OwnedStartup): void {
   if (startup.startTime || startup.joined) return;
   const registration = readRegisteredDaemonIdentity(paths.infoPath);
   if (registration?.pid !== startup.launch.pid || !registration.startTime) return;
-  const lock = inspectProcessLock(paths.lockPath);
+  const lock = readProcessLock(paths.lockPath);
   if (!processLockHoldsDaemonIdentity(lock, registration)) return;
   startup.startTime = registration.startTime;
 }
@@ -374,7 +369,7 @@ function requirePrivateReplayState(
     throw new AppError(
       'COMMAND_FAILED',
       'Private replay directory ownership could not be verified.',
-      { reason: 'daemon_private_state_unowned' },
+      { reason: DAEMON_OWNERSHIP_REFUSAL_REASONS.privateStateUnowned.reason },
     );
   }
   return owned;
@@ -472,7 +467,7 @@ export async function stopAndRetireDaemon(
       : (identity) =>
           stopDaemonProcess(identity, {
             mode: input.mode,
-            termTimeoutMs: input.termTimeoutMs ?? 3_000,
+            termTimeoutMs: input.termTimeoutMs ?? DAEMON_TEARDOWN_GRACE_MS,
             killTimeoutMs: input.killTimeoutMs ?? 1_000,
           }),
     owned,
@@ -503,7 +498,7 @@ function confirmOwnedStartupIdentity(
 
 function unownedStartupError(): AppError {
   return new AppError('COMMAND_FAILED', 'The observed daemon is not an owned startup lifetime.', {
-    reason: 'daemon_private_startup_unowned',
+    reason: DAEMON_OWNERSHIP_REFUSAL_REASONS.privateStartupUnowned.reason,
   });
 }
 
@@ -685,17 +680,8 @@ async function joinOwnedStartups(
   timeoutMs: number,
 ): Promise<boolean> {
   if (!owned || owned.startups.every((startup) => startup.joined)) return true;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      Promise.all(owned.startups.map(({ launch }) => launch.exited)).then(() => true),
-      new Promise<boolean>((resolve) => {
-        timer = setTimeout(() => resolve(false), timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+  const exits = () => Promise.all(owned.startups.map(({ launch }) => launch.exited));
+  return (await settleWithin(exits, timeoutMs)).kind === 'settled';
 }
 
 function retirePrivateStateIfEligible(

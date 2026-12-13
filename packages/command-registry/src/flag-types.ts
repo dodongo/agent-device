@@ -1,7 +1,14 @@
 import type { CliFlags, CommandFlags } from '@agent-device/contracts/command';
 
 export type FlagKey = keyof CliFlags;
-export type FlagType = 'boolean' | 'int' | 'number' | 'enum' | 'string' | 'booleanOrString';
+export type FlagType =
+  | 'boolean'
+  | 'int'
+  | 'number'
+  | 'enum'
+  | 'string'
+  | 'stringList'
+  | 'booleanOrString';
 
 /**
  * Keys a CLI token can carry but a dispatched command's `flags` never does, so a
@@ -14,7 +21,7 @@ export type NonRecordableFlagKey = Exclude<FlagKey, keyof CommandFlags>;
 export type RecordableFlagKey = Extract<FlagKey, keyof CommandFlags>;
 
 type FlagDefinitionBody = {
-  names: readonly string[];
+  names: readonly [string, ...string[]];
   type: FlagType;
   multiple?: boolean;
   enumValues?: readonly string[];

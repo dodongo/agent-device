@@ -1,7 +1,6 @@
 import type { HostEnvironment } from '@agent-device/kernel/source-value';
 
 export {
-  captureHostEnvironment,
   type HostEnvironmentSource,
   type ConfirmedProcessStop,
   confirmedProcessStopDetails,
@@ -21,7 +20,9 @@ export {
   isProcessZombie,
   judgeProcessIdentity,
   listHostProcesses,
+  PROCESS_STOP_REASONS,
   type ProcessIdentityVerdict,
+  type ProcessStopReason,
   type ProcessStopBudget,
   type ProcessStopIdentity,
   type ProcessStopTarget,
@@ -42,7 +43,10 @@ export {
   writeHostStderr,
 } from './internal/host-process.ts';
 export { signalProcessGroupBestEffort } from './internal/exec.ts';
-export { reapOwnedProcessRecordsAtStartup } from './internal/owned-process-reaper.ts';
+export {
+  reapOwnedProcessRecordsAtStartup,
+  type OwnedProcessReapSummary,
+} from './internal/owned-process-reaper.ts';
 export {
   createOwnedProcessRecordStore,
   type OwnedProcessRecordStore,
@@ -58,6 +62,7 @@ export {
   ownerIdentityMatches,
   type OwnerLiveness,
   readCurrentOwnerIdentity,
+  readCurrentOwnerIdentityAsync,
 } from './internal/owner-identity.ts';
 
 /** Observes actual executable paths. Missing entries are unknown, not proof of exit. */

@@ -116,6 +116,7 @@ async function executeTypedMaestroReplay(
   // for flows that did not arrive over the daemon's remote HTTP surface.
   const publicNetworkOnly = command.publicNetworkOnly === true;
   const port = createMaestroReplayPort({
+    host,
     command,
     device: context.device,
     platform: context.platform,
@@ -138,7 +139,7 @@ async function executeTypedMaestroReplay(
     // and a remote run compile the same flow closure.
     readSource: (includePath) => host.readScriptSourceFile(bundle, includePath),
     observer: createMaestroReplayObserver({
-      appendTraceEvent: host.appendTraceEvent,
+      appendTraceEvent: command.appendTraceEvent ?? host.appendTraceEvent,
       filePath: context.filePath,
       tracePath,
       onStep,
@@ -334,6 +335,7 @@ function buildTypedMaestroEnv(req: DaemonWireRequest, hostEnv: EnvMap): Record<s
 }
 
 function createMaestroReplayPort(params: {
+  host: ReplayBackendHost;
   command: ReplayBackendCommand;
   device: DeviceInfo | undefined;
   platform: Extract<MaestroPlatform, 'android' | 'ios'>;
@@ -349,6 +351,12 @@ function createMaestroReplayPort(params: {
     ...(command.dispatch ? { dispatch: command.dispatch } : {}),
   };
   return createDaemonMaestroRuntimePort({
+    readSnapshotClickabilityEvidence: params.host.readSnapshotClickabilityEvidence,
+    assertSnapshotScreenOrigin: params.host.assertSnapshotScreenOrigin,
+    host: command.host,
+    runCommand: params.host.runCommand,
+    emitDiagnostic: params.host.emitDiagnostic,
+    registerSensitiveValue: params.host.registerSensitiveValue,
     invoke: (operation) => invoke(maestroOperationDispatchRequest(replay, operation)),
     flags: maestroRuntimeDeviceFlags(device, platform, req.flags, publicNetworkOnly),
     publicNetworkOnly,
@@ -431,7 +439,11 @@ function resolveMaestroPlatform(
   const platform = req.flags?.platform;
   if (platform === 'android' || platform === 'ios') return platform;
   if (sessionDevice?.platform === 'android') return 'android';
-  if (sessionDevice?.platform === 'apple' && sessionDevice.appleOs === 'ios') return 'ios';
+  if (
+    sessionDevice?.platform === 'apple' &&
+    (sessionDevice.appleOs === 'ios' || sessionDevice.appleOs === 'ipados')
+  )
+    return 'ios';
   throw new AppError(
     'INVALID_ARGS',
     'Maestro replay requires --platform android|ios or an active mobile session.',

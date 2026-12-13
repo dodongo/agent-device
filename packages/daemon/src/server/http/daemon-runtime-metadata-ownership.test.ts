@@ -33,8 +33,9 @@ type DaemonPaths = ReturnType<typeof resolveDaemonPaths>;
 // anything that verifies identity against the process table.
 const SUCCESSOR_PID = 999_999_999;
 
-function startRuntime(stateDir: string) {
+function startRuntime(stateDir: string, ownership?: 'embedded') {
   return startDaemonRuntime({
+    ownership,
     composeDeps: daemonRuntimeDepsFixture(() => ({
       // The post-lock, pre-publication step the runtime awaits first. Making it throw lands the
       // runtime in the startup-failure branch that also removes `daemon.json`, which is otherwise
@@ -239,6 +240,51 @@ test('a successor published during this daemon lifetime is recorded at detection
   }
 });
 
+// A daemon whose record is gone or names a successor is one no new client can find. It used to keep
+// running with its sessions until it idled out, or for as long as a session stayed open.
+test.each([
+  ['replaced by a successor', (paths: DaemonPaths) => publishSuccessor(paths)],
+  ['deleted', (paths: DaemonPaths) => fs.rmSync(paths.infoPath)],
+])('a detached daemon whose registration is %s closes itself', async (_name, lose) => {
+  vi.useFakeTimers();
+  const stateDir = mkdtempForTestSync('agent-device-daemon-metadata-lost-closes-');
+  const paths = resolveDaemonPaths(stateDir);
+  try {
+    const runtime = await startRuntime(stateDir);
+    lose(paths);
+    await vi.runOnlyPendingTimersAsync();
+    vi.useRealTimers();
+
+    await runtime?.closed;
+    expect(lifecycleEvents).toContain('gateway-shutdown');
+    expect(fs.existsSync(paths.lockPath), 'the closing daemon releases its own lock').toBe(false);
+  } finally {
+    vi.useRealTimers();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('an embedded runtime that loses its registration keeps serving its host', async () => {
+  vi.useFakeTimers();
+  const stateDir = mkdtempForTestSync('agent-device-daemon-metadata-lost-embedded-');
+  const paths = resolveDaemonPaths(stateDir);
+  try {
+    const runtime = await startRuntime(stateDir, 'embedded');
+    publishSuccessor(paths);
+    await vi.runOnlyPendingTimersAsync();
+    vi.useRealTimers();
+
+    expect(logEvents(stateDir)).toContainEqual(
+      expect.objectContaining({ phase: 'daemon_metadata_lost' }),
+    );
+    expect(lifecycleEvents).not.toContain('gateway-shutdown');
+    await runtime?.close();
+  } finally {
+    vi.useRealTimers();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
 test('the loss watch is armed only after this daemon publishes its own record', () => {
   // Arming before publication would report a predecessor's record as a takeover of something this
   // daemon never owned. Ordering is the invariant, the same way the startup-ordering guards read it.
@@ -259,7 +305,23 @@ test('both exits tear the watch down before they touch daemon.json', () => {
   const stops = [...source.matchAll(/stopMetadataLossWatch\(\);/g)].map((m) => m.index);
   // Startup rollback runs its steps in reverse, so the step that stops the watch must be REGISTERED
   // after the one that removes the record for it to run first.
-  const rollbackRemoval = source.indexOf('await finishDaemonRegistration({');
+  const registration = fs.readFileSync(
+    new URL('./daemon-startup-registration.ts', import.meta.url),
+    'utf8',
+  );
+  expect(registration).toMatch(
+    /rollback\.onRollback\(async \(\) => \{\s+await finishDaemonRegistration\(/,
+  );
+  expect(source).toMatch(/acquireDaemonStartupRegistration\(\{\s*paths: daemonPaths,\s*rollback,/);
+  const attachmentRegistration = source.indexOf(
+    'const attachmentRegistration = options.bindAttachment ? await acquireRegistration() : undefined;',
+  );
+  const ordinaryRegistration = source.indexOf(
+    'const registration = attachmentRegistration ?? (await acquireRegistration());',
+  );
+  const rollbackStop = source.search(
+    /rollback\.onRollback\(\(\) => \{\s*stopMetadataLossWatch\(\);/,
+  );
   // The close path: the watch is down before the release, which is the only step that removes the
   // record on that exit, can run.
   const closeStart = source.indexOf('const closeSteps = async');
@@ -267,8 +329,9 @@ test('both exits tear the watch down before they touch daemon.json', () => {
   const closeRelease = source.indexOf('finishDaemonRegistration({', closeStop);
 
   expect(stops).toHaveLength(2);
-  expect(rollbackRemoval).toBeGreaterThan(0);
-  expect(stops[0]).toBeGreaterThan(rollbackRemoval);
+  expect(attachmentRegistration).toBeGreaterThan(0);
+  expect(ordinaryRegistration).toBeGreaterThan(attachmentRegistration);
+  expect(rollbackStop).toBeGreaterThan(ordinaryRegistration);
   expect(closeStop).toBeGreaterThan(0);
   expect(closeRelease).toBeGreaterThan(closeStop);
 });
@@ -288,6 +351,15 @@ test('a plugin whose cleanup failed at shutdown is recorded in daemon.log', asyn
       shutdown: { status: 'ok' },
       dispose: { status: 'ok' },
     },
+    {
+      backend: 'maestro',
+      source: 'store',
+      shutdown: { status: 'ok' },
+      dispose: {
+        status: 'failed',
+        error: { code: 'COMMAND_FAILED', message: 'backend disposal broke' },
+      },
+    },
   ];
   const runtime = await startRuntime(stateDir);
   try {
@@ -295,11 +367,16 @@ test('a plugin whose cleanup failed at shutdown is recorded in daemon.log', asyn
     const events = logEvents(stateDir).filter(
       ({ phase }) => phase === 'provider_plugin_cleanup_failed',
     );
-    expect(events).toHaveLength(1);
+    expect(events).toHaveLength(2);
     expect(events[0]?.data).toMatchObject({
       provider: 'example',
       source: 'store',
       shutdown: { code: 'COMMAND_FAILED' },
+    });
+    expect(events[1]?.data).toMatchObject({
+      backend: 'maestro',
+      source: 'store',
+      dispose: { code: 'COMMAND_FAILED' },
     });
   } finally {
     fs.rmSync(stateDir, { recursive: true, force: true });

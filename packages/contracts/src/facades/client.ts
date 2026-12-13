@@ -117,7 +117,11 @@ export type {
   SessionSaveScriptOptions,
   SessionSaveScriptResult,
 } from '../client-session.ts';
-export type { PermissionTarget, SettingsUpdateOptions } from '../client-settings.ts';
+export type {
+  ModeFreePermissionUpdateOptions,
+  PermissionTarget,
+  SettingsUpdateOptions,
+} from '../client-settings.ts';
 export type {
   AlertCommandOptions,
   AppStateCommandOptions,
@@ -128,11 +132,13 @@ export type {
   FoldCommandOptions,
   DoctorCommandOptions,
   HardwareButtonCommandOptions,
+  LockScreenCommandOptions,
   HomeCommandOptions,
   KeyboardCommandOptions,
   OrientationCommandOptions,
   PrepareCommandOptions,
   ReactNativeCommandOptions,
+  ShakeCommandOptions,
   TelephonyCommandOptions,
   TvRemoteCommandOptions,
   ViewportCommandOptions,
@@ -146,5 +152,4 @@ export type {
   RefTarget,
   SelectorTarget,
 } from '../client-target.ts';
-export { isRecord } from '../json.ts';
 export type { JsonObject, JsonPrimitive, JsonValue } from '../json.ts';
