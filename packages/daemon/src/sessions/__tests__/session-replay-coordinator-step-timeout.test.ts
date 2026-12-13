@@ -7,6 +7,11 @@ import {
 import { createLiveTestHostEnvironment, mkdtempForTestSync } from '@agent-device/test-kit';
 import { makeIosSession } from '../../__tests__/support/session-factories.ts';
 import type { DaemonInvokeFn } from '../../core/daemon-request.ts';
+import { captureSnapshotWithInteractor } from '../../core/snapshot-interactor-capture.ts';
+import {
+  replayScriptScene,
+  SAVE_ANNOTATION,
+} from './replay-target/session-replay-scenario.fixtures.ts';
 import { SessionStore } from '../../core/session-store.ts';
 import { runReplayForTest } from './replay-runtime/replay-command-fixture.ts';
 import {
@@ -112,3 +117,54 @@ test.each([
     vi.useRealTimers();
   }
 });
+
+test.each([true, false])(
+  'expires during target capture backoff, pre-registered: %s',
+  async (registered) => {
+    vi.useFakeTimers();
+    const requestId = `replay-backoff-${registered}`;
+    const registration = registered ? registerRequestAbort(requestId) : undefined;
+    const captured = Promise.withResolvers<void>();
+    const capture = vi
+      .mocked(captureSnapshotWithInteractor)
+      .mockClear()
+      .mockImplementationOnce(async () => {
+        captured.resolve();
+        return { nodes: [], quality: { state: 'sparse', backend: 'tree' } };
+      });
+    try {
+      const scene = replayScriptScene('replay-backoff-', [
+        'context stepTimeout=100',
+        SAVE_ANNOTATION,
+        'click id="save"',
+        'press "Last"',
+      ]);
+      const replay = scene.replay({ requestId });
+      await Promise.race([captured.promise, replay]);
+      expect(capture).toHaveBeenCalledTimes(1);
+      const settled = vi.fn();
+      void replay.then(settled);
+      await vi.advanceTimersByTimeAsync(99);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toHaveBeenCalledWith(
+        expect.objectContaining({
+          ok: false,
+          error: expect.objectContaining({
+            details: expect.objectContaining({
+              step: 1,
+              line: 3,
+              command: 'click',
+              timeoutMs: 100,
+            }),
+          }),
+        }),
+      );
+      expect(scene.invoked).toEqual([]);
+      expect(capture).toHaveBeenCalledTimes(1);
+    } finally {
+      clearRequestAbortRegistration(registration);
+      vi.useRealTimers();
+    }
+  },
+);

@@ -295,11 +295,21 @@ function projectDeadlineResponse(result: DaemonResponse, timeoutMs: number): Dae
 }
 
 /** Keeps a daemon deadline on the request's existing cancellation signal until its work settles. */
-export async function withRequestDeadline(
+export function withRequestDeadline(
   requestId: string,
   timeoutMs: number,
   task: () => Promise<DaemonResponse>,
 ): Promise<DaemonResponse> {
+  return withRequestExecutionDeadline(requestId, timeoutMs, task, projectDeadlineResponse);
+}
+
+/** Rejects work that settles at or beyond the execution cutoff unless the caller projects a response. */
+export async function withRequestExecutionDeadline<T>(
+  requestId: string,
+  timeoutMs: number,
+  task: () => Promise<T>,
+  project?: (result: T, timeoutMs: number) => T,
+): Promise<T> {
   const ownedRegistration = requestAbortControllers().has(requestId)
     ? undefined
     : registerRequestAbort(requestId);
@@ -335,7 +345,7 @@ export async function withRequestDeadline(
     const result = await task();
     enforceExecutionDeadline(controller);
     const cancellation = controller.executionDeadlineCancellation;
-    if (cancellation) return projectDeadlineResponse(result, cancellation.timeoutMs);
+    if (cancellation && project) return project(result, cancellation.timeoutMs);
     controller.signal.throwIfAborted();
     return result;
   } catch (error) {

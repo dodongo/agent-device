@@ -14,5 +14,6 @@ export {
   throwIfRequestCanceled,
   throwIfRequestExecutionDeadlineExceeded,
   withRequestDeadline,
+  withRequestExecutionDeadline,
 } from './internal/request-cancel.ts';
 export { emitRequestProgress, withRequestProgressSink } from './internal/request-progress.ts';

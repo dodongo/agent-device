@@ -129,7 +129,9 @@ export async function runReplayCommand(command: ReplayCommand): Promise<DaemonRe
       appendTraceEvent: command.appendTraceEvent,
       responseLevel: req.meta?.responseLevel,
       invoke,
-      signal: getRequestSignal(req.meta?.requestId),
+      get signal() {
+        return getRequestSignal(req.meta?.requestId);
+      },
       coordinator,
       resolvedSessionScope: command.resolvedSessionScope,
       dependencies: command.dependencies,

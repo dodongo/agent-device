@@ -286,7 +286,7 @@ export async function captureDivergenceObservation(params: {
     if (attempt.observation.state === 'available' || !attempt.retryable) break;
     const remainingMs = deadline - Date.now();
     if (remainingMs <= 0) break;
-    await sleep(Math.min(delayMs, remainingMs));
+    await sleep(Math.min(delayMs, remainingMs), signal);
     if (signal?.aborted) return canceledDivergenceObservation();
     attempt = await captureDivergenceObservationAttempt({
       session,

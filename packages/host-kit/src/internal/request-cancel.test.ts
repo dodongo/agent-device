@@ -19,6 +19,7 @@ import {
   throwIfRequestCanceled,
   throwIfRequestExecutionDeadlineExceeded,
   withRequestDeadline,
+  withRequestExecutionDeadline,
 } from './request-cancel.ts';
 
 test('an early live request remains cancelable after more than 50,000 registrations', () => {
@@ -839,6 +840,26 @@ test('an already-expired result deadline does not relabel an earlier explicit ca
     assert.equal(entered, false);
   } finally {
     clearRequestAbortRegistration(registration);
+    vi.useRealTimers();
+  }
+});
+
+test('execution expires at the wall-clock boundary even when a step returns success before the timer runs', async () => {
+  vi.useFakeTimers();
+  try {
+    await assert.rejects(
+      withRequestExecutionDeadline('step-boundary', 100, async () => {
+        vi.setSystemTime(Date.now() + 100);
+        return { ok: true, data: {} };
+      }),
+      (error: unknown) =>
+        error instanceof AppError &&
+        error.details?.reason === 'daemon_request_timeout' &&
+        error.details.timeoutMs === 100,
+    );
+    assert.equal(getRequestSignal('step-boundary'), undefined);
+    assert.equal(vi.getTimerCount(), 0);
+  } finally {
     vi.useRealTimers();
   }
 });

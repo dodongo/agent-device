@@ -1,9 +1,6 @@
 import type { SessionAction, SessionScope } from '@agent-device/contracts/session';
 import { AppError, isRequestDeadlineDetails } from '@agent-device/kernel/errors';
-import {
-  throwIfRequestExecutionDeadlineExceeded,
-  withRequestDeadline,
-} from '@agent-device/host-kit/request';
+import { withRequestExecutionDeadline } from '@agent-device/host-kit/request';
 import type { DaemonWireRequest } from '@agent-device/contracts/command';
 import type {
   ReplayCoordinator,
@@ -28,7 +25,6 @@ import { withReplayFailureDiagnostics } from './session-replay-runtime-failure.t
 import { invokeReplayAction } from './session-replay-action-runtime.ts';
 import type {
   AdReplayStepFailure,
-  AdReplayStepOutcome,
   AdReplayStepRuntime,
 } from '@agent-device/contracts/ad-replay-execution';
 import { collectReplayActionArtifactPaths } from '@agent-device/replay-port/session-replay-runtime-artifacts';
@@ -338,14 +334,8 @@ export function createAdReplayStepRuntime(params: {
       if (timeoutMs === undefined) return run();
       const requestId = req.meta?.requestId;
       if (!requestId) throw new AppError('INVALID_ARGS', 'stepTimeout requires a tracked request.');
-      let outcome: AdReplayStepOutcome;
       try {
-        await withRequestDeadline(requestId, timeoutMs, async () => {
-          outcome = await run();
-          throwIfRequestExecutionDeadlineExceeded(requestId);
-          return { ok: true, data: {} };
-        });
-        return outcome!;
+        return await withRequestExecutionDeadline(requestId, timeoutMs, run);
       } catch (error) {
         if (!(error instanceof AppError) || !isRequestDeadlineDetails(error.details)) throw error;
         const step = index + 1;
