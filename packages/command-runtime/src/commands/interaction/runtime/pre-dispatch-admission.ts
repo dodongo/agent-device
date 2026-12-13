@@ -64,7 +64,9 @@ export async function admitResolvedTarget(
   if (!node?.rect) return resolved;
   if (params.expectedResolvedTarget || params.preresolvedTarget) return resolved;
   const budget = requestBudget(runtime, options);
-  const screening = await budget.read(() => screenMotion(runtime, options, resolved));
+  const screening = await budget.read(() =>
+    screenMotion(runtime, options, resolved, options.allowNonHittableCoordinateFallback !== true),
+  );
   const admitted =
     screening.kind === 'pass'
       ? resolved

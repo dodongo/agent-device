@@ -6,7 +6,8 @@ import { captureAndStoreSnapshot } from '../../../../__tests__/support/command-s
 import { fakeCreateCommandSurface } from '../../../../__tests__/support/command-surface-fake.ts';
 import { makeSessionStore } from '../../../../__tests__/support/store-factory.ts';
 import { getRuntimeBindings } from '../../../__tests__/interaction-get-runtime-fixture.ts';
-import { contextFromFlags, makeAndroidSession } from './interaction-touch-fixtures.ts';
+import { contextFromFlags, makeAndroidSession, makeSession } from './interaction-touch-fixtures.ts';
+import { markSessionSnapshotOutdated } from '../../../../core/ref-frame.ts';
 import { createInteractionRuntimeForRoute } from '../interaction-runtime.ts';
 
 test('interaction runtime accepts only explicit request capabilities', () => {
@@ -63,4 +64,72 @@ test('only the current request’s fresh stored Android traversal can seed motio
   snapshot = { ...fresh, freshTraversal: undefined };
   await captureAndStoreSnapshot(config, { session: sessionName });
   expect(readTraversalTime(snapshot)).toBeUndefined();
+});
+
+test.each([
+  'bridge',
+  'runner',
+  'outdated',
+  'generation',
+  'truncated',
+  'no lineage',
+  'presented',
+  'unhealthy',
+  'device',
+  'replaced',
+  'other tree',
+] as const)('simulator motion evidence: %s', async (scenario) => {
+  const sessionName = 'simulator-motion';
+  const sessionStore = makeSessionStore();
+  const session = makeSession(sessionName);
+  if (scenario === 'device') session.device = { ...session.device, kind: 'device' };
+  const previous: SnapshotState = {
+    nodes: [],
+    createdAt: 100,
+    backend: 'xctest',
+    producer:
+      scenario === 'runner' || scenario === 'unhealthy' ? 'apple-runner' : 'simulator-ax-bridge',
+    motionComparisonKey: scenario === 'no lineage' ? undefined : 'a',
+    presentedSurface: 'absent',
+    snapshotQuality: { backend: 'tree', state: 'healthy' },
+  };
+  session.snapshot = previous;
+  const ref = sessionStore.publish(sessionName, session);
+  if (scenario === 'outdated') markSessionSnapshotOutdated(sessionStore.requireCurrent(ref));
+  const current: SnapshotState = {
+    ...previous,
+    nodes: [],
+    createdAt: 170,
+    truncated: scenario === 'truncated',
+  };
+  if (scenario === 'generation') current.motionComparisonKey = 'b';
+  if (scenario === 'presented') current.presentedSurface = 'presented';
+  if (scenario === 'unhealthy')
+    current.snapshotQuality = { backend: 'queries', state: 'recovered' };
+  const createCommandSurface = vi.fn(fakeCreateCommandSurface);
+  await createInteractionRuntimeForRoute({
+    createCommandSurface,
+    req: {
+      token: 't',
+      session: sessionName,
+      command: 'press',
+      positionals: ['Continue'],
+      flags: {},
+    },
+    sessionName,
+    sessionStore,
+    contextFromFlags,
+    captureSnapshotForSession: async () => current,
+    consumedCapture: {},
+    ...getRuntimeBindings(),
+  });
+  const config = createCommandSurface.mock.calls[0]![0];
+  const pair = config.backend.simulatorMotionPair!;
+  expect(pair(previous)).toBeUndefined();
+  await captureAndStoreSnapshot(config, { session: sessionName });
+  if (scenario === 'replaced') sessionStore.requireCurrent(ref).snapshot = { ...current };
+  const result = pair(scenario === 'other tree' ? { nodes: [] } : current);
+  if (scenario === 'bridge' || scenario === 'runner')
+    expect(result).toEqual({ previous: previous.nodes, previousAt: 100, currentAt: 170 });
+  else expect(result).toBeUndefined();
 });

@@ -60,11 +60,31 @@ function iosSnapshotQuietComparisonKey(
 
 export function iosSnapshotComparisonFacts(
   identity: IosSnapshotComparisonIdentity | undefined,
-): Pick<SnapshotState, 'comparisonKey' | 'quietComparisonKey' | 'orderedAcquisition'> {
+): Pick<
+  SnapshotState,
+  'comparisonKey' | 'quietComparisonKey' | 'motionComparisonKey' | 'orderedAcquisition'
+> {
   if (!identity) return {};
   const quietComparisonKey = iosSnapshotQuietComparisonKey(identity);
+  const { producer, lineage, presentationKey: view } = identity;
+  const comparable =
+    lineage.targetId &&
+    lineage.generation &&
+    identity.intent === 'full' &&
+    view.projection === 'regular' &&
+    view.scope === null &&
+    view.depth === null &&
+    !view.customActions &&
+    identity.residue.every(
+      (fact) =>
+        fact.kind === 'fallback-source' ||
+        (fact.kind === 'unavailable-fact' && fact.fact === 'interactive-query'),
+    );
   return {
     comparisonKey: iosSnapshotComparisonIdentityKey(identity),
+    ...(comparable
+      ? { motionComparisonKey: JSON.stringify([producer, lineage.targetId, lineage.generation]) }
+      : {}),
     ...(quietComparisonKey === undefined ? {} : { quietComparisonKey }),
     ...(snapshotProducerFacts(identity.producer)?.orderedAcquisition
       ? { orderedAcquisition: true }

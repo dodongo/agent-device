@@ -1,7 +1,11 @@
 import { buildCoordinateTapTextInputEvidence } from './coordinate-tap-text-input-evidence.ts';
 import type { DaemonResponse } from '@agent-device/kernel/contracts';
 import { bindInteractionSession } from './interaction-session.ts';
-import { isHandheldAppleDevice, publicPlatformString } from '@agent-device/kernel/device';
+import {
+  isHandheldAppleDevice,
+  isHandheldAppleSimulator,
+  publicPlatformString,
+} from '@agent-device/kernel/device';
 import { AppError as KernelAppError } from '@agent-device/kernel/errors';
 import type {
   AgentDeviceBackend,
@@ -57,6 +61,7 @@ export async function createInteractionRuntimeForRoute(
   const ref = bindInteractionSession(params).sessionRef;
   if (!ref) throw new KernelAppError('SESSION_NOT_FOUND', NO_ACTIVE_SESSION_MESSAGE);
   const session = params.sessionStore.requireCurrent(ref);
+  const previous = session.snapshot;
   return await createInteractionAgentDevice({
     createCommandSurface: params.createCommandSurface,
     requestId: params.req.meta?.requestId,
@@ -87,6 +92,41 @@ export async function createInteractionRuntimeForRoute(
         setSessionSnapshot(current!, record.snapshot);
       },
     }),
+    simulatorMotionPair: (observation) => {
+      const current = params.consumedCapture?.state;
+      if (
+        !previous ||
+        !current ||
+        !isHandheldAppleSimulator(session.device) ||
+        current.nodes !== observation.nodes ||
+        current !== params.sessionStore.requireCurrent(ref).snapshot ||
+        current.nodes === previous.nodes ||
+        current.producer !== previous.producer ||
+        current.presentedSurface !== previous.presentedSurface ||
+        !current.motionComparisonKey ||
+        current.motionComparisonKey !== previous.motionComparisonKey ||
+        [previous, current].some(
+          (snapshot) =>
+            isOutdatedObservation(snapshot) ||
+            snapshot.systemSurface ||
+            snapshot.postGestureOutcome ||
+            snapshot.truncated ||
+            snapshot.targetActivation ||
+            (snapshot.producer !== 'simulator-ax-bridge' &&
+              !(
+                snapshot.producer === 'apple-runner' &&
+                snapshot.snapshotQuality?.state === 'healthy' &&
+                snapshot.snapshotQuality.backend === 'tree'
+              )),
+        )
+      )
+        return undefined;
+      return {
+        previous: previous.nodes,
+        previousAt: previous.createdAt,
+        currentAt: current.createdAt,
+      };
+    },
     currentAndroidTraversalTime: (observation) => {
       const snapshot = params.consumedCapture?.state;
       if (
@@ -248,6 +288,7 @@ function createInteractionBackend(params: InteractionRuntimeInput): AgentDeviceB
         boundCapture: params.boundCapture,
       }),
     }),
+    simulatorMotionPair: params.simulatorMotionPair,
     currentAndroidTraversalTime: params.currentAndroidTraversalTime,
     ...gestureBackendMembers(params, gestureContext),
     ...(params.confirmOffscreenTargetVisible

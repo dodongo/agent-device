@@ -469,6 +469,10 @@ export type AgentDeviceBackend = {
   ): Promise<TouchReceiverVerdict>;
   /** Acquisition time of this request's current, fresh Android hierarchy, when it measured the point. */
   currentAndroidTraversalTime?(observation: SurfaceScopedNodes): number | undefined;
+  /** Consecutive comparable simulator observations ending at this request's live selector capture. */
+  simulatorMotionPair?(
+    observation: SurfaceScopedNodes,
+  ): { previous: readonly SnapshotNode[]; previousAt: number; currentAt: number } | undefined;
   tap?(
     context: BackendCommandContext,
     point: Point,

@@ -52,6 +52,8 @@ function createAdmissionDevice(params: {
   baselineTree?: SnapshotState;
   captureMs?: number;
   traversalAgeMs?: number;
+  simulatorPair?: AgentDeviceBackend['simulatorMotionPair'];
+  receiver?: AgentDeviceBackend['probeTouchReceiver'];
   /** Runs inside each scenario-clock sleep; a returned promise holds the sleep open. */
   onSleep?: () => void | Promise<void>;
   /** Runs inside each capture with the signal it received; a returned promise holds it open. */
@@ -71,6 +73,8 @@ function createAdmissionDevice(params: {
   };
   const backend: AgentDeviceBackend = {
     platform: params.platform,
+    simulatorMotionPair: params.simulatorPair,
+    probeTouchReceiver: params.receiver,
     currentAndroidTraversalTime: () =>
       params.traversalAgeMs === undefined ? undefined : nowMs - params.traversalAgeMs,
     captureSnapshot: async (context) => {
@@ -160,6 +164,68 @@ for (const history of [
     }
   });
 }
+
+test.each([true, false])(
+  'a simulator press proves rest from two captures and checks the live receiver (covered: %s)',
+  async (covered) => {
+    const harness = createAdmissionDevice({
+      platform: 'ios',
+      trees: [slideTree(11)],
+      baselineAgeMs: 100,
+      captureMs: 50,
+      simulatorPair: () => ({ previous: slideTree(10).nodes, previousAt: 0, currentAt: 50 }),
+      receiver: async () => (covered ? { kind: 'unknown' } : { kind: 'target' }),
+    });
+    const press = harness.device.interactions.press(selector('label="Slide target"'), {
+      session: 'default',
+    });
+    if (covered) {
+      await assert.rejects(press, (error: unknown) => {
+        const { details } = error as { details: Record<string, unknown> };
+        assert.equal(details.reason, INTERACTION_ERROR_REASONS.targetReceiverUnconfirmed.reason);
+        assert.equal(details.dispatched, 'no');
+        return true;
+      });
+    } else await press;
+    assert.deepEqual(harness.captureStarts, [0]);
+    assert.deepEqual(harness.sleeps, []);
+    assert.deepEqual(harness.taps, covered ? [] : [{ x: 71, y: BUTTON_Y + 25 }]);
+  },
+);
+
+test.each([
+  'moved',
+  'too close',
+  'predates mutation',
+  'ambiguous',
+  'no probe',
+  'old resolution',
+  'wrong identity',
+] as const)(
+  'a simulator pair that cannot prove rest (%s) still waits and re-resolves',
+  async (reason) => {
+    const previous = slideTree(reason === 'moved' ? 240 : 10).nodes;
+    if (reason === 'ambiguous') previous.push({ ...previous[1]!, index: 2 });
+    if (reason === 'wrong identity') previous[1]!.identifier = 'other';
+    const harness = createAdmissionDevice({
+      platform: 'ios',
+      trees: [slideTree(10), slideTree(100)],
+      baselineAgeMs: 100,
+      captureMs: 60,
+      simulatorPair: () => ({
+        previous,
+        previousAt: reason === 'predates mutation' ? -100 : reason === 'too close' ? 11 : -50,
+        currentAt: reason === 'old resolution' ? 10 : 60,
+      }),
+      receiver: reason === 'no probe' ? undefined : async () => ({ kind: 'target' }),
+    });
+    await harness.device.interactions.press(selector('label="Slide target"'), {
+      session: 'default',
+    });
+    assert.deepEqual(harness.captureStarts, reason === 'too close' ? [0, 60, 170] : [0, 400, 510]);
+    assert.deepEqual(harness.taps, [{ x: 160, y: BUTTON_Y + 25 }]);
+  },
+);
 
 test('a fresh Android selector capture starts the quiet interval and the last look supplies the point', async () => {
   const harness = createAdmissionDevice({

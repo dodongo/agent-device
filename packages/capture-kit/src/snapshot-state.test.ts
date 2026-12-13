@@ -94,7 +94,32 @@ test.each([
     undefined,
   );
 
+  expect(state.motionComparisonKey).toBeUndefined();
   expect(state.comparisonKey).toContain('capture-id');
   expect(state.quietComparisonKey).not.toContain('capture-id');
   expect(state.orderedAcquisition).toBe(row.orderedAcquisition);
+});
+
+test('motion matches full and interactive reads only on the same unscoped app generation', () => {
+  const key = (generation: string, interactiveOnly: boolean, scope?: string) =>
+    buildSnapshotState(
+      {
+        backend: 'xctest',
+        producer: 'simulator-ax-bridge',
+        comparisonIdentity: {
+          producer: 'simulator-ax-bridge',
+          intent: 'full',
+          lineage: { targetId: 'app', generation },
+          presentationKey: buildIosSnapshotPresentationKey(
+            createIosSnapshotRequest({ interactiveOnly, scope }),
+          ),
+          residue: interactiveOnly ? [{ kind: 'unavailable-fact', fact: 'interactive-query' }] : [],
+        },
+      },
+      undefined,
+    ).motionComparisonKey;
+  expect(key('a', false)).toBeDefined();
+  expect(key('a', false)).toBe(key('a', true));
+  expect(key('a', false)).not.toBe(key('b', true));
+  expect(key('a', true, '@e2')).toBeUndefined();
 });

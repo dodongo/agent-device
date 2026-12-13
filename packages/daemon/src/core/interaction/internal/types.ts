@@ -137,6 +137,7 @@ export type InteractionRuntimeInput = {
   contextFromFlags: BoundContextFromFlags;
   captureSnapshot: InteractionCaptureOperation;
   runtimeSessions: CommandSessionStore;
+  simulatorMotionPair?: import('@agent-device/contracts/backend').AgentDeviceBackend['simulatorMotionPair'];
   currentAndroidTraversalTime?: import('@agent-device/contracts/backend').AgentDeviceBackend['currentAndroidTraversalTime'];
   expireRefFrame: () => void;
   coordinateTapTextInputEvidence?: (
