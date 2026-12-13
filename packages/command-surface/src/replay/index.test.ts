@@ -412,7 +412,7 @@ describe('replay-only flags on the raw test request (ADR 0012 decision 4)', () =
   test('raw test-request guards enumerate every daemon-visible replay-only CLI flag', () => {
     const replayFlags = replayCommandFamily.cliSchemas.replay?.allowedFlags ?? [];
     const testFlags = new Set(replayCommandFamily.cliSchemas.test?.allowedFlags ?? []);
-    const clientOnlyReplayFlags = new Set(['out']);
+    const clientOnlyReplayFlags = new Set(['out', 'replayEnvStdin']);
     const expectedDaemonFlags = replayFlags
       .filter((flag) => !testFlags.has(flag) && !clientOnlyReplayFlags.has(flag))
       .sort();
