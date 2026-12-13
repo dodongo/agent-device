@@ -313,7 +313,12 @@ async function readSelectionMetadata(
     const { readAgentDeviceClaims, readPackageJson } = await import('./discovery.ts');
     const manifest = readPackageJson(installationDirectory(home, name, selection.installation));
     if (typeof manifest.version === 'string') metadata.version = manifest.version;
-    if (manifest.name === name) metadata.declaredClaims = readAgentDeviceClaims(manifest);
+    if (manifest.name === name) {
+      const replay = readAgentDeviceClaims(manifest).find(
+        (claim) => claim.kind === 'replay-execution',
+      );
+      if (replay) metadata.declaredClaims = [replay];
+    }
   } catch {}
   return metadata;
 }
