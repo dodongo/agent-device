@@ -67,7 +67,7 @@ export type PersistentSnapshotHelperProviderOptions = {
   sessionSnapshotMetadata?: (sessionIndex: number, snapshotCount: number) => Record<string, string>;
   sessionInput?: (input: { kind: string; text?: string }) => void;
   sessionCommands?: string[];
-  sessionCommand?: (command: string) => Record<string, string> | undefined;
+  sessionCommand?: (command: string) => Record<string, string> | 'no-response' | undefined;
   stalledSessionCleanup?: boolean;
   oneShotAttempts?: (readonly string[])[];
   oneShotXml?: string;
@@ -107,6 +107,7 @@ export function createPersistentSnapshotHelperProvider(
             return;
           }
           const response = options.sessionCommand?.(command);
+          if (response === 'no-response') return;
           if (response) {
             socket.end(sessionResponse({ requestId, body: '', metadata: response }));
             return;

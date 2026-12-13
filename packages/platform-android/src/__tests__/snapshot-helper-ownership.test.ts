@@ -71,7 +71,10 @@ test('a command capture leaves another owner helper running after cancellation',
     spawnArgs,
     processes,
     sessionCommand(command) {
-      if (cancelCapture && command.startsWith('snapshot')) controller.abort(cancellation);
+      if (cancelCapture && command.startsWith('snapshot')) {
+        controller.abort(cancellation);
+        return 'no-response';
+      }
       return undefined;
     },
   });
