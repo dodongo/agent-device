@@ -162,14 +162,9 @@ export async function runAdReplay(
     // `scope`'s expanded-builtins set, so this is computed right after it.
     const scrubVars = collectReplayScrubbableVarValues(scope);
     const sampleStart = runtime.diagnosticsMarker();
-    const stepOutcome = await verifyAndDispatchStep(
-      runtime,
-      scrubVars,
-      action,
-      resolvedAction,
-      index,
-      artifactPaths,
-    );
+    const run = () =>
+      verifyAndDispatchStep(runtime, scrubVars, action, resolvedAction, index, artifactPaths);
+    const stepOutcome = await (runtime.withStepDeadline?.(index, run) ?? run());
     snapshotDiagnosticSamples.push(...runtime.diagnosticsSince(sampleStart));
     if (stepOutcome.status === 'ok') {
       artifactPaths = stepOutcome.artifactPaths;

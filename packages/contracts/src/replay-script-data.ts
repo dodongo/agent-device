@@ -4,6 +4,7 @@ export type ReplayScriptMetadata = {
   platform?: Exclude<PlatformSelector, 'web'>;
   target?: DeviceTarget;
   timeoutMs?: number;
+  stepTimeoutMs?: number;
   retries?: number;
   env?: Record<string, string>;
 };

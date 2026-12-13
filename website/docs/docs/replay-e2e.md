@@ -4,6 +4,12 @@ title: Replay and E2E testing
 
 Record a session as an `.ad` script, then run it again with `replay` or run a folder of scripts as an E2E suite with `test`.
 
+Start a native `.ad` file with `context stepTimeout=2000` to give each action a fresh two-second
+budget, including recorded-target verification. The first expired step cancels the request and
+stops replay before the next action. The error identifies the step, command and source line.
+The value is a positive integer in milliseconds. The overall deadline still applies. Check the
+device before retrying because a dispatched action can finish while cancellation takes effect.
+
 `replay` has a 60-second wall-clock budget within a 90-second client timeout. Use
 `replay workflow.ad --timeout 300000` for a five-minute operation budget and a five-minute,
 30-second client timeout. At the budget, the running step receives the same cancellation as a

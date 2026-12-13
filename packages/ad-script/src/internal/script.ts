@@ -172,6 +172,16 @@ export function readReplayScriptMetadata(script: string): ReplayScriptMetadata {
         assignReplayMetadataValue(metadata, 'target', target);
       }
     }
+    for (const match of trimmed.matchAll(/(?:^|\s)stepTimeout=([^\s]*)/g)) {
+      const value = match[1] ?? '';
+      if (!/^[1-9]\d*$/.test(value) || Number(value) > 2_147_483_647) {
+        throw new AppError(
+          'INVALID_ARGS',
+          `Invalid stepTimeout on line ${index + 1}: expected positive milliseconds.`,
+        );
+      }
+      assignReplayMetadataValue(metadata, 'stepTimeoutMs', Number(value));
+    }
     const timeoutMatch = trimmed.match(/(?:^|\s)timeout=(\d+)/);
     if (timeoutMatch) {
       const timeoutMs = Number(timeoutMatch[1]);

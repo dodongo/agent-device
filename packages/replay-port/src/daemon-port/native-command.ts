@@ -115,6 +115,7 @@ export async function runReplayCommand(command: ReplayCommand): Promise<DaemonRe
     });
     if (!sessionPreparation.ok) return sessionPreparation.response;
     const stepContext: ReplayStepContext = {
+      stepTimeoutMs: planPreparation.value.stepTimeoutMs,
       replayReq,
       sessionName,
       sessionStore,

@@ -72,6 +72,7 @@ export async function routeReplayBackend(params: {
 }
 
 export type PreparedReplayPlan = {
+  stepTimeoutMs?: number;
   replayReq: ReplayDispatchRequest;
   actions: SessionAction[];
   actionLines: number[];
@@ -136,6 +137,7 @@ export function prepareReplayPlan(params: {
   return {
     ok: true,
     value: {
+      stepTimeoutMs: metadata.stepTimeoutMs,
       replayReq,
       actions,
       actionLines,

@@ -308,6 +308,10 @@ export type AdReplayStepRuntime = Readonly<{
   }): Promise<AdReplayStepFailure>;
   /** Arms the save-script transaction for this step; a no-op absent `--save-script`. Repair authority. */
   armStep(): void;
+  withStepDeadline?(
+    index: number,
+    run: () => Promise<AdReplayStepOutcome>,
+  ): Promise<AdReplayStepOutcome>;
   /** Whether the request's session currently carries an armed repair boundary. Repair authority. */
   isRepairArmed(): boolean;
   /** The recorded selector's display value for progress reporting, computed by the selectors package. */
