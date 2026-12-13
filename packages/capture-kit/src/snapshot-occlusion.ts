@@ -583,21 +583,67 @@ function isFullViewportChromeContainer(
   const rect = positiveRect(node.rect);
   if (!rect) return false;
 
-  const byIndex = neighbourhood.byIndex;
+  const root = snapshotViewportAncestor(node, neighbourhood.byIndex);
+  const viewportRect = positiveRect(root?.rect);
+  return Boolean(
+    root &&
+    viewportRect &&
+    (isViewportFootprint(rect, viewportRect) ||
+      isViewportAboveBottomBar(node, rect, viewportRect, neighbourhood) ||
+      isViewportFloatingTabBarHost(node, rect, root, viewportRect, neighbourhood.byIndex)),
+  );
+}
+
+function snapshotViewportAncestor(
+  node: RawSnapshotNode,
+  byIndex: Map<number, RawSnapshotNode>,
+): RawSnapshotNode | undefined {
   let current = typeof node.parentIndex === 'number' ? byIndex.get(node.parentIndex) : undefined;
   const visited = new Set<number>();
   while (current && !visited.has(current.index)) {
-    if (isViewportRootNode(current)) {
-      const viewportRect = positiveRect(current.rect);
-      return Boolean(
-        viewportRect &&
-        (isViewportFootprint(rect, viewportRect) ||
-          isViewportAboveBottomBar(node, rect, viewportRect, neighbourhood)),
-      );
-    }
+    if (isViewportRootNode(current)) return current;
     visited.add(current.index);
     current =
       typeof current.parentIndex === 'number' ? byIndex.get(current.parentIndex) : undefined;
+  }
+  return undefined;
+}
+
+function isViewportFloatingTabBarHost(
+  node: RawSnapshotNode,
+  rect: Rect,
+  root: RawSnapshotNode,
+  viewport: Rect,
+  byIndex: Map<number, RawSnapshotNode>,
+): boolean {
+  if (node.role !== FLOATING_BAR_CONTAINER_ROLE || node.type !== 'Toolbar') return false;
+  const bottomQuarter = viewport.y + viewport.height * 0.75;
+  if (rect.y < viewport.y || rect.height <= viewport.height * 0.75) return false;
+  if (
+    !areRectsApproximatelyEqual(rect, {
+      ...viewport,
+      y: rect.y,
+      height: viewport.y + viewport.height - rect.y,
+    })
+  ) {
+    return false;
+  }
+
+  let afterHost = false;
+  for (const sibling of byIndex.values()) {
+    if (sibling === node) {
+      afterHost = true;
+      continue;
+    }
+    if (!afterHost || sibling.type !== 'TabBar') continue;
+    const bar = positiveRect(sibling.rect);
+    if (
+      bar &&
+      bar.y >= bottomQuarter &&
+      rectContains(rect, bar) &&
+      snapshotViewportAncestor(sibling, byIndex) === root
+    )
+      return true;
   }
   return false;
 }
