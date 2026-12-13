@@ -81,6 +81,7 @@ function createFakeRuntime(params: { isRepairArmed?: () => boolean } = {}): {
     handleActionFailure: async () => {
       throw new Error('handleActionFailure: not used by this fixture (no failing step)');
     },
+    withStepDeadline: (_, run) => run(),
     armStep: () => {
       armCount += 1;
     },
@@ -212,6 +213,7 @@ test("a post-dispatch target-binding mismatch reports the pre-step artifact snap
       message: 'mismatch',
       artifactPaths: [...artifactPaths],
     }),
+    withStepDeadline: (_, run) => run(),
     armStep: () => {},
     isRepairArmed: () => false,
     describeStepValue: () => undefined,
@@ -228,4 +230,14 @@ test("a post-dispatch target-binding mismatch reports the pre-step artifact snap
   // The divergence reports the snapshot taken BEFORE the wait's dispatch —
   // `open`'s own artifact, nothing the failed dispatch itself produced.
   assert.deepEqual(receivedArtifactPaths, ['open-snapshot.png']);
+});
+
+test('a runtime missing deadline support cannot dispatch an unbounded step', async () => {
+  const { runtime, dispatched } = createFakeRuntime();
+  Reflect.deleteProperty(runtime, 'withStepDeadline');
+  await assert.rejects(
+    runAdReplay(runRequest([action('home')], { keepSession: false }), runtime),
+    /withStepDeadline/,
+  );
+  assert.deepEqual(dispatched, []);
 });

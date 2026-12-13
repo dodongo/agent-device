@@ -308,7 +308,7 @@ export type AdReplayStepRuntime = Readonly<{
   }): Promise<AdReplayStepFailure>;
   /** Arms the save-script transaction for this step; a no-op absent `--save-script`. Repair authority. */
   armStep(): void;
-  withStepDeadline?(
+  withStepDeadline(
     index: number,
     run: () => Promise<AdReplayStepOutcome>,
   ): Promise<AdReplayStepOutcome>;
