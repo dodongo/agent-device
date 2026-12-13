@@ -583,3 +583,47 @@ test('a release failure after publication preserves the selected installation', 
     spy.mockRestore();
   }
 });
+
+test('bundled native replay yields to store selections without mutating the user config', async () => {
+  const { home, env } = pluginHome();
+  const name = '@agent-device/replay';
+  const claims = { apiVersion: 3, replayExecution: true };
+  const directory = path.join(home, 'bundled');
+  fs.mkdirSync(directory);
+  fs.writeFileSync(
+    path.join(directory, 'package.json'),
+    JSON.stringify({
+      name,
+      version: '0.22.0+test',
+      'agent-device': claims,
+      exports: { './agent-device': { import: './plugin.mjs' } },
+    }),
+  );
+  fs.writeFileSync(path.join(directory, 'plugin.mjs'), 'export default () => "bundled";');
+  const join = path.join;
+  const paths = vi
+    .spyOn(path, 'join')
+    .mockImplementation((...parts) =>
+      parts[0] === import.meta.dirname && parts[1] === 'replay' ? directory : join(...parts),
+    );
+  try {
+    const candidates = await storePluginCandidates(env);
+    assert.equal(candidates.length, 1);
+    assert.equal(candidates[0]?.package, name);
+    assert.equal(await candidates[0]?.load(), 'bundled');
+    assert.deepEqual(readPluginConfig(env), {});
+    const guard = createPluginSelectionGuard(candidates, env);
+    guard(name);
+    selectPlugin(home, name, 'export default () => "selected";', { claims });
+    assert.throws(() => guard(name), /older plugin set/);
+    const selected = await storePluginCandidates(env);
+    assert.equal(selected.length, 1);
+    assert.equal(await selected[0]?.load(), 'selected');
+    selectPlugin(home, name, 'throw new Error("broken");', { claims });
+    const broken = await storePluginCandidates(env);
+    assert.equal(broken.length, 1);
+    await assert.rejects(async () => broken[0]?.load(), /broken/);
+  } finally {
+    paths.mockRestore();
+  }
+});

@@ -277,6 +277,27 @@ async function readPluginSnapshot(env: NodeJS.ProcessEnv): Promise<{
       }
     }),
   );
+  const replay = '@agent-device/replay';
+  const directory = path.join(import.meta.dirname, 'replay');
+  const selected = candidates.some(
+    (candidate) =>
+      candidate.package === replay ||
+      candidate.declaredClaims?.some((claim) => claim.kind === 'replay-execution'),
+  );
+  if (!selected && fs.existsSync(directory)) {
+    try {
+      const bundled = await describeInstallation(replay, directory, { installation: 'bundled' });
+      candidates.push({
+        source: 'store',
+        package: replay,
+        version: bundled.version,
+        declaredClaims: bundled.declaredClaims,
+        load: () => loadInstallation(bundled),
+      });
+    } catch (error) {
+      candidates.push({ source: 'store', package: replay, load: () => Promise.reject(error) });
+    }
+  }
   return { candidates, selections: Object.fromEntries(ordered) };
 }
 
