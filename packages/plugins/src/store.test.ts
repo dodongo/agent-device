@@ -614,6 +614,17 @@ test('bundled native replay yields to store selections without mutating the user
     assert.deepEqual(readPluginConfig(env), {});
     const guard = createPluginSelectionGuard(candidates, env);
     guard(name);
+    const customHome = pluginHome();
+    selectPlugin(customHome.home, '@example/custom', '', {
+      claims,
+      exports: { './agent-device': { import: './missing.mjs' } },
+    });
+    const missing = await storePluginCandidates(customHome.env);
+    assert.deepEqual(
+      missing.map((candidate) => candidate.package),
+      ['@example/custom'],
+    );
+    await assert.rejects(async () => missing[0]?.load());
     selectPlugin(home, name, 'export default () => "selected";', { claims });
     assert.throws(() => guard(name), /older plugin set/);
     const selected = await storePluginCandidates(env);

@@ -271,7 +271,7 @@ async function readPluginSnapshot(env: NodeJS.ProcessEnv): Promise<{
           source: 'store',
           package: name,
           selectionStamp: selectionStamp(selection),
-          ...(await readSelectionVersion(home, name, selection)),
+          ...(await readSelectionMetadata(home, name, selection)),
           load: () => Promise.reject(error),
         };
       }
@@ -302,21 +302,20 @@ async function readPluginSnapshot(env: NodeJS.ProcessEnv): Promise<{
 }
 
 // Only a selection that passed validation names a directory this process may read.
-async function readSelectionVersion(
+async function readSelectionMetadata(
   home: string,
   name: string,
   selection: PluginSelection,
-): Promise<{ version?: string }> {
+): Promise<Pick<PluginCandidate, 'version' | 'declaredClaims'>> {
+  const metadata: { version?: string; declaredClaims?: readonly PluggedClaim[] } = {};
   try {
     validatePluginSelection(name, selection);
-    const { readPackageJson } = await import('./discovery.ts');
-    const version = readPackageJson(
-      installationDirectory(home, name, selection.installation),
-    ).version;
-    return typeof version === 'string' ? { version } : {};
-  } catch {
-    return {};
-  }
+    const { readAgentDeviceClaims, readPackageJson } = await import('./discovery.ts');
+    const manifest = readPackageJson(installationDirectory(home, name, selection.installation));
+    if (typeof manifest.version === 'string') metadata.version = manifest.version;
+    if (manifest.name === name) metadata.declaredClaims = readAgentDeviceClaims(manifest);
+  } catch {}
+  return metadata;
 }
 
 export async function listPlugins(env: NodeJS.ProcessEnv, builtinProviders: readonly string[]) {
