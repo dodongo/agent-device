@@ -64,7 +64,12 @@ export async function readReplayEnvFromStdin(cliEntries: readonly string[]): Pro
         'replay --env-stdin requires native variable names outside the reserved AD_* namespace.',
       );
     }
-    if (typeof value !== 'string' || value === '' || /[\u0000\uD800-\uDFFF]/u.test(value)) {
+    if (
+      typeof value !== 'string' ||
+      value === '' ||
+      value.includes('\0') ||
+      /[\uD800-\uDFFF]/u.test(value)
+    ) {
       throw new AppError(
         'INVALID_ARGS',
         'replay --env-stdin values must be nonempty strings without NUL or lone surrogates.',

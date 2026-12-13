@@ -140,13 +140,13 @@ test.each([
   ['scalar', '"synthetic-secret"', 'JSON object'],
   ['non-string value', '{"TOKEN":["synthetic-secret"]}', 'nonempty strings'],
   ['empty value', '{"TOKEN":""}', 'nonempty strings'],
-  ['NUL', '{"TOKEN":"synthetic-secret\\u0000"}', 'nonempty strings'],
-  ['lone surrogate', '{"TOKEN":"synthetic-secret\\ud800"}', 'nonempty strings'],
+  ['NUL', String.raw`{"TOKEN":"synthetic-secret\u0000"}`, 'nonempty strings'],
+  ['lone surrogate', String.raw`{"TOKEN":"synthetic-secret\ud800"}`, 'nonempty strings'],
   ['invalid key', '{"synthetic-secret":"synthetic-secret"}', 'variable names'],
   ['assignment in key', '{"TOKEN=synthetic-secret":"synthetic-secret"}', 'variable names'],
   ['prototype key', '{"__proto__":"synthetic-secret"}', 'variable names'],
   ['reserved key', '{"AD_PRIVATE":"synthetic-secret"}', 'variable names'],
-  ['NUL in key', '{"TOKEN\\u0000":"synthetic-secret"}', 'variable names'],
+  ['NUL in key', String.raw`{"TOKEN\u0000":"synthetic-secret"}`, 'variable names'],
 ] as const)('replay --env-stdin rejects %s without echoing input', async (name, value, message) => {
   const stdin = pipeStdin([Buffer.from(value)], name === 'terminal');
   const result = await runCliCapture(['replay', 'flow.ad', '--env-stdin', '--json'], {
