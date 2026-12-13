@@ -368,7 +368,10 @@ function redactScopeData(
 ): Record<string, unknown> {
   const values = sortedScopeSensitiveValues(scope);
   try {
-    const redacted = redactDiagnosticData(input);
+    const redacted = redactDiagnosticData(
+      input,
+      values.length ? (value) => redactSensitiveString(value, values) : undefined,
+    );
     return replaceSensitiveValues(
       scope.operatorLog ? redacted : fingerprintLeaseIds(redacted),
       values,

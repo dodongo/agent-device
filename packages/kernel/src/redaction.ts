@@ -11,11 +11,12 @@ const REDACTED_STDERR_MAX_LENGTH = 8192;
 const REDACTED_HINT_MAX_LENGTH = 8192;
 const TRUNCATION_SUFFIX = '...<truncated>';
 
-export function redactDiagnosticData<T>(input: T): T {
+export function redactDiagnosticData<T>(input: T, redactLiterals?: (value: string) => string): T {
   return redactValue(input, {
     ancestors: new WeakSet(),
     clones: new WeakMap(),
     circularMarks: 0,
+    redactLiterals,
   }) as T;
 }
 
@@ -42,11 +43,14 @@ type RedactionTraversal = {
   ancestors: WeakSet<object>;
   clones: WeakMap<object, unknown>;
   circularMarks: number;
+  redactLiterals?: (value: string) => string;
 };
 
 function redactValue(value: unknown, traversal: RedactionTraversal, keyHint?: string): unknown {
   if (value === null || value === undefined) return value;
-  if (typeof value === 'string') return redactString(value, keyHint);
+  if (typeof value === 'string') {
+    return redactString(traversal.redactLiterals?.(value) ?? value, keyHint);
+  }
   if (typeof value !== 'object') return value;
 
   if (traversal.clones.has(value)) return traversal.clones.get(value);

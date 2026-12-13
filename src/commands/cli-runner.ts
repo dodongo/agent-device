@@ -39,7 +39,16 @@ export async function runCliCommandWithOutput(options: CliRunOptions): Promise<{
     registerDiagnosticSensitiveValue(text);
     input.text = text;
   }
-  const result = (await runCommand(options.client, options.command, input)) as CommandRequestResult;
+  let requestInput = input;
+  if (options.command === 'replay' && options.flags.replayEnvStdin) {
+    const { readReplayEnvFromStdin } = await import('./replay-env-stdin.ts');
+    requestInput = { ...input, env: await readReplayEnvFromStdin(options.flags.replayEnv ?? []) };
+  }
+  const result = (await runCommand(
+    options.client,
+    options.command,
+    requestInput,
+  )) as CommandRequestResult;
   return {
     result,
     cliOutput: await formatCliOutput({

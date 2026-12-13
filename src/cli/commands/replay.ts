@@ -1,7 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { AppError } from '@agent-device/kernel/errors';
-import { parseReplayScriptDetailed, readReplayScriptMetadata } from '@agent-device/ad-script';
+import {
+  isMaestroYamlPath,
+  parseReplayScriptDetailed,
+  readReplayScriptMetadata,
+} from '@agent-device/ad-script';
 import { resolveUserPath } from '@agent-device/host-kit/path-resolution';
 import { writeCommandOutput } from './shared.ts';
 import type { ClientCommandHandler } from './router-types.ts';
@@ -18,12 +22,20 @@ export const replayCommand: ClientCommandHandler = async (params) => {
   return await handleReplayExportCommand(params);
 };
 
-function handleReplayRunCommand({ positionals, flags }: ReplayCommandParams): false {
+function handleReplayRunCommand({ positionals, flags, host }: ReplayCommandParams): false {
   if (positionals.length > 1) {
     throw new AppError('INVALID_ARGS', 'replay accepts exactly one input path: replay <path>');
   }
   if (flags.out !== undefined) {
     throw new AppError('INVALID_ARGS', 'replay --out is only supported with replay export.');
+  }
+  const inputPath = positionals[0];
+  if (
+    flags.replayEnvStdin &&
+    (flags.replayMaestro ||
+      (inputPath && isMaestroYamlPath(resolveUserPath(inputPath, { cwd: host.cwd }))))
+  ) {
+    throw new AppError('INVALID_ARGS', '--env-stdin is supported only for native replay.');
   }
   return false;
 }
@@ -93,6 +105,9 @@ function validateReplayExportOptions(
   }
   if (flags.replayMaestro) {
     throw new AppError('INVALID_ARGS', 'replay export reads .ad files; omit --maestro.');
+  }
+  if (flags.replayEnvStdin) {
+    throw new AppError('INVALID_ARGS', 'replay export does not support --env-stdin.');
   }
   if (flags.replayEnv?.length) {
     throw new AppError('INVALID_ARGS', 'replay export does not evaluate --env substitutions.');

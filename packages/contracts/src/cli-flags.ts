@@ -34,6 +34,7 @@ export type CliFlags = CloudProviderProfileFields &
   ScreenshotRequestFlags &
   ReplayRequestFields & {
     json: boolean;
+    replayEnvStdin?: boolean;
     config?: string;
     remoteConfig?: string;
     stateDir?: string;
