@@ -5,6 +5,8 @@ import {
 import { registerDiagnosticSensitiveValue } from '@agent-device/host-kit/diagnostics';
 import { AppError } from '@agent-device/kernel/errors';
 
+import { isRecord } from '@agent-device/kernel/record';
+
 const MAX_BYTES = 64 * 1024;
 
 export async function readReplayEnvFromStdin(cliEntries: readonly string[]): Promise<string[]> {
@@ -21,14 +23,13 @@ export async function readReplayEnvFromStdin(cliEntries: readonly string[]): Pro
   try {
     const stdin = process.stdin;
     isTTY = Boolean(stdin.isTTY);
-    if (!isTTY) {
-      for await (const chunk of stdin) {
-        if (!Buffer.isBuffer(chunk)) throw new TypeError('Expected bytes from stdin.');
-        const offset = length;
-        length += chunk.length;
-        if (length > MAX_BYTES) break;
-        buffer.set(chunk, offset);
-      }
+    const chunks = isTTY ? [] : stdin;
+    for await (const chunk of chunks) {
+      if (!Buffer.isBuffer(chunk)) throw new TypeError('Expected bytes from stdin.');
+      const offset = length;
+      length += chunk.length;
+      if (length > MAX_BYTES) break;
+      buffer.set(chunk, offset);
     }
   } catch {
     throw new AppError('INVALID_ARGS', 'Could not read stdin for replay --env-stdin.');
@@ -49,21 +50,19 @@ export async function readReplayEnvFromStdin(cliEntries: readonly string[]): Pro
   } catch {
     throw new AppError('INVALID_ARGS', 'replay --env-stdin requires valid UTF-8 JSON.');
   }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+  if (!isRecord(parsed)) {
     throw new AppError('INVALID_ARGS', 'replay --env-stdin requires a JSON object.');
   }
 
-  const inputEntries: [string, unknown][] = Object.entries(parsed);
-  const variables: [string, string][] = [];
-  for (const [key, value] of inputEntries) {
-    try {
-      validateRecordedInputVariableName(key);
-    } catch {
-      throw new AppError(
-        'INVALID_ARGS',
-        'replay --env-stdin requires native variable names outside the reserved AD_* namespace.',
-      );
-    }
+  try {
+    Object.keys(parsed).forEach(validateRecordedInputVariableName);
+  } catch {
+    throw new AppError(
+      'INVALID_ARGS',
+      'replay --env-stdin requires native variable names outside the reserved AD_* namespace.',
+    );
+  }
+  const variables = Object.entries(parsed).map(([key, value]) => {
     if (
       typeof value !== 'string' ||
       value === '' ||
@@ -78,11 +77,11 @@ export async function readReplayEnvFromStdin(cliEntries: readonly string[]): Pro
     if (Object.hasOwn(cliVars, key)) {
       throw new AppError('INVALID_ARGS', 'replay --env-stdin conflicts with --env (-e).');
     }
-    variables.push([key, value]);
-  }
+    return { key, value };
+  });
   return [
     ...cliEntries,
-    ...variables.map(([key, value]) => {
+    ...variables.map(({ key, value }) => {
       registerDiagnosticSensitiveValue(value);
       return `${key}=${value}`;
     }),
