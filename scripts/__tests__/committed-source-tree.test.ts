@@ -40,25 +40,21 @@ test('a PR merge retains branch rename history and measures the merged tree', ()
   const merge = git('rev-parse', 'HEAD');
   expect(git('rev-parse', 'HEAD^1')).toBe(main);
   expect(git('rev-parse', 'HEAD^2')).toBe(pr);
-  expect(renamedSince(repo, main, merge).get(moved)).toBe(renamedSince(repo, base, pr).get(moved));
-  expect(renamedSince(repo, main, merge).get(moved)).toBe(original);
   const mergeRenames = renamedSince(repo, main, merge);
+  expect(mergeRenames.get(moved)).toBe(renamedSince(repo, base, pr).get(moved));
+  expect(mergeRenames.get(moved)).toBe(original);
+  const prTree = createCommittedSourceTree(repo, pr);
+  const mergedTree = createCommittedSourceTree(repo, merge);
   const mainTree = createCommittedSourceTree(repo, main);
-  expect(createCommittedSourceTree(repo, pr).isFile(path.join(repo, upstreamMoved))).toBe(false);
+  expect(prTree.isFile(path.join(repo, upstreamMoved))).toBe(false);
   expect(mainTree.isFile(path.join(repo, upstreamMoved))).toBe(true);
-  expect(createCommittedSourceTree(repo, merge).isFile(path.join(repo, upstreamMoved))).toBe(true);
+  expect(mergedTree.isFile(path.join(repo, upstreamMoved))).toBe(true);
   expect(mergeRenames.has(upstreamMoved)).toBe(false);
   expect(baseProductionPathOf(repo, upstreamMoved, mainTree, mergeRenames)).toBe(upstreamMoved);
   expect(baseProductionPathOf(repo, newEntry, mainTree, mergeRenames)).toBe(null);
-  expect(
-    createCommittedSourceTree(repo, merge).isFile(path.join(repo, 'packages/demo/src/main.ts')),
-  ).toBe(true);
-  expect(
-    eagerClosureGraphOf(path.join(repo, moved), createCommittedSourceTree(repo, pr)).size,
-  ).toBe(1);
-  expect(
-    eagerClosureGraphOf(path.join(repo, moved), createCommittedSourceTree(repo, merge)).size,
-  ).toBe(2);
+  expect(mergedTree.isFile(path.join(repo, 'packages/demo/src/main.ts'))).toBe(true);
+  expect(eagerClosureGraphOf(path.join(repo, moved), prTree).size).toBe(1);
+  expect(eagerClosureGraphOf(path.join(repo, moved), mergedTree).size).toBe(2);
   git('checkout', '-qb', 'deleted-in-merge', main);
   git('merge', '--no-ff', '--no-commit', pr);
   git('rm', '-f', moved);
