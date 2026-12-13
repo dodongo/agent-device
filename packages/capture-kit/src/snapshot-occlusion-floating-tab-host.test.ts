@@ -32,6 +32,24 @@ test.for([
     covers: ['Confirmation', 'Tab bar'],
   },
   {
+    name: 'floating tab layout host with a role-only tab bar',
+    type: 'Toolbar',
+    role: '_UIFloatingBarContainerView',
+    host: [0, 62, 402, 812],
+    bar: [16, 785, 370, 56],
+    roleOnly: true,
+    covers: [undefined, 'Tab bar'],
+  },
+  {
+    name: 'lower sheet behind another floating tab layout host',
+    type: 'Toolbar',
+    role: '_UIFloatingBarContainerView',
+    host: [0, 62, 402, 812],
+    bar: [16, 785, 370, 56],
+    stacked: true,
+    covers: ['Toolbar', 'Toolbar'],
+  },
+  {
     name: 'ordinary toolbar',
     type: 'Toolbar',
     role: 'UIToolbar',
@@ -90,10 +108,12 @@ test.for([
   overlayWindow?: boolean;
   tabWindow?: boolean;
   tabFirst?: boolean;
+  roleOnly?: boolean;
+  stacked?: boolean;
   covers: [string | undefined, string | undefined];
 }[])(
   'annotateCoveredSnapshotNodes: classify coverage from $name',
-  ({ type, role, host, bar, overlayWindow, tabWindow, tabFirst, covers }) => {
+  ({ type, role, host, bar, overlayWindow, tabWindow, tabFirst, roleOnly, stacked, covers }) => {
     const rows: Row[] = [
       [0, undefined, 'Application', 'UIApplication', undefined, [0, 0, 402, 874]],
       [1, 0, 'Window', 'UIWindow', undefined, [0, 0, 402, 874]],
@@ -110,10 +130,11 @@ test.for([
         undefined,
         [0, 0, 402, 874],
       ],
-      [7, 6, 'TabBar', 'UITabBar', 'Tab bar', bar],
+      [7, 6, roleOnly ? 'Other' : 'TabBar', 'UITabBar', 'Tab bar', bar],
     ];
     if (tabFirst) rows.push(...tabs);
     rows.push([5, 1, type, role, 'Toolbar', host]);
+    if (stacked) rows.push([8, 1, type, role, 'Upper', [0, 65, 402, 809]]);
     if (!tabFirst) rows.push(...tabs);
     if (overlayWindow) {
       rows.push(

@@ -80,6 +80,7 @@ type OcclusionScan = {
 type NeighbourhoodIndex = {
   byIndex: Map<number, RawSnapshotNode>;
   childrenByParent: Map<number, RawSnapshotNode[]>;
+  floatingTabHosts: Set<number>;
   toolbarHostReach: Map<number, ToolbarHostReach | null>;
 };
 
@@ -93,7 +94,23 @@ function collectNeighbourhoodIndex(nodes: readonly RawSnapshotNode[]): Neighbour
     if (siblings) siblings.push(node);
     else childrenByParent.set(node.parentIndex, [node]);
   }
-  return { byIndex, childrenByParent, toolbarHostReach: new Map() };
+  const floatingTabHosts = new Set<number>();
+  const hosts = new Map<RawSnapshotNode, RawSnapshotNode>();
+  for (const node of nodes) {
+    const floating =
+      node.role === FLOATING_BAR_CONTAINER_ROLE &&
+      nodeKindIncludesAny(node, TOOLBAR_HOST_KIND_FRAGMENTS);
+    if (!floating && !nodeKindIncludesAny(node, TAB_BAR_KIND_FRAGMENTS)) continue;
+    const root = snapshotViewportAncestor(node, byIndex);
+    if (!root) continue;
+    if (floating) {
+      hosts.set(root, node);
+      continue;
+    }
+    const host = hosts.get(root);
+    if (host && isViewportFloatingTabBarHost(host, node, root)) floatingTabHosts.add(host.index);
+  }
+  return { byIndex, childrenByParent, floatingTabHosts, toolbarHostReach: new Map() };
 }
 
 export type SnapshotOcclusionOptions = {
@@ -306,10 +323,6 @@ export function isSnapshotNodeInteractionBlocked(
 //   - `canCoverPoint`'s and `visibleCoverRect`'s `!candidate` — `position`
 //     always comes from `scan.overlayPositions`, itself built by mapping
 //     over `scan.nodes`, so it is always a valid index into that same array.
-//   - `visibleCoverRect`'s `!isOverlayLikeNode(candidate, ...)` — a position
-//     only lands in `overlayPositions` because this exact predicate, over
-//     the exact same pristine (node, byIndex, options), already returned
-//     true when the array was built.
 function findCoveringNode(
   scan: OcclusionScan,
   targetPosition: number,
@@ -389,7 +402,7 @@ function visibleCoverRect(
   options: SnapshotOcclusionOptions,
 ): Rect | null {
   const candidate = scan.nodes[candidatePosition];
-  if (!candidate || !isOverlayLikeNode(candidate, scan.neighbourhood, options)) return null;
+  if (!candidate) return null;
   if (areRelatedSnapshotNodes(target, candidate, scan.byIndex)) return null;
   const candidateRect = positiveRect(candidate.rect);
   if (!candidateRect || areRectsApproximatelyEqual(targetRect, candidateRect)) return null;
@@ -645,7 +658,7 @@ function isFullViewportChromeContainer(
     viewportRect &&
     (isViewportFootprint(rect, viewportRect) ||
       isViewportAboveBottomBar(node, rect, viewportRect, neighbourhood) ||
-      isViewportFloatingTabBarHost(node, rect, root, viewportRect, neighbourhood.byIndex)),
+      neighbourhood.floatingTabHosts.has(node.index)),
   );
 }
 
@@ -665,42 +678,25 @@ function snapshotViewportAncestor(
 }
 
 function isViewportFloatingTabBarHost(
-  node: RawSnapshotNode,
-  rect: Rect,
+  host: RawSnapshotNode,
+  tab: RawSnapshotNode,
   root: RawSnapshotNode,
-  viewport: Rect,
-  byIndex: Map<number, RawSnapshotNode>,
 ): boolean {
-  if (node.role !== FLOATING_BAR_CONTAINER_ROLE || node.type !== 'Toolbar') return false;
-  const bottomQuarter = viewport.y + viewport.height * 0.75;
-  if (rect.y < viewport.y || rect.height <= viewport.height * 0.75) return false;
-  if (
-    !areRectsApproximatelyEqual(rect, {
+  const rect = positiveRect(host.rect);
+  const viewport = positiveRect(root.rect);
+  const bar = positiveRect(tab.rect);
+  if (!rect || !viewport || !bar) return false;
+  return (
+    rect.y >= viewport.y &&
+    rect.height > viewport.height * 0.75 &&
+    bar.y >= viewport.y + viewport.height * 0.75 &&
+    rectContains(rect, bar) &&
+    areRectsApproximatelyEqual(rect, {
       ...viewport,
       y: rect.y,
       height: viewport.y + viewport.height - rect.y,
     })
-  ) {
-    return false;
-  }
-
-  let afterHost = false;
-  for (const sibling of byIndex.values()) {
-    if (sibling === node) {
-      afterHost = true;
-      continue;
-    }
-    if (!afterHost || sibling.type !== 'TabBar') continue;
-    const bar = positiveRect(sibling.rect);
-    if (
-      bar &&
-      bar.y >= bottomQuarter &&
-      rectContains(rect, bar) &&
-      snapshotViewportAncestor(sibling, byIndex) === root
-    )
-      return true;
-  }
-  return false;
+  );
 }
 
 // The floating host can end at a complete bottom tab row after projection removes its content sibling.
