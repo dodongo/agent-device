@@ -63,22 +63,21 @@ test('open replay script round-trips an explicit Android activity and other open
   const script = formatReplayScriptForTest([action]);
   assert.ok(script.includes(`--activity "${activity}"`));
   const [parsed] = parseReplayScriptDetailed(script).actions;
-  assert.deepEqual(parsed?.positionals, action.positionals);
-  assert.deepEqual(parsed?.flags, action.flags);
-  assert.deepEqual(parsed?.runtime, action.runtime);
+  for (const key of ['positionals', 'flags', 'runtime'] as const) {
+    assert.deepEqual(parsed?.[key], action[key]);
+  }
 });
 
 test.each(['', '""', '"   "', '--relaunch'])(
   'open replay rejects a missing activity value (%s)',
-  (value) => {
+  (value) =>
     assert.throws(
       () => parseReplayScriptDetailed(`open com.example.app --activity ${value}`),
       (error: unknown) =>
         error instanceof AppError &&
         error.code === 'INVALID_ARGS' &&
         error.message.includes('--activity'),
-    );
-  },
+    ),
 );
 
 test('open replay script round-trips explicit Android test IME selection', () => {
