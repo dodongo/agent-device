@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { afterEach, beforeEach, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, test, vi } from 'vitest';
 import { withDiagnosticsScope } from '@agent-device/host-kit/diagnostics';
 import {
   captureAndroidSnapshotWithHelper,
@@ -329,7 +329,7 @@ test('stdout is never copied: only parsed protocol fields reach the details', as
   assert.ok(!JSON.stringify(error.details).includes('some unrelated stdout line'));
 });
 
-test('a sensitive value never reaches the instrumentation detail or the log wherever the helper printed it', async () => {
+describe('sensitive helper output stays out of instrumentation details and logs', () => {
   const quoted = `${'p'.repeat(1_015)}password="${SECRET}" trailing`;
   const onStdout: FailedRun[] = [
     // A complete encoded payload.
@@ -383,7 +383,7 @@ test('a sensitive value never reaches the instrumentation detail or the log wher
       stdout: `INSTRUMENTATION_RESULT: longMsg=boom\n${SECRET}${'x'.repeat(4_200)} text="y"\n`,
     },
   ];
-  for (const run of onStdout) {
+  test.each(onStdout)('stdout case %#', async (run) => {
     const error = await captureError({ ...run, stderr: 'am: Killed' });
     assertPrivate(JSON.stringify(normalizeError(error)));
     // Stderr exposure stays as on main (#4026); this PR asserts privacy on everything it adds.
@@ -399,7 +399,7 @@ test('a sensitive value never reaches the instrumentation detail or the log wher
     });
     assert.ok(log.includes('android_snapshot_helper_failed'));
     assertPrivate(log);
-  }
+  });
 
   // Helper stderr reaches the client only as the bounded, snapshot-content-free diagnostic (#4026),
   // so every surface of the error and the request log is asserted, not just `instrumentation`.
@@ -411,7 +411,7 @@ test('a sensitive value never reaches the instrumentation detail or the log wher
     `<hierarchy><node text="${SECRET}" INSTRUMENTATION_FAILED: ${SECRET}`,
     `android.util.AndroidException: INSTRUMENTATION_FAILED: <node text="${SECRET}"`,
   ];
-  for (const stderr of onStderr) {
+  test.each(onStderr)('stderr case %#', async (stderr) => {
     const run = { exitCode: 1, stdout: '', stderr: `${stderr}\nam: Killed` };
     const error = await captureError(run);
     assertPrivate(JSON.stringify(normalizeError(error)));
@@ -429,7 +429,7 @@ test('a sensitive value never reaches the instrumentation detail or the log wher
       });
     });
     assertPrivate(log);
-  }
+  });
 });
 
 test('helper stderr kept for the client is bounded and keeps the cause line visible', async () => {
