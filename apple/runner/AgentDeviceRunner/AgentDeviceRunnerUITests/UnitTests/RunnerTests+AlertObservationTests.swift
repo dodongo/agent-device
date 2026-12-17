@@ -10,6 +10,7 @@ extension RunnerTests {
   /// Replaces `RunnerSimulatorTouch.prepare` until the returned closure runs. `replacement` gets the
   /// application, the resolved window, the failure out-parameter, and the original preparation.
   func replaceSimulatorTouchPreparation(
+    noMatchingTouchscreen: Bool = false,
     _ replacement: @escaping (
       _ application: AnyObject,
       _ resolvedWindow: AnyObject?,
@@ -17,19 +18,21 @@ extension RunnerTests {
       _ original: () -> AnyObject?
     ) -> AnyObject?
   ) throws -> () -> Void {
-    let selector = NSSelectorFromString("prepareWithApplication:resolvedWindow:failure:")
+    let selector = NSSelectorFromString("prepareWithApplication:resolvedWindow:noMatchingTouchscreen:failure:")
     let method = try XCTUnwrap(class_getClassMethod(RunnerSimulatorTouch.self, selector))
     let original = method_getImplementation(method)
     typealias Prepare = @convention(c) (
-      AnyObject, Selector, AnyObject, AnyObject?, AutoreleasingUnsafeMutablePointer<NSString?>
+      AnyObject, Selector, AnyObject, AnyObject?, UnsafeMutablePointer<ObjCBool>?, AutoreleasingUnsafeMutablePointer<NSString?>
     ) -> AnyObject?
     let stub = imp_implementationWithBlock({ (
-      target: AnyObject, application: AnyObject, window: AnyObject?, failure: AutoreleasingUnsafeMutablePointer<NSString?>
+      target: AnyObject, application: AnyObject, window: AnyObject?,
+      missing: UnsafeMutablePointer<ObjCBool>?, failure: AutoreleasingUnsafeMutablePointer<NSString?>
     ) -> AnyObject? in
-      replacement(application, window, failure) {
-        unsafeBitCast(original, to: Prepare.self)(target, selector, application, window, failure)
+      missing?.pointee = ObjCBool(noMatchingTouchscreen)
+      return replacement(application, window, failure) {
+        unsafeBitCast(original, to: Prepare.self)(target, selector, application, window, missing, failure)
       }
-    } as @convention(block) (AnyObject, AnyObject, AnyObject?, AutoreleasingUnsafeMutablePointer<NSString?>) -> AnyObject?)
+    } as @convention(block) (AnyObject, AnyObject, AnyObject?, UnsafeMutablePointer<ObjCBool>?, AutoreleasingUnsafeMutablePointer<NSString?>) -> AnyObject?)
     method_setImplementation(method, stub)
     return {
       method_setImplementation(method, original)

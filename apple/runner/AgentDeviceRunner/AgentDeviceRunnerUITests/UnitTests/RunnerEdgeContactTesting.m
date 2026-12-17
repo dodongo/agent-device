@@ -149,6 +149,7 @@ static CFTypeRef RunnerTestingGetServiceRegistryID(CFTypeRef service) {
 NSString *RunnerTouchscreenSelection(
   NSArray<NSDictionary<NSString *, id> *> *services,
   NSString *displayUUID,
+  BOOL *noMatchingTouchscreen,
   uint64_t *sender,
   NSString **selection
 ) {
@@ -158,7 +159,8 @@ NSString *RunnerTouchscreenSelection(
     .getServiceRegistryID = RunnerTestingGetServiceRegistryID,
   };
   NSString *described = nil;
-  NSString *failure = RunnerSelectTouchscreenSender(&functions, (__bridge CFTypeRef)services, displayUUID, 1, sender, &described);
+  NSString *failure = RunnerSelectTouchscreenSender(
+    &functions, (__bridge CFTypeRef)services, displayUUID, 1, noMatchingTouchscreen, sender, &described);
   if (selection != NULL) *selection = described;
   return failure;
 }

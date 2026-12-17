@@ -48,6 +48,7 @@ extension RunnerTests {
     guard let touch = RunnerSimulatorTouch.prepare(
       application: app,
       resolvedWindow: planned.context.dispatchWindow,
+      noMatchingTouchscreen: nil,
       failure: &failure
     ) else {
       return .notSent(message: (failure as String?) ?? "the edge touch could not be prepared", hint: hint)

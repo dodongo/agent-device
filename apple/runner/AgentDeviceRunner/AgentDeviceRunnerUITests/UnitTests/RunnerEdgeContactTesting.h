@@ -46,6 +46,7 @@ FOUNDATION_EXPORT NSArray<NSDictionary<NSString *, NSNumber *> *> *RunnerSeriesT
 FOUNDATION_EXPORT NSString * _Nullable RunnerTouchscreenSelection(
   NSArray<NSDictionary<NSString *, id> *> *services,
   NSString * _Nullable displayUUID,
+  BOOL *noMatchingTouchscreen,
   uint64_t *sender,
   NSString * _Nullable * _Nullable selection
 );

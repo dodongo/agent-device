@@ -1,4 +1,5 @@
 import XCTest
+import AgentDeviceSnapshotPresentation
 
 #if AGENT_DEVICE_RUNNER_UNIT_TESTS && os(iOS)
 import ObjectiveC.runtime
@@ -45,6 +46,40 @@ private final class TapRecordSpy: NSObject {
 }
 
 extension RunnerTests {
+#if targetEnvironment(simulator)
+  @MainActor
+  func testMissingTouchscreenUsesOneXCTestTapWithTheOriginalDeadlineAndOrientation() throws {
+    let window = TapWindowFixture {}
+    let context = try XCTUnwrap(SynthesizedCoordinateContext(
+      validating: SurfaceGeometry(
+        windowOnScreen: SurfaceRect(window.frame), panelNativeSize: window.frame.size, orientation: 4
+      ),
+      windowSource: .resolved(unsafeBitCast(window, to: XCUIElement.self), fillsSoleScreen: false),
+      accessibilityHealth: .healthy
+    ))
+    let application = unsafeBitCast(TapApplicationFixture(), to: XCUIApplication.self)
+    let restore = try replaceSimulatorTouchPreparation(noMatchingTouchscreen: true) { _, _, failure, _ in
+      failure.pointee = Self.stubbedSimulatorHIDTapFailure as NSString
+      return nil
+    }
+    defer { restore() }
+    try withTapRecordSpy {
+      XCTAssertNil(try synthesizedTapAt(app: application, x: 30, y: 40, context: context, deadline: .distantPast))
+      XCTAssertEqual(TapRecordSpy.syntheses, 0)
+      guard case .performed? = try synthesizedTapAt(app: application, x: 30, y: 40, context: context) else {
+        return XCTFail("expected a tap")
+      }
+      XCTAssertEqual(TapRecordSpy.recordOrientations, [4])
+      XCTAssertEqual(TapRecordSpy.syntheses, 1)
+      TapRecordSpy.failure = NSError(domain: "RunnerTests", code: 1)
+      XCTAssertThrowsError(try synthesizedTapAt(app: application, x: 30, y: 40, context: context)) {
+        XCTAssertTrue($0 is RunnerGestureOutcomeUnknown)
+      }
+      XCTAssertEqual(TapRecordSpy.syntheses, 2)
+    }
+  }
+#endif
+
   func testTapDeadlineExpiringDuringEventPreparationDoesNotSynthesize() throws {
     try withTapRecordSpy {
       let deadline = Date().addingTimeInterval(1)

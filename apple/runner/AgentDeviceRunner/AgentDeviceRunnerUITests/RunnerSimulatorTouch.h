@@ -19,8 +19,12 @@ NS_ASSUME_NONNULL_BEGIN
 // when any of them is missing; nothing has been sent then.
 + (nullable instancetype)prepareWithApplication:(id)application
                                  resolvedWindow:(id _Nullable)resolvedWindow
+                           noMatchingTouchscreen:(BOOL * _Nullable)noMatchingTouchscreen
                                         failure:(NSString * _Nullable __autoreleasing * _Nonnull)failure
-  NS_SWIFT_NAME(prepare(application:resolvedWindow:failure:));
+  NS_SWIFT_NAME(prepare(application:resolvedWindow:noMatchingTouchscreen:failure:));
+
++ (void)waitForTapSeriesGap;
++ (void)recordXCTestTapEnd;
 
 // Runs one contact. `samples` is the ordered { x, y, offsetMs } path of the contact in portrait
 // screen points, and `screenSize` is that screen's portrait size in points. The call returns after

@@ -28,11 +28,12 @@ static NSString * _Nullable RunnerResolveTouchscreenSender(
   const RunnerHIDFunctions *functions,
   CFTypeRef client,
   NSUInteger displayID,
+  BOOL * _Nullable noMatchingTouchscreen,
   uint64_t *sender
 ) {
   NSString *selection = nil;
   NSString *failure = RunnerSelectTouchscreenSender(
-    functions, client, RunnerDisplayUUID(displayID), displayID, sender, &selection);
+    functions, client, RunnerDisplayUUID(displayID), displayID, noMatchingTouchscreen, sender, &selection);
   if (failure == nil) {
     NSLog(@"AGENT_DEVICE_RUNNER_SIMULATOR_TOUCHSCREEN display=%lu %@", (unsigned long)displayID, selection);
   }
@@ -43,8 +44,10 @@ static NSString * _Nullable RunnerResolveTouchscreenSender(
 
 + (nullable instancetype)prepareWithApplication:(id)application
                                  resolvedWindow:(id _Nullable)resolvedWindow
+                           noMatchingTouchscreen:(BOOL * _Nullable)noMatchingTouchscreen
                                         failure:(NSString * _Nullable __autoreleasing * _Nonnull)failure {
   *failure = nil;
+  if (noMatchingTouchscreen != NULL) *noMatchingTouchscreen = NO;
   NSUInteger displayID = 0;
   id soleScreen = nil;
   NSString *displayError = resolvedWindow == nil
@@ -56,8 +59,17 @@ static NSString * _Nullable RunnerResolveTouchscreenSender(
   }
   return [[self alloc] initSelectingSender:^NSString * _Nullable(
     const RunnerHIDFunctions *functions, CFTypeRef client, uint64_t *sender) {
-    return RunnerResolveTouchscreenSender(functions, client, displayID, sender);
+    return RunnerResolveTouchscreenSender(functions, client, displayID, noMatchingTouchscreen, sender);
   } failure:failure];
+}
+
++ (void)waitForTapSeriesGap {
+  uint64_t lastEnd = *RunnerLastTapEndTicks();
+  if (lastEnd != 0) RunnerWaitUntil(lastEnd, RunnerSeriesTapGapMs);
+}
+
++ (void)recordXCTestTapEnd {
+  *RunnerLastTapEndTicks() = mach_absolute_time();
 }
 
 - (NSString * _Nullable)dispatchSamples:(NSArray<NSDictionary<NSString *, NSNumber *> *> *)samples

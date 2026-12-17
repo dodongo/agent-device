@@ -442,6 +442,7 @@ static inline NSString * _Nullable RunnerSelectHIDServiceSender(
   NSString *kind,
   NSString *scope,
   NSString * _Nullable displayUUID,
+  BOOL * _Nullable noMatchingService,
   uint64_t *sender,
   NSString * _Nullable __autoreleasing * _Nonnull selection
 ) {
@@ -493,6 +494,7 @@ static inline NSString * _Nullable RunnerSelectHIDServiceSender(
         break;
     }
   }
+  if (noMatchingService != NULL) *noMatchingService = serviceList != NULL && onDisplay == 0;
   if (serviceList != NULL) CFRelease(serviceList);
   if (coreDevice > 0) {
     *sender = oldestCoreDevice;
@@ -527,12 +529,13 @@ static inline NSString * _Nullable RunnerSelectTouchscreenSender(
   CFTypeRef client,
   NSString * _Nullable displayUUID,
   NSUInteger displayID,
+  BOOL * _Nullable noMatchingTouchscreen,
   uint64_t *sender,
   NSString * _Nullable __autoreleasing * _Nonnull selection
 ) {
   return RunnerSelectHIDServiceSender(
     functions, client, RunnerDigitizerUsagePage, RunnerTouchScreenUsage, @"touchscreen",
-    [NSString stringWithFormat:@"display %lu", (unsigned long)displayID], displayUUID, sender, selection);
+    [NSString stringWithFormat:@"display %lu", (unsigned long)displayID], displayUUID, noMatchingTouchscreen, sender, selection);
 }
 
 // Key presses name the simulator's keyboard service, which is on no display, as their sender.
@@ -544,7 +547,7 @@ static inline NSString * _Nullable RunnerSelectKeyboardSender(
 ) {
   return RunnerSelectHIDServiceSender(
     functions, client, RunnerGenericDesktopUsagePage, RunnerKeyboardUsage, @"keyboard", @"the simulator",
-    nil, sender, selection);
+    nil, NULL, sender, selection);
 }
 
 // HID keyboard usages (usage page 7, IOHIDUsageTables.h).

@@ -89,6 +89,26 @@ extension RunnerTests {
 
 #if targetEnvironment(simulator)
   @MainActor
+  func testMissingTouchscreenDeliversOneTapToTheTargetField() throws {
+    let field = try launchTextEntryWitness()
+    defer { invalidateCachedTarget(reason: "unit_test_cleanup"); app.terminate() }
+    let restore = try replaceSimulatorTouchPreparation(noMatchingTouchscreen: true) { _, _, failure, _ in
+      failure.pointee = Self.stubbedSimulatorHIDTapFailure as NSString
+      return nil
+    }
+    defer { restore() }
+    let frame = field.frame
+    let command = try runnerCommandFixture(
+      #"{"command":"tap","x":\#(frame.midX),"y":\#(frame.midY),"synthesized":true}"#
+    )
+    let response = try executeOnMainPrepared(command: command, activeApp: app)
+
+    XCTAssertTrue(response.ok, String(describing: response.error))
+    XCTAssertTrue(keyboardFocusConfirmed(app: app, element: field))
+    XCTAssertEqual(try textEntryWitnessCounts().taps, 1)
+  }
+
+  @MainActor
   func testSimulatorFillWhoseTouchLeavesTheNeighbourFocusedDoesNotEdit() throws {
     let field = try launchTextEntryWitness(extra: ["--agent-device-text-entry-moves-on-focus"])
     defer { invalidateCachedTarget(reason: "unit_test_cleanup"); app.terminate() }

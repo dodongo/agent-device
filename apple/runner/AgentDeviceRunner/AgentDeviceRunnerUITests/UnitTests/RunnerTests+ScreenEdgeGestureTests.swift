@@ -112,6 +112,7 @@ extension RunnerTests {
     // Reported on iOS 18.1 and 26.5 simulators: the touchscreen service reads no Transport.
     let selection = touchscreenSelection([touchscreen(registryID: 7, transport: nil)])
 
+    XCTAssertFalse(selection.noMatch)
     XCTAssertNil(selection.failure)
     XCTAssertEqual(selection.sender, 7)
     XCTAssertEqual(
@@ -126,6 +127,7 @@ extension RunnerTests {
       touchscreen(registryID: 9, transport: "CoreDevice"),
     ])
 
+    XCTAssertFalse(selection.noMatch)
     XCTAssertNil(selection.failure)
     XCTAssertEqual(selection.sender, 9)
   }
@@ -136,6 +138,7 @@ extension RunnerTests {
       touchscreen(registryID: 10, transport: "CoreDevice"),
     ])
 
+    XCTAssertFalse(selection.noMatch)
     XCTAssertNil(selection.failure)
     XCTAssertEqual(selection.sender, 10)
   }
@@ -146,6 +149,7 @@ extension RunnerTests {
       touchscreen(registryID: 4, transport: nil),
     ])
 
+    XCTAssertFalse(selection.noMatch)
     XCTAssertEqual(selection.sender, 0)
     XCTAssertEqual(
       selection.failure,
@@ -166,6 +170,7 @@ extension RunnerTests {
       (otherValue, "other type: 0, other value: 1"),
       (besideAMissingOne, "other type: 0, other value: 1"),
     ] {
+      XCTAssertFalse(selection.noMatch)
       XCTAssertEqual(selection.sender, 0, counts)
       XCTAssertTrue(
         selection.failure?.contains("unrecognized Transport (\(counts))") == true,
@@ -180,6 +185,7 @@ extension RunnerTests {
       touchscreen(registryID: 9, transport: "CoreDevice"),
     ])
 
+    XCTAssertFalse(selection.noMatch)
     XCTAssertNil(selection.failure)
     XCTAssertEqual(selection.sender, 9)
     XCTAssertTrue(selection.description?.hasPrefix("registryID=9 Transport=CoreDevice") == true)
@@ -189,6 +195,9 @@ extension RunnerTests {
     let otherDisplay = touchscreenSelection([touchscreen(registryID: 5, transport: "CoreDevice", displayUUID: "D2")])
     let unreadableID = touchscreenSelection([touchscreen(registryID: "5" as NSString, transport: "CoreDevice")])
 
+    XCTAssertTrue(touchscreenSelection([]).noMatch)
+    XCTAssertTrue(otherDisplay.noMatch)
+    XCTAssertFalse(unreadableID.noMatch)
     XCTAssertTrue(otherDisplay.failure?.contains("1 touchscreen service, 0 with a matching display") == true, otherDisplay.failure ?? "nil")
     XCTAssertTrue(unreadableID.failure?.contains("1 with a matching display, 0 with a readable registry ID") == true, unreadableID.failure ?? "nil")
   }
@@ -206,11 +215,12 @@ extension RunnerTests {
 
   private func touchscreenSelection(
     _ services: [[String: Any]]
-  ) -> (failure: String?, sender: UInt64, description: String?) {
+  ) -> (failure: String?, sender: UInt64, description: String?, noMatch: Bool) {
     var sender: UInt64 = 0
     var description: NSString?
-    let failure = RunnerTouchscreenSelection(services, "D1", &sender, &description)
-    return (failure, sender, description as String?)
+    var noMatch: ObjCBool = false
+    let failure = RunnerTouchscreenSelection(services, "D1", &noMatch, &sender, &description)
+    return (failure, sender, description as String?, noMatch.boolValue)
   }
 }
 #endif

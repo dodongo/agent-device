@@ -106,14 +106,31 @@ extension RunnerTests {
       orientation: orientation
     )
 #if targetEnvironment(simulator)
-    return try simulatorHIDTap(
-      app: app,
-      point: point,
+    let startedAt = Date()
+    guard let screenSize = simulatorTouchDisplayPortraitSize() else {
+      throw Self.simulatorHIDTapRefusal(reason: "the display size could not be read")
+    }
+    var failure: NSString?
+    var noMatchingTouchscreen: ObjCBool = false
+    if let touch = RunnerSimulatorTouch.prepare(
+      application: app,
       resolvedWindow: resolvedWindow,
-      deadline: deadline,
-      continuesSeries: continuesSeries
-    )
-#else
+      noMatchingTouchscreen: &noMatchingTouchscreen,
+      failure: &failure
+    ) {
+      return try simulatorHIDTap(
+        touch: touch, point: point, screenSize: screenSize, startedAt: startedAt,
+        deadline: deadline, continuesSeries: continuesSeries
+      )
+    }
+    let reason = (failure as String?) ?? "the touchscreen could not be prepared"
+    guard noMatchingTouchscreen.boolValue else {
+      NSLog("AGENT_DEVICE_RUNNER_SIMULATOR_HID_TAP outcome=unavailable reason=%@", reason)
+      throw Self.simulatorHIDTapRefusal(reason: reason)
+    }
+    NSLog("AGENT_DEVICE_RUNNER_SIMULATOR_HID_TAP outcome=xctest-fallback reason=%@", reason)
+    if continuesSeries { RunnerSimulatorTouch.waitForTapSeriesGap() }
+#endif
     var message: NSString?
     let status = RunnerSynthesizedGesture.synthesizeTap(
       withApplication: app,
@@ -124,12 +141,14 @@ extension RunnerTests {
       errorMessage: &message
     )
     if status == .deadlineExceeded { return nil }
+#if targetEnvironment(simulator)
+    if status == .succeeded || status == .failedAfterHandOff { RunnerSimulatorTouch.recordXCTestTapEnd() }
+#endif
     return try Self.synthesizedGestureOutcome(
       failure: status == .succeeded ? nil : (message as String? ?? "private XCTest event synthesis failed"),
       dispatched: status == .failedAfterHandOff,
       refusalHint: "This tap uses private XCTest event-synthesis APIs; rebuild the runner with a supported Xcode if this persists."
     )
-#endif
 #elseif os(tvOS)
     return .unsupported(
       message: "coordinate tap is not supported on tvOS; move focus with swipe or scroll, then select the focused element",
@@ -578,30 +597,15 @@ extension RunnerTests {
   }
 
 #if targetEnvironment(simulator)
-  /// Taps `point` (native portrait points) with one touchscreen HID contact from inside the
-  /// simulator, its only tap route. XCTest event synthesis spends about 280 ms per tap waiting on its
-  /// own round trip; this contact returns once the finger lifts. A contact that cannot be prepared,
-  /// or that never went down, sent nothing: it throws a gesture-not-sent refusal, because
-  /// that is a broken simulator runtime, which no XCTest gesture may hide. A contact that went down
-  /// and then failed may have reached the app, so it throws `RunnerGestureOutcomeUnknown` and nothing
-  /// repeats it. Nil: the deadline passed before the contact.
   @MainActor
   private func simulatorHIDTap(
-    app: XCUIApplication,
+    touch: RunnerSimulatorTouch,
     point: CGPoint,
-    resolvedWindow: XCUIElement?,
+    screenSize: CGSize,
+    startedAt: Date,
     deadline: Date?,
     continuesSeries: Bool
   ) throws -> RunnerInteractionOutcome? {
-    let startedAt = Date()
-    var failure: NSString?
-    guard let screenSize = simulatorTouchDisplayPortraitSize(),
-          let touch = RunnerSimulatorTouch.prepare(application: app, resolvedWindow: resolvedWindow, failure: &failure)
-    else {
-      let reason = (failure as String?) ?? "the display size could not be read"
-      NSLog("AGENT_DEVICE_RUNNER_SIMULATOR_HID_TAP outcome=unavailable reason=%@", reason)
-      throw Self.simulatorHIDTapRefusal(reason: reason)
-    }
     if let deadline, deadline.timeIntervalSinceNow <= 0 { return nil }
     let preparedAt = Date()
     var touchDown: ObjCBool = false
