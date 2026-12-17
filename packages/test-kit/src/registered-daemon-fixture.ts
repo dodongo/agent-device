@@ -172,7 +172,8 @@ setInterval(() => {}, 1000);
     planner.assertLaunchAllowed();
     const child = composition.launch(process.execPath, args, options);
     const owned = children.get(paths.baseDir) ?? [];
-    owned.push({ launch: child, startTime: readProcessStartTime(child.pid) });
+    const startTime = readProcessStartTime(child.pid) ?? readProcessStartTime(child.pid);
+    owned.push({ launch: child, startTime });
     children.set(paths.baseDir, owned);
     return child;
   }

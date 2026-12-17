@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, expectTypeOf, test, vi } from 'vitest';
+import * as hostProcess from '@agent-device/host-kit/process';
 import {
   createRegisteredDaemonFixtures,
   type RegisteredDaemonChild,
@@ -35,7 +36,7 @@ function fixture(exited = Promise.resolve({ pid: process.pid, exitCode: 0 })) {
   };
   const child: RegisteredDaemonChild = { pid: process.pid, exited };
   let launches = 0;
-  let stops = 0;
+  const stopped: Array<string | null> = [];
   const fixtures = createRegisteredDaemonFixtures({
     registrationOwnerUrl: 'file:///unused-registration.ts',
     startupPhasesUrl: 'file:///unused-phases.ts',
@@ -43,14 +44,29 @@ function fixture(exited = Promise.resolve({ pid: process.pid, exitCode: 0 })) {
       launches++;
       return child;
     },
-    stopDaemonProcess: async () => {
-      stops++;
+    stopDaemonProcess: async ({ startTime }) => {
+      stopped.push(startTime);
       return { status: 'exited' };
     },
     readDaemonInfo: () => null,
   });
-  return { fixtures, paths, child, launches: () => launches, stops: () => stops };
+  return { fixtures, paths, child, launches: () => launches, stopped };
 }
+
+test('a missed first process probe captures the fixture start time before returning the child', async () => {
+  const probe = vi
+    .spyOn(hostProcess, 'readProcessStartTime')
+    .mockReturnValueOnce(null)
+    .mockReturnValueOnce('posix:1000');
+  const f = fixture();
+  try {
+    f.fixtures.spawnRegisteredDaemonFixture(f.paths, {}, undefined);
+  } finally {
+    probe.mockRestore();
+  }
+  await f.fixtures.finishRegisteredDaemonFixtures();
+  assert.deepEqual(f.stopped, ['posix:1000']);
+});
 
 test('refusal and an unexpected second launch start no extra writer even when their errors are caught', async () => {
   const f = fixture();
@@ -148,7 +164,7 @@ test('a failed child join does not prevent teardown from stopping the remaining 
   );
   await vi.runAllTimersAsync();
   await rejected;
-  assert.equal(f.stops(), 2);
+  assert.equal(f.stopped.length, 2);
   assert.equal(
     fs.existsSync(f.paths.baseDir),
     true,
@@ -180,5 +196,5 @@ test('exit gates delay the returned launch but are not accepted on companions', 
   release();
   assert.equal(await child.exited, await f.child.exited);
   await f.fixtures.finishRegisteredDaemonFixtures();
-  assert.equal(f.stops(), 2);
+  assert.equal(f.stopped.length, 2);
 });
