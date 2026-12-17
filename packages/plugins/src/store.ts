@@ -11,7 +11,7 @@ import { acquireProcessLock, publishFileSync, withProcessLock } from '@agent-dev
 import { resolveUserConfigPath } from '@agent-device/host-kit/path-resolution';
 import { readCurrentOwnerIdentity } from '@agent-device/host-kit/process';
 import type { PluginCandidate } from './registry.ts';
-import { claimKeyOf, type PluggedClaim } from './validate.ts';
+import type { PluggedClaim } from './validate.ts';
 
 /** The `error.details.reason` values the plugin store publishes for its own selection and artifact refusals. */
 const PLUGIN_STORE_REASONS = {
@@ -303,8 +303,9 @@ async function readPluginSnapshot(env: NodeJS.ProcessEnv): Promise<{
     }),
   );
   const selectedPackages = new Set(candidates.map(({ package: name }) => name));
+  const claims = candidates.flatMap(({ declaredClaims }) => declaredClaims ?? []);
   const selectedClaimKeys = new Set(
-    candidates.flatMap(({ declaredClaims }) => (declaredClaims ?? []).map(claimKeyOf)),
+    claims.length ? claims.map((await import('./validate.ts')).claimKeyOf) : [],
   );
   for (const { name, directory, claimKey } of BUNDLED_PLUGINS) {
     const bundledDirectory = path.join(import.meta.dirname, directory);
@@ -341,6 +342,7 @@ async function readSelectionMetadata(
     const manifest = readPackageJson(installationDirectory(home, name, selection.installation));
     if (typeof manifest.version === 'string') metadata.version = manifest.version;
     if (manifest.name === name) {
+      const { claimKeyOf } = await import('./validate.ts');
       const bundledClaims = readAgentDeviceClaims(manifest).filter((claim) =>
         BUNDLED_CLAIM_KEYS.has(claimKeyOf(claim)),
       );

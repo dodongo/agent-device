@@ -64,7 +64,7 @@ export const WAIT_COMMAND_OUTPUT_SCHEMAS = {
   ),
 } satisfies Pick<Record<keyof CommandResultMap, JsonSchema>, 'wait'>;
 
-const waitCommandDescription = `Wait for a duration, text, ref, selector, strict absence (zero selector matches), or a stable UI (quiet for the requested interval). With all, every selector must match in the same snapshot within one shared timeout. Text matches a label, identifier, or value, excluding editable values and labels that repeat them. Use wait instead of polling with snapshot. Fixed waits and explicit timeouts can be at most ${MAX_ARMABLE_WAIT_WINDOW_MS} ms.`;
+const waitCommandDescription = `Wait for a duration, text, ref, selector, strict absence (zero selector matches), or a stable UI (quiet for the requested interval). With all, match every selector in the same snapshot. Text matches a label, identifier, or value, excluding editable values and labels that repeat them. Use wait instead of polling snapshots. Max wait or timeout: ${MAX_ARMABLE_WAIT_WINDOW_MS} ms.`;
 
 const waitCommandMetadata = defineFieldCommandMetadata(WAIT_COMMAND_NAME, waitCommandDescription, {
   kind: enumField(WAIT_KIND_VALUES),
