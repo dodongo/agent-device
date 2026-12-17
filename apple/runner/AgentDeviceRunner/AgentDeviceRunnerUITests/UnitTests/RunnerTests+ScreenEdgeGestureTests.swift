@@ -202,6 +202,22 @@ extension RunnerTests {
     XCTAssertTrue(unreadableID.failure?.contains("1 with a matching display, 0 with a readable registry ID") == true, unreadableID.failure ?? "nil")
   }
 
+  func testTouchscreenSelectionDistinguishesMissingAndMalformedDisplayIDs() {
+    var service = touchscreen(registryID: 5, transport: "CoreDevice")
+    service["displayUUID"] = 42
+    for display in ["D1", nil] {
+      let malformed = touchscreenSelection([service], display: display)
+      XCTAssertFalse(malformed.noMatch)
+      XCTAssertTrue(malformed.failure?.contains("unreadable displayUUID") == true)
+      XCTAssertEqual(malformed.sender, 0)
+    }
+
+    service["displayUUID"] = nil
+    let withoutUUIDs = touchscreenSelection([service], display: nil)
+    XCTAssertNil(withoutUUIDs.failure)
+    XCTAssertEqual(withoutUUIDs.sender, 5)
+  }
+
   private func touchscreen(registryID: Any, transport: Any?, displayUUID: String = "D1") -> [String: Any] {
     var service: [String: Any] = [
       "PrimaryUsagePage": 13,
@@ -214,12 +230,12 @@ extension RunnerTests {
   }
 
   private func touchscreenSelection(
-    _ services: [[String: Any]]
+    _ services: [[String: Any]], display: String? = "D1"
   ) -> (failure: String?, sender: UInt64, description: String?, noMatch: Bool) {
     var sender: UInt64 = 0
     var description: NSString?
     var noMatch: ObjCBool = false
-    let failure = RunnerTouchscreenSelection(services, "D1", &noMatch, &sender, &description)
+    let failure = RunnerTouchscreenSelection(services, display, &noMatch, &sender, &description)
     return (failure, sender, description as String?, noMatch.boolValue)
   }
 }

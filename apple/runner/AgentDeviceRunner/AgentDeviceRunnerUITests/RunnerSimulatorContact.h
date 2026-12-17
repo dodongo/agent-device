@@ -357,20 +357,6 @@ static inline long RunnerServiceIntegerProperty(
   return result;
 }
 
-static inline NSString * _Nullable RunnerServiceStringProperty(
-  const RunnerHIDFunctions *functions,
-  CFTypeRef service,
-  CFStringRef key
-) {
-  CFTypeRef value = functions->copyServiceProperty(service, key);
-  NSString *result = nil;
-  if (value != NULL && CFGetTypeID(value) == CFStringGetTypeID()) {
-    result = [(__bridge NSString *)value copy];
-  }
-  if (value != NULL) CFRelease(value);
-  return result;
-}
-
 // How a service property reads: absent, present with a type other than the one asked for, or present.
 typedef NS_ENUM(NSInteger, RunnerServicePropertyRead) {
   RunnerServicePropertyMissing,
@@ -449,6 +435,7 @@ static inline NSString * _Nullable RunnerSelectHIDServiceSender(
   *selection = nil;
   NSUInteger services = 0;
   NSUInteger onDisplay = 0;
+  BOOL unreadableDisplay = NO;
   NSUInteger coreDevice = 0;
   NSUInteger transportMissing = 0;
   NSUInteger transportOtherType = 0;
@@ -465,7 +452,12 @@ static inline NSString * _Nullable RunnerSelectHIDServiceSender(
       continue;
     }
     services += 1;
-    NSString *serviceDisplayUUID = RunnerServiceStringProperty(functions, service, CFSTR("displayUUID"));
+    NSString *serviceDisplayUUID = nil;
+    if (RunnerReadServiceStringProperty(functions, service, CFSTR("displayUUID"), &serviceDisplayUUID) ==
+        RunnerServicePropertyUnexpectedType) {
+      unreadableDisplay = YES;
+      continue;
+    }
     if (serviceDisplayUUID != displayUUID && ![serviceDisplayUUID isEqualToString:displayUUID]) continue;
     onDisplay += 1;
     CFTypeRef registryID = functions->getServiceRegistryID(service);
@@ -494,8 +486,11 @@ static inline NSString * _Nullable RunnerSelectHIDServiceSender(
         break;
     }
   }
-  if (noMatchingService != NULL) *noMatchingService = serviceList != NULL && onDisplay == 0;
+  if (noMatchingService != NULL) *noMatchingService = serviceList != NULL && onDisplay == 0 && !unreadableDisplay;
   if (serviceList != NULL) CFRelease(serviceList);
+  if (unreadableDisplay && onDisplay == 0) {
+    return [NSString stringWithFormat:@"%@ has a %@ HID service with an unreadable displayUUID", scope, kind];
+  }
   if (coreDevice > 0) {
     *sender = oldestCoreDevice;
     *selection = oldestCoreDeviceDescription;
