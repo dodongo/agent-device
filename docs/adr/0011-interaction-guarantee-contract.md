@@ -425,16 +425,17 @@ The reason: those sources can diverge from full-screen screenshot coordinates on
 
 #### Simulator tap dispatch (amendment, 2026-12)
 
-On an iOS Simulator, the runner dispatches a synthesized tap as one touchscreen HID contact from inside the simulator.
+On an iOS Simulator, the runner normally dispatches a synthesized tap as one touchscreen HID contact from inside the simulator.
 The contact goes down at the resolved native point, holds 50 ms, and lifts, as the XCTest tap record does.
 It uses the touchscreen sender of the app's display, the same sender the screen-edge touch uses.
 Within one press series, each tap after the first goes down at least 50 ms after the previous tap's touch-up or cancel, also across runner chunks.
 Without this gap, a touch-down a few milliseconds after the previous lift reached a React Native app with that lift, and the app dropped it (#5474).
 A standalone tap waits for no earlier command, and a tap that would go down after its activation deadline sends nothing.
-A synthesized simulator tap has no XCTest event record.
-If the HID contact cannot be prepared, or does not go down, the tap answers `UNSUPPORTED_OPERATION` with the HID reason and a hint, and sends nothing.
-These cases include missing IOKit symbols, a missing, ambiguous, or unrecognized touchscreen service, an unreadable display size, and HID client or event creation failures before touch-down.
-They are a broken simulator runtime, so the refusal surfaces them, as the screen-edge touch does.
+Exception to HID-only dispatch: if the simulator returns a service list with no touchscreen for the resolved display, use the physical device's XCTest tap record instead.
+On iOS 27 the touchscreen can disappear while idle even when XCTest can still deliver a touch.
+Selection precedes dispatch, so no HID contact has been sent. The record uses the same point, window, orientation, activation deadline, and series gap.
+All other HID preparation and pre-contact failures still answer `UNSUPPORTED_OPERATION` with the HID reason and a hint.
+These include unavailable service enumeration, a matching service with an unreadable registry ID, ambiguous or unrecognized senders, missing IOKit symbols, unreadable display size, and client or event creation failures.
 A contact that went down and then failed answers `SYNTHESIZED_GESTURE_OUTCOME_UNKNOWN`, and nothing repeats it.
 Physical devices keep the XCTest event record, because only a simulator accepts this HID dispatch.
 
