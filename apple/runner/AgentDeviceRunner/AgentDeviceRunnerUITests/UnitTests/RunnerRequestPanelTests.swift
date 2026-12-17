@@ -157,8 +157,9 @@ private final class LitPanelBookingProbe: NSObject {
   }
 
 #if targetEnvironment(simulator)
-  @objc(prepareWithApplication:resolvedWindow:noMatchingTouchscreen:failure:)
+  @objc(prepareWithApplication:resolvedWindow:screen:noMatchingTouchscreen:failure:)
   class func prepareSimulatorTouch(_ app: AnyObject, resolvedWindow: AnyObject?,
+                                   screen: AutoreleasingUnsafeMutablePointer<AnyObject?>?,
                                    noMatchingTouchscreen: UnsafeMutablePointer<ObjCBool>?,
                                    failure: AutoreleasingUnsafeMutablePointer<NSString?>) -> AnyObject? {
     LitPanelSimulatorTouch(window: resolvedWindow)
@@ -788,8 +789,8 @@ extension RunnerTests {
     ].map { (class_getInstanceMethod(windowClass, $0.0), class_getInstanceMethod(LitPanelBookingProbe.self, $0.1)) }
 #if targetEnvironment(simulator)
     let tapSwaps: [(Method?, Method?)] = [(
-      class_getClassMethod(RunnerSimulatorTouch.self, NSSelectorFromString("prepareWithApplication:resolvedWindow:noMatchingTouchscreen:failure:")),
-      class_getClassMethod(LitPanelBookingProbe.self, #selector(LitPanelBookingProbe.prepareSimulatorTouch(_:resolvedWindow:noMatchingTouchscreen:failure:)))
+      class_getClassMethod(RunnerSimulatorTouch.self, NSSelectorFromString("prepareWithApplication:resolvedWindow:screen:noMatchingTouchscreen:failure:")),
+      class_getClassMethod(LitPanelBookingProbe.self, #selector(LitPanelBookingProbe.prepareSimulatorTouch(_:resolvedWindow:screen:noMatchingTouchscreen:failure:)))
     )]
 #else
     let tapSwaps: [(Method?, Method?)] = []

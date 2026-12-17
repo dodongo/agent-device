@@ -243,6 +243,25 @@ export function createAppleInteractor(
         runnerOpts,
       );
     },
+    voiceOver: async () => {
+      const result = await runAppleRunnerCommand(
+        device,
+        {
+          command: 'voiceover',
+          appBundleId: runnerContext.appBundleId,
+        },
+        runnerOpts,
+      );
+      const enabled = readRunnerBoolean(result, 'enabled');
+      if (enabled === undefined) {
+        throw new AppError(
+          'COMMAND_FAILED',
+          'The iOS runner returned an invalid VoiceOver result.',
+        );
+      }
+      const speech = readRunnerString(result, 'speech');
+      return enabled && speech ? { enabled, speech } : { enabled };
+    },
     keyboardStatus: async () => {
       const result = await runAppleRunnerCommand(
         device,
@@ -269,6 +288,13 @@ export function createAppleInteractor(
         visible: readRunnerBoolean(result, 'visible'),
         mechanism: readRunnerString(result, 'keyboardDismissMechanism'),
       };
+    },
+    keyboardPress: async (press) => {
+      await runAppleRunnerCommand(
+        device,
+        { command: 'keyboardPress', appBundleId: runnerContext.appBundleId, keyboardPress: press },
+        runnerOpts,
+      );
     },
     keyboardEnter: async () => {
       const result = await runAppleRunnerCommand(

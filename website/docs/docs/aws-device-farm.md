@@ -3,7 +3,7 @@ title: AWS Device Farm
 description: Drive AWS Device Farm remote-access sessions with agent-device.
 ---
 
-Use AWS Device Farm to run agent-device on hosted Android and iOS devices through remote-access WebDriver sessions. You need an AWS account with a Device Farm project and the AWS CLI installed. AWS Device Farm does not cover Vega OS: agent-device rejects a Vega Fire TV ARN. For Vega, use a local Vega Virtual Device (VVD).
+Use AWS Device Farm to run agent-device on hosted Android and iOS devices through remote-access WebDriver sessions. You need an AWS account with a Device Farm project and the AWS CLI installed. AWS Device Farm does not cover Vega OS: agent-device rejects a Vega Fire TV ARN. For Vega, use a local Vega Virtual Device (VVD) or Vega OS TV hardware in developer mode.
 
 ## Install the plugin
 
@@ -82,7 +82,7 @@ agent-device connect aws-device-farm \
   --provider-session-name "$GITHUB_JOB"
 
 agent-device open com.example.app
-agent-device snapshot -i
+# Prints the first interactive snapshot; refs vary.
 agent-device close
 agent-device artifacts --json
 agent-device disconnect

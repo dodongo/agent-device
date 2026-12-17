@@ -1,9 +1,86 @@
 ---
 title: Device clouds
-description: Choose a hosted device provider for agent and CI workflows.
+description: Compare cloud simulators and physical device farms for agent testing. Run a capped iOS session from CI and capture a screenshot with agent-device.
 ---
 
-Use a device cloud or farm when an agent needs to drive a hosted mobile device without an interactive login. Pick the provider whose account and devices you use:
+Use a device cloud or farm when an agent needs to drive a hosted mobile device without an interactive login. Book one through [DeviceRouter](#devicerouter), or bring your own account with a provider below.
+
+## Cloud simulators or a physical device farm?
+
+| What you need to test | Where to run it |
+| --- | --- |
+| Check a UI change on every pull request | Use a cloud simulator or emulator with a compatible build. A Linux runner can drive a remote iOS simulator. |
+| Verify camera hardware, Bluetooth or thermal behavior | Choose a physical device farm that exposes the hardware you need, or use a device you control. |
+| Keep a signed-in test environment between runs | Use a device you control or a provider with explicit state restoration. A new hosted session can start clean. |
+
+For an iOS simulator, build the app for the simulator on a Mac or use an existing simulator build. A device IPA targets physical hardware.
+
+## DeviceRouter
+
+[DeviceRouter by Callstack](https://agent-device.dev/router) is a hosted router for iOS and Android devices. Run `agent-device connect cloud`, and the router picks a provider by price, availability and capabilities. Narrow the pick with `--device`, `--os` and `--needs`. DeviceRouter is in paid Early Access: [join the waitlist](https://agent-device.dev/router) and wait for approval. It is for business use only.
+
+Today the router picks from these providers:
+
+| Provider | Platforms | Needs |
+| --- | --- | --- |
+| [Expo Simulators](#expo-simulators) | iOS and Android | Works out of the box |
+| Limrun | iOS and Android | `@agent-device/router` |
+| Revyl | iOS and Android | `@agent-device/router` |
+| ADC | Android, including Android TV | `@agent-device/router` |
+| run.cloud | iOS and Android | `@agent-device/router` |
+| Your own device pool, through Simlock | The devices in your pool | An explicit `--vendor` |
+
+All DeviceRouter devices are virtual: simulators and emulators. There are no physical devices yet. Expo Simulators and Simlock pools need no plugin. Capabilities differ by provider:
+
+| Provider | Platform | Capabilities |
+| --- | --- | --- |
+| Expo Simulators | iOS | `app-install`, `viewer`, `startup-app-url`, `expo-go`, `metro-tunnel` |
+| Expo Simulators | Android | `app-install`, `viewer`, `startup-app-url`, `expo-go`, `google-play-services` |
+| Limrun | iOS | `app-install`, `viewer`, `startup-app-url` |
+| Limrun | Android | `app-install`, `viewer`, `startup-app-url`, `adb`, `metro-tunnel` |
+| Revyl | iOS and Android | `app-install`; no viewer and no start-time app URL |
+| ADC | Android phones and Android TV | `app-install`, `adb`, `viewer` |
+| run.cloud | iOS and Android | `viewer` |
+
+Use `--needs` with these names to require a capability, for example `--needs adb,viewer`. A Simlock pool declares its own capabilities.
+
+The router offers 30 device profiles: 21 iOS and 9 Android, covering iPhone 15 to 18 Pro Max, iPads, Apple Watch, Pixels and Android TV. Out of the box `connect cloud` routes to providers agent-device supports natively (Expo Simulators). `@agent-device/router` adds the Limrun, Revyl, ADC and run.cloud plugins in one step. The plugins from this repository match your agent-device release, and the run.cloud plugin is pinned to a release the maintainers vetted. To install run.cloud on its own, use `agent-device plugins add @run-cloud/agent-device`, which picks the vetted release. Do not use `npm install @run-cloud/agent-device`: it does not register the plugin with agent-device.
+
+`connect cloud` installs `@agent-device/router` and keeps its vendor plugins installed. When one of them is missing, it installs them after sign-in and prints one progress line on stderr. A vendor you already installed keeps its version. Removing a single vendor is not supported: the next `connect cloud` installs it again. If the install fails, for example offline or without npm, `connect cloud` prints the command to run on stderr and books from the providers it already has. Copy that command as printed: a source build adds a release tag to it. The JSON output does not change.
+
+### Capture an iOS app screenshot for a pull request
+
+Replace `./build/Example.app` with your extracted iOS simulator build and `com.example.app` with its bundle ID.
+
+```bash
+npm install -g agent-device@latest
+agent-device auth login
+agent-device connect cloud --platform ios --needs app-install --max-minutes 10 --max-usd 0.50 --session quickstart
+agent-device install com.example.app ./build/Example.app --session quickstart
+agent-device open com.example.app --session quickstart
+agent-device snapshot -i --session quickstart
+agent-device screenshot ./screen.png --session quickstart
+agent-device disconnect --session quickstart
+```
+
+`--max-minutes` limits how long a session runs, and the cloud service accepts 5 minutes or more; `--max-usd` caps what it can charge. Always run `disconnect`: a session that isn't disconnected bills until its time limit. A session settles on a confirmed `disconnect`; an unconfirmed stop can leave it running until the router's sweep or its deadline ends it, and the charge stays capped by the session's hold.
+
+For CI, put an API key (`dr_live_…`) from the dashboard in `AGENT_DEVICE_CLOUD_API_KEY` instead of running `auth login`. Save `screen.png` as a job artifact. Put the disconnect command in a cleanup step that runs even if a test fails.
+
+Each session costs the provider's list price per minute, with no markup. Prepaid balance. [See pricing](https://router.agent-device.dev/pricing). For every `connect cloud` option and failure reason, see [Rent a cloud device](/docs/commands#rent-a-cloud-device).
+
+### Metro hot reload
+
+With a local daemon and a Limrun device, start Metro in your project and run `agent-device open <app> --metro-port 8085` after `connect cloud`. Substitute your port. The client verifies the project before opening the app. No public tunnel is needed. Close or disconnect to remove the route. The capability table above lists what the cloud catalog schedules on, so `metro-tunnel` does not appear for Limrun iOS even though `--metro-port` forwards Metro there.
+
+- **Limrun Android:** verified live with a development client and Metro over `adb reverse`.
+- **Limrun iOS:** verified live. `--metro-port` forwards `localhost:<port>` through the instance's destination tunnel with network inspection off. Network capture uses the same tunnel, so a session that already captures traffic must route Metro through it. See [local Metro on Limrun](/docs/limrun#connect-an-app-to-local-metro).
+- **Expo Simulators iOS:** verified live. Run the app in Expo Go and start Metro with `expo start --tunnel`.
+- **Expo Simulators Android:** not offered.
+
+## Bring your own account
+
+Pick the provider whose account and devices you use:
 
 - [BrowserStack](/docs/browserstack): Android and iOS App Automate sessions over WebDriver. Install the `@agent-device/browserstack` plugin first.
 - [AWS Device Farm](/docs/aws-device-farm): Android and iOS remote-access sessions through AWS. Install the `@agent-device/aws-device-farm` plugin first.
@@ -96,9 +173,22 @@ agent-device connect runcloud --platform ios
 
 Use `--platform android` for an Android emulator. For the devices, app installation, and supported commands, see the plugin's [README](https://github.com/newly-app/run-cloud-agent-device#readme). Report plugin problems in [its repository](https://github.com/newly-app/run-cloud-agent-device/issues).
 
+## Mobilebox
+
+[Mobilebox](https://mobilebox.dev) runs cloud Android phones. Its provider is the [`mobilebox`](https://github.com/mobilebox-dev/mobilebox/tree/main/packages/agent-device) package's plugin (`mobilebox/agent-device`), which Mobilebox maintains. Install the plugin, then connect with a Mobilebox API key:
+
+```bash
+agent-device plugins add mobilebox
+export MOBILEBOX_API_KEY=...
+export AGENT_DEVICE_SESSION=checkout-android
+agent-device connect mobilebox
+```
+
+For the devices, app installation, and supported commands, see the plugin's [README](https://github.com/mobilebox-dev/mobilebox/tree/main/packages/agent-device#readme). Report plugin problems in [its repository](https://github.com/mobilebox-dev/mobilebox/issues).
+
 ## Expo Simulators
 
-[Expo Simulators](https://docs.expo.dev/preview/simulators/introduction/) runs Android Emulators and iOS Simulators on EAS. It is not an `agent-device` provider: an Expo Simulators session provisions its own `agent-device` daemon, and you run the same commands inside the session through `eas simulator:exec`:
+[Expo Simulators](https://docs.expo.dev/preview/simulators/introduction/) runs Android Emulators and iOS Simulators on EAS. It is not a provider you connect with your own Expo account: `agent-device connect` reaches it only through [DeviceRouter](#devicerouter). Separately, an Expo Simulators session provisions its own `agent-device` daemon, and you run the same commands inside the session through `eas simulator:exec`:
 
 ```bash
 eas simulator:exec npx agent-device@latest open com.example.app --platform ios

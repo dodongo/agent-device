@@ -8,7 +8,7 @@ import {
   primePluginConnections,
 } from '@agent-device/plugins/connection';
 import {
-  firstPartyPluginVersion,
+  vettedPluginVersion,
   pluginInstallCommand,
   pluginInstallationHint,
   type PluginReleaseDeclaration,
@@ -62,6 +62,20 @@ export function connectionLeaseProvider(
   profileLeaseProvider: string | undefined,
 ): string | undefined {
   return stored?.leaseProvider ?? profileLeaseProvider;
+}
+
+/**
+ * Prepares installed plugins before a named or profile plugin provider is primed and admitted, so
+ * its admission reads the release that matches this core. Routing providers and names the plugin
+ * catalog lacks prepare nothing; catalog probes and teardown never call it.
+ */
+export async function preparePluginProvider(
+  provider: string | undefined,
+  env: NodeJS.ProcessEnv,
+): Promise<void> {
+  // The sync moves only first-party plugins, so an unknown name fails as unknown before any install.
+  if (provider === undefined || !getProviderPluginDeclaration(provider)) return;
+  await (await import('@agent-device/plugins/plugin-sync')).prepareInstalledPlugins({ env });
 }
 
 /**
@@ -218,7 +232,7 @@ function registryPluginRecoveryHint(
   selector: string | undefined,
   coreVersion: string,
 ): string {
-  const matchedVersion = firstPartyPluginVersion(coreVersion);
+  const matchedVersion = vettedPluginVersion(declaration.package, coreVersion);
   const update = ` Reinstall it with agent-device plugins update ${declaration.package}`;
   if (selector === undefined) {
     if (matchedVersion) return `${update}.`;

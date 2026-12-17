@@ -4,8 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-
-const repo = path.resolve(import.meta.dirname, '../../..');
+import { preparePlatformPackage } from '../../../scripts/lib/platform-package-smoke.mjs';
 
 /**
  * A stand-in for the HarmonyOS HDC toolchain, installed into a directory that is the only
@@ -54,6 +53,7 @@ function hdcStubSource(logFile) {
     'else if (args[2] === "file" && args[3] === "recv") {',
     '  const destination = args[5];',
     '  if (destination.endsWith(".json")) fs.writeFileSync(destination, LAYOUT);',
+    '  else if (args[4].endsWith(".png")) fs.writeFileSync(destination, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));',
     '  else fs.writeFileSync(destination, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));',
     '  answer("FileTransfer finish");',
     '} else answer("No errors.");',
@@ -109,23 +109,8 @@ test('packed core discovers harmonyos only after the managed platform is install
   };
   const runCli = (expectedExit, ...args) => runCliWith(cliEnv, expectedExit, ...args);
   try {
-    const [packed] = JSON.parse(
-      exec('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', scratch], repo),
-    );
-    assert.ok(!packed.files.some(({ path }) => path.includes('/platform-harmonyos/')));
-    exec(
-      'pnpm',
-      ['pack', '--out', path.join(scratch, 'harmonyos.tgz')],
-      path.join(repo, 'packages/platform-harmonyos'),
-    );
-    fs.writeFileSync(path.join(scratch, 'package.json'), '{"private":true}');
-    exec('npm', [
-      'install',
-      '--ignore-scripts',
-      '--no-audit',
-      '--no-fund',
-      path.join(scratch, packed.filename),
-    ]);
+    const coreFiles = preparePlatformPackage('harmonyos', scratch, env);
+    assert.ok(!coreFiles.some(({ path }) => path.includes('/platform-harmonyos/')));
 
     // Without the plugin: a request that names the family answers the typed outcome with the
     // install command, an unfiltered request skips the family silently, and help still renders.
@@ -210,7 +195,10 @@ test('packed core discovers harmonyos only after the managed platform is install
     const shot = path.join(scratch, 'screen.png');
     const shotResult = runCliWith(toolchainEnv, 0, 'screenshot', shot, '--platform', 'harmonyos');
     assert.equal(shotResult.data.path, shot);
-    assert.deepEqual([...fs.readFileSync(shot).subarray(0, 3)], [0xff, 0xd8, 0xff]);
+    assert.deepEqual(
+      [...fs.readFileSync(shot).subarray(0, 8)],
+      [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+    );
     const pressed = runCliWith(toolchainEnv, 0, 'press', '100', '200', '--platform', 'harmonyos');
     assert.equal(pressed.data.targetKind, 'point');
     // App logs, the third command family: `logs start` asks the device for the application PID and
@@ -246,7 +234,7 @@ test('packed core discovers harmonyos only after the managed platform is install
     );
     assert.ok(
       invoked.some((line) =>
-        /^ARGS: -t stub-target shell snapshot_display -f \S+\.jpeg$/.test(line),
+        /^ARGS: -t stub-target shell uitest screenCap -p \S+\.png$/.test(line),
       ),
       `the screenshot never asked the device for a frame: ${invoked.join(' | ')}`,
     );

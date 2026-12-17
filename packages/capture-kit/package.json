@@ -31,6 +31,14 @@
       "types": "./src/capture-admission/app-log-files.ts",
       "default": "./src/capture-admission/app-log-files.ts"
     },
+    "./app-log-lifetime-id": {
+      "types": "./src/app-log-lifetime-id.ts",
+      "default": "./src/app-log-lifetime-id.ts"
+    },
+    "./app-log-read": {
+      "types": "./src/capture-admission/app-log-read.ts",
+      "default": "./src/capture-admission/app-log-read.ts"
+    },
     "./app-log-resource-recovery": {
       "types": "./src/capture-admission/app-log-resource-recovery.ts",
       "default": "./src/capture-admission/app-log-resource-recovery.ts"
@@ -114,6 +122,10 @@
     "./mobile-snapshot-semantics": {
       "types": "./src/mobile-snapshot-semantics.ts",
       "default": "./src/mobile-snapshot-semantics.ts"
+    },
+    "./network-redaction": {
+      "types": "./src/network-redaction.ts",
+      "default": "./src/network-redaction.ts"
     },
     "./observe-until": {
       "types": "./src/observe-until.ts",

@@ -1,3 +1,4 @@
+import { allowsHostDevice } from '../../../core/daemon-policy.ts';
 import { resolveCommandAndroidAvdSelection } from '../../../core/daemon-command-registry.ts';
 import type { HostEnvironment } from '@agent-device/kernel/source-value';
 import { resolveSessionRunnerLogPath } from '@agent-device/daemon-contracts/session-artifact-paths';
@@ -23,6 +24,7 @@ import {
 import {
   isApplePlatform,
   isIosFamily,
+  isAndroidAppSimulator,
   isMacOs,
   matchesPlatformSelector,
   publicPlatformString,
@@ -126,7 +128,11 @@ function sessionListInventoryResponse(
     data: {
       sessions: sessionStore
         .listRefs()
-        .filter((ref) => visibleToRequest(ref.session))
+        .filter(
+          (ref) =>
+            visibleToRequest(ref.session) &&
+            (!isAndroidAppSimulator(ref.session.device) || allowsHostDevice(req)),
+        )
         .map((ref) => publicSessionInfo(ref, sessionStore)),
     },
   };
@@ -248,6 +254,7 @@ function inventoryDeviceQuery(
       env,
     ),
     androidSerialAllowlist: resolveSortedAndroidSerialAllowlist(flags ?? {}, env),
+    ...(allowsHostDevice(req) ? { includeAppSimulators: true as const } : {}),
   };
 }
 
@@ -302,6 +309,16 @@ async function capabilitiesInventoryResponse(params: {
       ...(device.platform === 'android' && commandIsAvailableFromFacts('press', facts)
         ? { targetReadiness: { press: 'bounded-geometry' } }
         : {}),
+      // `clipboard` lists under one command name, but its two halves ride independent routes on
+      // Android (#2685): the write needs the build's `cmd clipboard` shell command and the read
+      // needs the test IME active. A shell-capable device opened without the IME therefore still
+      // lists `clipboard`, and a caller needs these keys to tell a write-only target from a
+      // readable one. Projected from the same facts admission reads, one fact per leg.
+      ...(commandIsAvailableFromFacts('clipboard', facts)
+        ? {
+            clipboardActions: clipboardActionsFromFacts(facts),
+          }
+        : {}),
       availableCommands: listRuntimeFactCommands().filter((command) => {
         // A session that already owns an app identity answers appstate itself, so it stays
         // available even when the sessionless runtime probe cannot see a foreground app. The
@@ -317,6 +334,20 @@ async function capabilitiesInventoryResponse(params: {
       }),
     },
   };
+}
+
+/**
+ * Which `clipboard` halves this device admits, read from the same facts admission reads: the
+ * command stays in `availableCommands` when either leg is admitted, and these keys name the legs
+ * so a caller never has to guess which one a listed `clipboard` can run.
+ */
+function clipboardActionsFromFacts(facts: RuntimeFacts<PlatformRuntimeOperations> | undefined): {
+  read: boolean;
+  write: boolean;
+} {
+  const admitted = (operation: RuntimeOperationKey<PlatformRuntimeOperations>) =>
+    facts?.operations[operation]?.available === true;
+  return { read: admitted('readClipboard'), write: admitted('writeClipboard') };
 }
 
 function ownerRefusesSessionAppState(

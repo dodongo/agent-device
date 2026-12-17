@@ -239,11 +239,14 @@ test.for(['early exit', 'timeout'] as const)(
       ]),
     );
     pause.mockImplementation(async (ms) => {
+      assert.ok(paths && child);
       if (advanced) {
+        // Past the deadline, every wait is the teardown's wait for this child to leave. The fake
+        // clock moves only after the exit lands, or a SIGKILL budget elapses before delivery.
+        await child.exited;
         now += ms;
         return;
       }
-      assert.ok(paths && child);
       await awaitFile(path.join(paths.baseDir, 'registration-held'));
       if (failure === 'early exit') {
         process.kill(child.pid, 'SIGTERM');
@@ -851,6 +854,63 @@ test('a proxy upstream takeover goes to its onTakeover callback, not stderr', as
     assert.equal(stderrCapture.read().includes('Replacing daemon'), false);
   } finally {
     stderrCapture.restore();
+    await closeLoopbackServer(http.server);
+  }
+});
+
+test.for(['dead', 'recycled'])(
+  'proxy recovery replaces a %s registration even when its HTTP port still answers',
+  async (kind, t) => {
+    if (await skipWhenLoopbackUnavailable(t)) return;
+    const paths = resolveDaemonPaths(mkdtempForTestSync('proxy-dead-owner-'));
+    const previous = await startHttpDaemonFixture({ devices: [] });
+    const replacement = await startHttpDaemonFixture({ devices: [] });
+    try {
+      fs.writeFileSync(
+        paths.infoPath,
+        JSON.stringify({
+          ...fields(previous.port),
+          pid: kind === 'dead' ? 999_999_999 : process.pid,
+          processStartTime:
+            process.platform === 'win32'
+              ? '000000000000000000001'
+              : observationIdentity.startTime?.startsWith('linux:')
+                ? 'linux:1'
+                : 'posix:1000',
+        }),
+      );
+      spawn.mockImplementation(
+        planRegisteredDaemonLaunches([
+          { kind: 'registered', paths, fields: fields(replacement.port) },
+        ]),
+      );
+      pause.mockImplementation(async () => await actualRetry.sleep(10));
+      const result = await ensureProxyUpstreamDaemon({
+        stateDir: paths.baseDir,
+        host: createTestHostEnvironment(),
+      });
+      assert.equal(result.httpPort, replacement.port);
+      assert.equal(spawn.mock.calls.length, 1);
+    } finally {
+      await closeLoopbackServer(previous.server);
+      await closeLoopbackServer(replacement.server);
+    }
+  },
+);
+
+test('a responsive proxy candidate with an unknown lifetime is refused without a launch', async (t) => {
+  if (await skipWhenLoopbackUnavailable(t)) return;
+  const paths = resolveDaemonPaths(mkdtempForTestSync('proxy-unproven-'));
+  const http = await startHttpDaemonFixture({ devices: [] });
+  try {
+    fs.writeFileSync(paths.infoPath, JSON.stringify({ ...fields(http.port), pid: process.pid }));
+    await assert.rejects(
+      ensureProxyUpstreamDaemon({ stateDir: paths.baseDir, host: createTestHostEnvironment() }),
+      (error: unknown) =>
+        error instanceof AppError && error.details?.reason === 'daemon_registration_unproven',
+    );
+    assert.equal(spawn.mock.calls.length, 0);
+  } finally {
     await closeLoopbackServer(http.server);
   }
 });

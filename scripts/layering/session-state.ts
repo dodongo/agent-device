@@ -72,7 +72,8 @@ export const SESSION_STATE_FIELD_OWNERS: Readonly<Record<string, readonly string
     'packages/daemon/src/sessions/session-lifecycle/internal/session-open-state.ts',
   ],
   // How the app was bound: the open-state publisher sets `attached` when it commits a snapshot-first
-  // attach and clears it on a targeted open, so close terminates only an app a session opened.
+  // attach, sets `url-lookup` when a deep-link open resolved the app from the URL alone, and clears
+  // it on a targeted open, so close terminates only an app a session opened.
   appProvenance: ['packages/daemon/src/sessions/session-lifecycle/internal/session-open-state.ts'],
   appLog: ['packages/daemon/src/resources/app-log-session-resource.ts'],
   appLogFailure: ['packages/daemon/src/resources/app-log-session-resource.ts'],
@@ -118,6 +119,8 @@ export const STORE_OWNED_SESSION_STATE_FIELDS: ReadonlySet<string> = new Set([
   // #4585: `SessionStore.updateOpenDevice` records the launch identity of the boot above in the
   // same write. Close compares it with the current emulator process before it stops the device.
   'androidLaunchIdentity',
+  // The same lifetime-checked device transition commits the route that teardown releases.
+  'metroForward',
   // #4237: `close` marks a session it keeps through `SessionStore.markCloseEffectsUnconfirmed`.
   'closeEffectsUnconfirmed',
   'createdAt',

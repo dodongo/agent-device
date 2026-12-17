@@ -59,7 +59,7 @@ Recovery:
   A target that should be gone/disappear: use wait absent <selector>; wait exists ... is rejected in favor of the plain selector wait.
   Keyboard visible over the next target: a tap point under a measured keyboard frame returns tap_keyboard_occludes_target. Press a visible Hide Keyboard key or the app's dismissal control. In apps that support drag dismissal, use gesture pan from inside the scrollable content. Use keyboard enter only to send Return. Missing keyboard nodes never prove absence. A raw coordinate behind the keys taps anyway and reports a warning.
   Target covered by other visible UI: refused with target_covered. When the occlusion scan identified the covering element, error.details.coveredBy and the hint name it (role, label, rect); the cover is diagnosis only -- never target its ref. Follow the hint's recovery: dismiss or close the cover only when it is dismissible (sheet, dialog, alert); under a persistent bar (tab bar, toolbar, navigation bar, bottom navigation) use a different visible target or inspect with snapshot/screenshot before retrying.
-  iOS hit test (iPhone and iPad): a ref or selector press first checks what a touch at its point reaches, so a cover the snapshot missed also refuses with target_covered, not dispatched. The hint names the cover by label or identifier; an unnamed cover has only its rect. target_receiver_unconfirmed means the check could not tell: take a fresh snapshot -i and retry; if it refuses again, inspect with screenshot. A coordinate press skips this check, so use one only at a point the screenshot shows uncovered. find ... click, guarded replay steps and Maestro replay taps also skip it.
+  iOS hit test (iPhone and iPad): a ref or selector press first checks what a touch at its point reaches, so a cover the snapshot missed also refuses with target_covered, not dispatched. The hint names the cover by label or identifier; an unnamed cover has only its rect. target_receiver_unconfirmed means the check could not tell. If an unnamed target is clipped at a scroll edge, scroll it fully into view first. Take a fresh snapshot -i and retry; if it refuses again, inspect with screenshot. A coordinate press skips this check, so use one only at a point the screenshot shows uncovered. find ... click, guarded replay steps and Maestro replay taps also skip it.
   Sparse or recovered accessibility snapshot: use screenshot as visual truth, leave the bad screen if needed, then retry snapshot -i.
   Non-hittable success hint: verify with the settled diff or snapshot; retarget by a better ref/selector if the UI did not change.
 
@@ -75,21 +75,24 @@ export const debuggingHelpTopics = {
 Use this when behavior fails, hangs, times out, throws alerts, or needs runtime evidence.
 
 Logs:
-  Keep log windows small. Prefer clear, mark, reproduce, then path.
-    agent-device logs clear --restart
+  Keep log windows small. Prefer clear, mark, reproduce, then read:
+    agent-device logs clear --restart --json
     agent-device logs mark "before diagnostics retry"
     agent-device press 'id="load-diagnostics"'
-    agent-device logs path
-  Do not cat a full stale log into agent context. Open or grep only the relevant window when needed.
+    agent-device logs read 100 <cursor> --json
+  logs start, logs clear, and logs mark return a cursor when the app-log file can be read. Pass it to logs read to get only the lines written after that command, then pass each page's endCursor to continue. Entries always carry kind (log, mark, raw) and raw; log entries add level, source, and message when parsed. logs read starts and stops nothing.
+  Do not cat a full stale log into agent context. When the daemon is local and you want to grep the file directly, run logs path to print the daemon-side file path.
   logs clear --restart is the compact command to clear old logs and start a fresh capture; do not split it into logs stop, logs clear, logs start.
   On iOS simulators, logs scope by bundle id and resolved app executable, so use this instead of raw simctl log stream predicates.
   On iOS physical devices, logs start and logs clear --restart relaunch the session app through devicectl process launch --console so stdout/stderr can be captured; logs start reports relaunched: true. logs stop ends the app.
+  On apksim, logs start first writes the lines the running app already logged, then follows the app across relaunches. It mutes the simulator tags that repeat typed text. After the app crashes, commands and logs doctor name the crash report.
   For iOS simulator launch-time stdout/stderr, use --launch-console on the direct app launch:
     agent-device open MyApp --platform ios --relaunch --launch-console ./artifacts/app.console.log
   --launch-console is only for local or Limrun iOS simulator app launches, not URL opens.
 
 Network:
-  Use network dump for recent session HTTP traffic parsed from app logs.
+  Use network dump for recent session HTTP traffic. It reads the live Limrun tunnel capture when one runs,
+  else the session app log, or the browser request history on web.
     agent-device network dump --include headers
     agent-device network dump 20 --include all
   Use this instead of logs path when the question is request/response metadata.
@@ -141,9 +144,9 @@ Alerts:
   Do not use settings permission to answer a dialog already on screen. Reserve settings permission for setup/resetting permission state before a flow.
 
 Diagnostics and traces:
-  A failed command prints one summary line first and again last on stderr: Error (CODE), the message, whether the action reached the device when that is known, and a Next step. Follow the Next step. Live progress and --debug output can print before the first copy; the last line is always the summary.
+  When stderr is not a terminal, a failed command prints one summary line first and again last on stderr: Error (CODE), the message, whether the action reached the device when that is known, and a Next step. Follow the Next step. Live progress and --debug output can print before the first copy; the last line is always the summary. In a terminal, the error prints once as separate lines: a blank line, Error, Code, the dispatch fact when known, Next (each link on its own line), and Log last. An agent that runs the CLI in a terminal should read --json.
   "May have reached the device" means the action can already have run. Run snapshot to check the screen before you retry it. "Not dispatched" means a retry is safe. A summary with neither does not prove the action did not run; check the screen before you retry an action.
-  The Log line between the two summary lines names the failing request's diagnostics file. Use --json to read hint, logPath, and details.dispatched.
+  The Log line names the failing request's diagnostics file. Use --json to read hint, logPath, and details.dispatched.
   Use --debug for the raw error details and the daemon log tail.
   Use AGENT_DEVICE_EXEC_TRACE=1 when you need host-tool spawn timing without full debug streaming; it flushes the full request diagnostics file on successful requests that spawn host tools.
   Open output includes Session state; JSON also includes runnerLogPath and requestLogPath.
@@ -209,7 +212,7 @@ React Native internals:
 
 export const qaReportHelpTopics = {
   accessibility: {
-    summary: 'Whole-app accessibility review with audit and device-setting checks',
+    summary: 'Whole-app accessibility review with audit and screen-reader checks',
     body: `agent-device help accessibility
 
 Use this when asked for an accessibility review, a11y audit, or a screen-reader or touch-target check of an app.
@@ -217,7 +220,7 @@ Use this when asked for an accessibility review, a11y audit, or a screen-reader 
 Scope:
   Audit findings are advisory heuristics. Audit checks touch-target size, missing accessible names, controls of one role that share one accessible name, and covered controls.
   On Android, audit also prints an estimated TalkBack swipe order. It is an estimate, not observed TalkBack behavior.
-  This tool does not measure color contrast or iOS focus order, and does not give a compliance verdict. Do not claim compliance.
+  Use voiceover to read spoken labels in an iOS 27 or later Apple runner session. Audit gives findings for review. Do not claim compliance.
 
 Loop for each screen:
   1. Open the app: agent-device open <app>. Run mkdir -p ./a11y-output once.
@@ -245,8 +248,12 @@ Additional manual checks:
   Dark mode: first note the current mode from a screenshot. Then run agent-device settings appearance dark, then screenshot each key screen. Look for low-contrast text and icons by eye.
     At the end, set the noted mode again. For example, if the noted mode was light, run agent-device settings appearance light.
   If settings refuses on this device, such as a physical iPhone, list large text and dark mode as not done.
-  Screen reader order and labels: on Android, compare audit's estimated TalkBack order with the visual order. On iOS, read agent-device snapshot (without -i) from top to bottom. The order must match the visual order.
-    Report an order problem as a likely problem to check with the screen reader on a device, not as a confirmed failure.
+  Screen reader order and labels: on Android, compare audit's estimated TalkBack order with the visual order. Check suspected order problems with TalkBack on the device.
+    On iOS 27 or later, run agent-device voiceover --json. If VoiceOver is off, turn it on in Settings > Accessibility > VoiceOver and return to the app.
+    To move forward, run agent-device keyboard press right --modifiers control,option. Use left to move back. Use space to activate only on physical devices.
+    After each step, run agent-device voiceover --json. If speech is missing or stale, repeat the read without sending another key. Compare the speech with the expected order, name, role, and state.
+    If the device cannot run voiceover, use snapshot to check the order of the elements in the tree. Report VoiceOver order as unchecked.
+    Run agent-device close when the test ends. If you changed the VoiceOver setting, restore it on the device. For details, run agent-device help voiceover.
     Audit reports a name that controls of one role share. Check by hand that each label names its target ("Save Lemon Herb Rice", not "Save"), even when it is unique, and that controls of different roles do not share one name. A control must expose its state (selected, checked, disabled).
   Gesture-only actions: every swipe or long-press action needs another way to reach it, such as a visible control or an accessibility action.
     On the iOS simulator, agent-device snapshot -i --actions names the custom actions that a merged element hides.

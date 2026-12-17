@@ -17,7 +17,8 @@ import {
   getDiagnosticsMeta,
   updateDiagnosticsScope,
 } from '@agent-device/host-kit/diagnostics';
-import type { DaemonRequest } from '../core/daemon-request.ts';
+import type { ReplaySuiteRecordingArtifact } from '@agent-device/contracts/replay';
+import type { DaemonInvokeFn, DaemonRequest } from '../core/daemon-request.ts';
 import type { SessionStore } from '../core/session-store.ts';
 import { scopeRequestSession } from '../sessions/request-admission.ts';
 import { resolveEffectiveSessionName } from '../sessions/session-routing.ts';
@@ -127,6 +128,25 @@ function sessionSelectorOpenHint(
   return hint.length <= 350 ? hint : undefined;
 }
 
+/** The suite can fail while writing an attempt result or later, while releasing device bindings. */
+export async function reportSuiteRecordingsOnFailure(
+  req: DaemonRequest,
+  handle: DaemonInvokeFn,
+): Promise<DaemonResponse> {
+  const suiteRecordingOutputs = new Map<string, ReplaySuiteRecordingArtifact>();
+  const response = await handle({ ...req, internal: { ...req.internal, suiteRecordingOutputs } });
+  if (response.ok) return response;
+  const recordingArtifacts = [...suiteRecordingOutputs.values()].flatMap(
+    ({ session, fileName, artifactId }) => (artifactId ? [{ session, fileName, artifactId }] : []),
+  );
+  if (recordingArtifacts.length === 0) return response;
+  const { error } = response;
+  return {
+    ok: false,
+    error: { ...error, details: { ...error.details, recordingArtifacts } },
+  };
+}
+
 export function finalizeDaemonResponse(
   req: DaemonRequest,
   response: DaemonResponse,
@@ -170,6 +190,12 @@ function finalizeFailureResponse(
     response.error.hint ??
     (typeof response.error.details?.hint === 'string' ? response.error.details.hint : undefined);
   const hint = sessionSelectorOpenHint(req, code, existingHint) ?? existingHint;
+  // A string is the legacy top-level summary; a list stays in `details` as the handler set it.
+  const legacySupportedOn =
+    response.error.supportedOn ??
+    (typeof response.error.details?.supportedOn === 'string'
+      ? response.error.details.supportedOn
+      : undefined);
   const normalizedError = normalizeError(
     new AppError(code, response.error.message, {
       ...(response.error.details ?? {}),
@@ -182,11 +208,7 @@ function finalizeFailureResponse(
         (typeof response.error.details?.retriable === 'boolean'
           ? response.error.details.retriable
           : undefined),
-      supportedOn:
-        response.error.supportedOn ??
-        (typeof response.error.details?.supportedOn === 'string'
-          ? response.error.details.supportedOn
-          : undefined),
+      ...(legacySupportedOn === undefined ? {} : { supportedOn: legacySupportedOn }),
     }),
     {
       diagnosticId: details.diagnosticId,

@@ -7,7 +7,7 @@ import type {
 import { SCROLL_REASONS } from './scroll-reasons.ts';
 import { defineStringEnum } from './string-enum.ts';
 import { isViewportRootNode } from './snapshot-visibility.ts';
-import type { Rect, SnapshotNode } from '@agent-device/kernel/snapshot';
+import type { Point, Rect, SnapshotNode } from '@agent-device/kernel/snapshot';
 import type { ScrollExecutionOptions, ScrollReleaseBehavior } from './scroll-command.ts';
 
 // What a caller may ASK for, as opposed to `ScrollDirection` (what the gesture resolves to):
@@ -105,7 +105,14 @@ export type ScrollGestureOptions = {
   referenceWidth: number;
   referenceHeight: number;
   /**
-   * The scroll container the swipe is meant for, in the reference frame's own zero-origin space.
+   * Where the reference frame sits in the space the caller dispatches. The planner subtracts
+   * this from `container`, plans inside the zero-origin frame, then adds it to every endpoint.
+   * Omit it when that frame already starts at (0, 0).
+   */
+  referenceOrigin?: Point;
+  /**
+   * The scroll container the swipe is meant for, in the same space as `referenceOrigin`
+   * (the frame's own zero-origin space when the origin is omitted).
    * Both endpoints stay strictly inside its intersection with the padded frame (#2714): a span
    * that already fits is unchanged, one that leaves it is moved in, and one longer than it is
    * shortened. A container the padding leaves nothing of along the scrolled axis gets the padded
@@ -161,6 +168,11 @@ export const DEFAULT_SCROLL_AMOUNT = 0.6;
 // Pixel 7's height, 6.9% of an iPhone's with a Dynamic Island) pulls the notification shade or
 // Notification Center down instead of scrolling. 10% clears both with margin (#1781 A1).
 const DEFAULT_EDGE_PADDING_FRACTION = 0.1;
+// Bottom bars, tab bars, docks and floating composers sit in the outer ~20% of the screen and take
+// the touch a swipe starts on, so the list under them never moves: an iPhone 17 Pro's default
+// `scroll down` started at y=721 of 874, inside a 714-770 composer. The swipe keeps its length and
+// shifts until its start point is clear of this band, as far as the edge padding allows.
+const DEFAULT_SWIPE_START_BAND_FRACTION = 0.2;
 // Edge presets stay close to the system gesture boundary without emitting edge coordinates.
 const SWIPE_PRESET_EDGE_MARGIN_PX = 8;
 // A swipe kept inside a container stays this far off its edges, so the drag never starts on the
@@ -169,6 +181,16 @@ const SCROLL_CONTAINER_EDGE_INSET = 8;
 
 export function buildScrollGesturePlan(options: ScrollGestureOptions): ScrollGesturePlan {
   const direction = options.direction;
+  const originX = options.referenceOrigin?.x ?? 0;
+  const originY = options.referenceOrigin?.y ?? 0;
+  const container =
+    options.container === undefined
+      ? undefined
+      : {
+          ...options.container,
+          x: options.container.x - originX,
+          y: options.container.y - originY,
+        };
   const vertical = direction === 'up' || direction === 'down';
   const axisLength = vertical ? options.referenceHeight : options.referenceWidth;
   const crossLength = vertical ? options.referenceWidth : options.referenceHeight;
@@ -182,14 +204,20 @@ export function buildScrollGesturePlan(options: ScrollGestureOptions): ScrollGes
   const travelPixels = Math.max(1, Math.min(requestedPixels, maxTravelPixels));
   const halfTravel = Math.round(travelPixels / 2);
   const axisCenter = Math.round(axisLength / 2);
+  const shift = swipeStartShift(
+    { axisStart: axisCenter - halfTravel, axisEnd: axisCenter + halfTravel },
+    startsAtLaneLow(direction),
+    axisLength,
+    edgePadding,
+  );
   const unclamped = {
-    axisStart: axisCenter - halfTravel,
-    axisEnd: axisCenter + halfTravel,
+    axisStart: axisCenter - halfTravel + shift,
+    axisEnd: axisCenter + halfTravel + shift,
     cross: Math.round(crossLength / 2),
   };
   const crossPadding = scrollEdgePadding(crossLength);
-  const lane = options.container
-    ? keepSwipeInContainer(unclamped, options.container, vertical, {
+  const lane = container
+    ? keepSwipeInContainer(unclamped, container, vertical, {
         axis: { min: edgePadding, max: axisLength - edgePadding },
         cross: { min: crossPadding, max: crossLength - crossPadding },
         crossFrame: { min: 0, max: crossLength },
@@ -198,9 +226,13 @@ export function buildScrollGesturePlan(options: ScrollGestureOptions): ScrollGes
   const laneLength = lane.axisEnd - lane.axisStart;
   // Centring rounds an odd span up by one, so only a lane shorter than the travel itself is short.
   const shortened = laneLength < travelPixels;
+  const endpoints = laneEndpoints(direction, lane);
   return {
     direction,
-    ...laneEndpoints(direction, lane),
+    x1: endpoints.x1 + originX,
+    y1: endpoints.y1 + originY,
+    x2: endpoints.x2 + originX,
+    y2: endpoints.y2 + originY,
     referenceWidth: options.referenceWidth,
     referenceHeight: options.referenceHeight,
     amount: options.amount,
@@ -219,8 +251,36 @@ function laneEndpoints(
     ? { x: lane.cross, y: lane.axisStart }
     : { x: lane.axisStart, y: lane.cross };
   const high = vertical ? { x: lane.cross, y: lane.axisEnd } : { x: lane.axisEnd, y: lane.cross };
-  const [start, end] = direction === 'up' || direction === 'left' ? [low, high] : [high, low];
+  const [start, end] = startsAtLaneLow(direction) ? [low, high] : [high, low];
   return { x1: start.x, y1: start.y, x2: end.x, y2: end.y };
+}
+
+function startsAtLaneLow(direction: ScrollDirection): boolean {
+  return direction === 'up' || direction === 'left';
+}
+
+/**
+ * How far the lane moves along its axis so its start point leaves the outer start band, without
+ * moving either end into the edge padding. A lane the padding already fills (a saturated scroll) or
+ * a lane that already starts clear of the band stays where it is. The Swift runner mirrors this in
+ * `runnerSwipeStartShift`.
+ */
+function swipeStartShift(
+  lane: Pick<SwipeLane, 'axisStart' | 'axisEnd'>,
+  startsLow: boolean,
+  axisLength: number,
+  edgePadding: number,
+): number {
+  const startBand = Math.max(
+    edgePadding,
+    Math.round(axisLength * DEFAULT_SWIPE_START_BAND_FRACTION),
+  );
+  if (startsLow) {
+    const wanted = Math.max(0, startBand - lane.axisStart);
+    return Math.min(wanted, Math.max(0, axisLength - edgePadding - lane.axisEnd));
+  }
+  const wanted = Math.min(0, axisLength - startBand - lane.axisEnd);
+  return Math.max(wanted, Math.min(0, edgePadding - lane.axisStart));
 }
 
 type SwipeLane = { axisStart: number; axisEnd: number; cross: number };
@@ -257,10 +317,12 @@ function keepSwipeInContainer(
   const crossBand =
     insetContainerRange(crossStart, crossSize, padded.cross) ??
     insetContainerRange(crossStart, crossSize, padded.crossFrame);
-  if (!band || !crossBand) return lane;
+  if (!band) return lane;
 
+  // An extremely narrow cross-axis band may have no inset points. Preserve the padded
+  // cross coordinate in that case, but still constrain travel on the scrolling axis.
   const cross =
-    lane.cross >= crossBand.min && lane.cross <= crossBand.max
+    !crossBand || (lane.cross >= crossBand.min && lane.cross <= crossBand.max)
       ? lane.cross
       : Math.round((crossBand.min + crossBand.max) / 2);
   const length = lane.axisEnd - lane.axisStart;
@@ -652,7 +714,7 @@ type NormalizedScrollOptions = {
   amount?: number;
   pixels?: number;
   durationMs?: number;
-  preferProvidedPixels?: boolean;
+  pixelPolicy?: 'planned' | 'constrained-vertical';
 };
 
 export function normalizeAppleScrollResultWithResolvedFrame(
@@ -679,8 +741,11 @@ export function normalizeAppleScrollResultWithResolvedFrame(
   return normalizeAppleScrollResult(runnerResult, {
     amount: options?.amount,
     pixels: plan.pixels,
+    pixelPolicy:
+      options?.containerRect && (direction === 'up' || direction === 'down')
+        ? 'constrained-vertical'
+        : 'planned',
     durationMs: config?.includeDuration ? options?.durationMs : undefined,
-    preferProvidedPixels: true,
   });
 }
 
@@ -741,7 +806,12 @@ function selectScrollTravelPixels(
   horizontalTravel: number | undefined,
   verticalTravel: number | undefined,
 ): number | undefined {
-  if (options?.preferProvidedPixels && options.pixels !== undefined) return options.pixels;
+  if (options?.pixelPolicy && options.pixels !== undefined) {
+    // Centering an odd span can round it up. Only shorten the reported travel.
+    return options.pixelPolicy === 'constrained-vertical' && verticalTravel !== undefined
+      ? Math.min(options.pixels, verticalTravel)
+      : options.pixels;
+  }
   if (horizontalTravel !== undefined && horizontalTravel > 0) return horizontalTravel;
   if (verticalTravel !== undefined && verticalTravel > 0) return verticalTravel;
   return undefined;

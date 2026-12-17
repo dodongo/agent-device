@@ -1,5 +1,10 @@
+import {
+  assertHostDevice,
+  allowsHostDevice,
+  REMOTE_HOST_INPUT_REASONS,
+} from '../core/daemon-policy.ts';
 import type { DeviceInfo } from '@agent-device/kernel/device';
-import { AppError, type ReasonTable } from '@agent-device/kernel/errors';
+import { AppError } from '@agent-device/kernel/errors';
 import { INTERNAL_COMMANDS } from '@agent-device/command-registry/catalog';
 import { validateAndNormalizeBatchSteps } from '@agent-device/command-registry/batch';
 import { DEFAULT_BATCH_MAX_STEPS } from '@agent-device/contracts/command';
@@ -12,15 +17,6 @@ import {
   shouldPreferExplicitDeviceOverExistingSession,
 } from '../core/daemon-command-registry.ts';
 import { remoteScriptOpen } from '../core/session-script-publication-capability.ts';
-
-const REMOTE_HOST_INPUT_REASONS = {
-  // A remote request supplied a host path or other host input (`details.field`), which a remote
-  // daemon refuses.
-  denied: { reason: 'REMOTE_HOST_INPUT_DENIED' },
-  // A remote request tried to use the managed browser on the daemon host, which cannot enforce a
-  // public-network-only policy.
-  webPublicNetworkUnenforced: { reason: 'REMOTE_WEB_PUBLIC_NETWORK_UNENFORCED' },
-} as const satisfies ReasonTable<'remote daemon'>;
 
 const HOST_PATH_FIELDS = [
   'sessionSaveScript',
@@ -39,7 +35,7 @@ const HOST_PATH_FIELDS = [
 /** Remote callers choose client destinations; only the daemon chooses host output paths. */
 export function restrictRemoteHostInputs(request: DaemonRequest): DaemonRequest {
   if (!request.internal?.publicNetworkOnly) return request;
-  const { cwd: _cwd, ...meta } = request.meta ?? {};
+  const { cwd: _cwd, metroProjectRoot: _metroProjectRoot, ...meta } = request.meta ?? {};
   const command = request.command;
   const fields = [request.flags, request.input, request.runtime];
   assertRemoteHostToolingInputs(request, fields);
@@ -227,9 +223,10 @@ function remoteHostInputDenied(field: string, hint = REMOTE_HOST_INPUT_HINT): Ap
   });
 }
 
-function assertRemoteWebDeviceAdmitted(request: DaemonRequest, device: DeviceInfo): void {
+function assertRemoteDeviceAdmitted(request: DaemonRequest, device: DeviceInfo): void {
+  assertHostDevice(request, device);
   if (!request.internal?.publicNetworkOnly) return;
-  if (device.platform !== 'web' || request.command === 'close') return;
+  if (request.command === 'close' || device.platform !== 'web') return;
   throw new AppError(
     'UNSUPPORTED_OPERATION',
     'The managed web browser cannot enforce public-network-only access for remote requests.',
@@ -237,22 +234,22 @@ function assertRemoteWebDeviceAdmitted(request: DaemonRequest, device: DeviceInf
   );
 }
 
-export function assertRemoteWebSessionAdmitted(req: DaemonRequest, session?: SessionState): void {
-  if (!session || !req.internal?.publicNetworkOnly || isDetachedFromSessionDevice(req)) return;
+export function assertRemoteSessionAdmitted(req: DaemonRequest, session?: SessionState): void {
+  if (!session || allowsHostDevice(req) || isDetachedFromSessionDevice(req)) return;
   const selectsOtherDevice =
     shouldPreferExplicitDeviceOverExistingSession(req) &&
     hasExplicitDeviceSelector(req.flags) &&
     listSessionSelectorConflicts(session, req.flags).length > 0;
-  if (!selectsOtherDevice) assertRemoteWebDeviceAdmitted(req, session.device);
+  if (!selectsOtherDevice) assertRemoteDeviceAdmitted(req, session.device);
 }
 
-export function withRemoteWebAdmission(
+export function withRemoteDeviceAdmission(
   request: DaemonRequest,
   admitPin: ((device: DeviceInfo) => void) | undefined,
 ): ((device: DeviceInfo) => void) | undefined {
-  if (!request.internal?.publicNetworkOnly) return admitPin;
+  if (allowsHostDevice(request)) return admitPin;
   return (device) => {
-    assertRemoteWebDeviceAdmitted(request, device);
+    assertRemoteDeviceAdmitted(request, device);
     admitPin?.(device);
   };
 }

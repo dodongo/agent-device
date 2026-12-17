@@ -58,7 +58,7 @@ extension RunnerTests {
       accessibilityHealth: .healthy
     ))
     let application = unsafeBitCast(TapApplicationFixture(), to: XCUIApplication.self)
-    let restore = try replaceSimulatorTouchPreparation(noMatchingTouchscreen: true) { _, _, failure, _ in
+    let restore = try replaceSimulatorTouchPreparation(noMatchingTouchscreen: true) { _, _, _, failure, _ in
       failure.pointee = Self.stubbedSimulatorHIDTapFailure as NSString
       return nil
     }

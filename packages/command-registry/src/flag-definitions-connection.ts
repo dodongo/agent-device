@@ -40,7 +40,8 @@ export const CONNECTION_FLAG_DEFINITIONS: readonly FlagDefinition[] = [
     names: ['--daemon-base-url'],
     type: 'string',
     usageLabel: '--daemon-base-url <url>',
-    usageDescription: 'Explicit remote HTTP daemon base URL (skip local daemon discovery/startup)',
+    usageDescription:
+      'Explicit remote HTTP daemon base URL. Skips local daemon startup. Health checks count toward the command timeout.',
     projectConfig: false,
     recorded: false,
   },
@@ -214,7 +215,7 @@ export const CONNECTION_FLAG_DEFINITIONS: readonly FlagDefinition[] = [
     names: ['--provider-os-version', '--os-version'],
     type: 'string',
     usageLabel: '--provider-os-version <version>',
-    usageDescription: 'Hosted cloud provider OS version, for example 17 or 14.0',
+    usageDescription: 'Provider OS version. Use --os to select a DeviceRouter offering',
     projectConfig: false,
     recorded: false,
   },
@@ -462,7 +463,8 @@ export const CONNECTION_FLAG_DEFINITIONS: readonly FlagDefinition[] = [
     min: 1,
     max: Number.MAX_SAFE_INTEGER,
     usageLabel: '--max-minutes <minutes>',
-    usageDescription: 'Connect cloud: request a maximum session duration in minutes',
+    usageDescription:
+      'Connect cloud: request a maximum session duration in minutes; the cloud service requires at least 5',
     projectConfig: false,
     recorded: false,
   },

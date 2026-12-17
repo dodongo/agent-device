@@ -16,6 +16,7 @@ import {
   locationOf,
   proxyFrontDevice,
   withLeaseAllocation,
+  withoutAccountReadiness,
 } from './cli-cloud-session.fixtures.ts';
 
 afterEach(() => {
@@ -42,7 +43,7 @@ function stubBroker(
     }
     return new Response(null, { status: 204 });
   });
-  vi.stubGlobal('fetch', fetchMock);
+  vi.stubGlobal('fetch', withoutAccountReadiness(fetchMock));
   const calls = () =>
     fetchMock.mock.calls.map(([url, init]) => ({
       method: String(init.method),
@@ -414,7 +415,7 @@ test('a forced hosted replacement whose device fails ends both allocations and k
     }
     return new Response(null, { status: 204 });
   });
-  vi.stubGlobal('fetch', fetchMock);
+  vi.stubGlobal('fetch', withoutAccountReadiness(fetchMock));
   expect((await runCliCapture(connectArgs, { env })).code).toBeNull();
   const replaced = await runCliCapture([...connectArgs, '--force'], {
     env,
@@ -499,7 +500,7 @@ function proxyFrontBroker() {
     }
     return new Response(null, { status: 204 });
   });
-  vi.stubGlobal('fetch', fetchMock);
+  vi.stubGlobal('fetch', withoutAccountReadiness(fetchMock));
   return fetchMock;
 }
 
@@ -507,12 +508,21 @@ test('a proxy front leases inside connect, probes the leased device, and the fir
   const env = cloudEnv();
   proxyFrontBroker();
   const front = withLeaseAllocation();
-  const args = [...connectArgs, '--vendor', 'provider-a', '--device', 'iPhone 17 Pro'];
+  const args = [
+    ...connectArgs,
+    '--vendor',
+    'provider-a',
+    '--device',
+    'iPhone 17 Pro',
+    '--os',
+    '26',
+  ];
   const connected = await runCliCapture(args, { env, sendToDaemon: front });
   expect(connected.code, connected.stdout).toBeNull();
   expect(connected.calls.map(({ command }) => command)).toEqual(['lease_allocate', 'settings']);
   // The front grants the requested model, not its default one.
   expect(connected.calls[0]?.flags?.device).toBe('iPhone 17 Pro');
+  expect(connected.calls[0]?.flags?.osVersion).toBe('26');
   const leaseId = connected.calls[0]?.meta?.leaseId;
   expect(connected.calls[1]).toMatchObject({
     session: 'cloud-qa',

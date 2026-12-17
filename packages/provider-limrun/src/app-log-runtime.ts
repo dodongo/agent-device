@@ -7,6 +7,7 @@ import { createLimrunAndroidPerfOperations } from './android-perf-runtime.ts';
 import type { LimrunAndroidPerfOperations } from './android-perf-runtime.ts';
 import type { LimrunIosRunner } from './runtime-dependencies.ts';
 import type { DeviceInfo } from '@agent-device/kernel/device';
+import type { DestinationTunnelHAREntry } from '@limrun/api/destination-tunnel-har';
 import type { AppsFilter, ProviderPortReverseOptions } from '@agent-device/contracts/device';
 import type { Interactor, RunnerContext } from '@agent-device/contracts/interactor-types';
 import { bindAdmittedProviderInteractorOperations } from '@agent-device/contracts/interactor-operation-binding';
@@ -73,6 +74,9 @@ export type LimrunPlatformRuntimeOwnerOptions = Omit<
     runtimeInstance: string;
     androidInteractionFacts: ProviderAndroidInteractionFacts;
     ownsDevice(device: DeviceInfo): boolean;
+    lifecycleSession?(
+      device: DeviceInfo,
+    ): import('./lease-ownership.ts').LimrunRuntimeSession | undefined;
     getIosRunner(device: DeviceInfo): LimrunIosRunner | undefined;
     getInteractor(device: DeviceInfo, runner?: RunnerContext): Interactor | undefined;
     getDeviceSession(device: DeviceInfo): LimrunScreenRecordingSession | undefined;
@@ -80,6 +84,10 @@ export type LimrunPlatformRuntimeOwnerOptions = Omit<
     openCurrent(device: DeviceInfo): Promise<LimrunAppLogReader | undefined>;
     hasLiveSession(device: DeviceInfo): boolean;
     hasPendingRelease?(device: DeviceInfo): boolean;
+    /** The entries of the device lease's live `--provider-network-logs` capture, or nothing when none is live. */
+    liveNetworkCaptureEntries?(
+      device: DeviceInfo,
+    ): readonly DestinationTunnelHAREntry[] | undefined;
     reconnect(
       descriptor: LimrunAppLogDescriptor,
       signal?: AbortSignal,
@@ -176,6 +184,7 @@ function bindLimrunAppLogs(
       ownership: reader.ownership,
       appBundleId: target.appBundleId,
       outputPath: target.outputPath,
+      ...(target.lifetimeId === undefined ? {} : { lifetimeId: target.lifetimeId }),
     }),
     matchesDevice: (descriptor) => descriptorMatchesDevice(descriptor, device),
     reconnect: async (descriptor, reconnectSignal) =>
@@ -202,6 +211,12 @@ function bindLimrunAppLogs(
   });
   const operations = {
     ...appLogs,
+    networkDump: async (input) => {
+      const captured = options.liveNetworkCaptureEntries?.(device);
+      if (captured === undefined) return await appLogs.networkDump(input);
+      const { limrunTunnelNetworkDump } = await import('./network-dump.ts');
+      return limrunTunnelNetworkDump(captured, input);
+    },
     ensureReady: async () => ({ ...device, booted: true }),
     bootTarget: async () => ({ ...device, booted: true }),
     shutdownTarget: async (input) => {
@@ -217,6 +232,7 @@ function bindLimrunAppLogs(
           signal,
           getInteractor: requireLimrunInteractor,
           resolveAppReference: (app) => options.resolveAppReference?.(device, app) ?? app,
+          session: options.lifecycleSession?.(device),
           configurePortReverse: options.configurePortReverse,
         },
         options.getIosRunner(device)?.bindApplicationLifecycle({

@@ -43,9 +43,13 @@ const viewportUnavailable = unavailableFact(
   PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
   'Limrun does not expose viewport resizing.',
 );
-const elementTextUnavailable = unavailableFact(
+const perfUnavailable = unavailableFact(
   PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
-  'Read element text from the captured snapshot.',
+  'Limrun iOS does not expose performance data.',
+);
+const nativePerfUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'Native profiles and traces are unavailable through Limrun.',
 );
 const headlessUnavailable = unavailableFact(
   PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
@@ -101,11 +105,11 @@ export function limrunLifecycleFacts(device: DeviceInfo, live: boolean) {
     prepareApplicationOpen: openTarget,
     openApplication: openTarget,
     applyRuntimeHints:
-      isHandheldAppleSimulator(device) && openTarget.available
+      (device.platform === 'android' || isHandheldAppleSimulator(device)) && openTarget.available
         ? available
         : runtimeHintsUnavailable,
     clearRuntimeHints:
-      isHandheldAppleSimulator(device) && openTarget.available
+      (device.platform === 'android' || isHandheldAppleSimulator(device)) && openTarget.available
         ? available
         : runtimeHintsUnavailable,
     closeApplication: closeTarget,
@@ -189,11 +193,11 @@ export function limrunAppLogFacts(
         query: audioProbeUnavailable,
       }),
       ...perfRuntimeOperationFacts({
-        frames: isAndroid ? available : elementTextUnavailable,
-        memorySample: isAndroid ? available : elementTextUnavailable,
-        memorySnapshot: isAndroid ? available : elementTextUnavailable,
-        nativeCapture: elementTextUnavailable,
-        profileReport: elementTextUnavailable,
+        frames: isAndroid ? available : perfUnavailable,
+        memorySample: isAndroid ? available : perfUnavailable,
+        memorySnapshot: isAndroid ? available : perfUnavailable,
+        nativeCapture: nativePerfUnavailable,
+        profileReport: nativePerfUnavailable,
       }),
       ensureReady: available,
       bootTarget: available,
@@ -256,6 +260,7 @@ export function limrunUnavailableFacts(
     orientation: liveSessionUnavailable,
     tvRemote: liveSessionUnavailable,
     keyboard: liveSessionUnavailable,
+    voiceOver: liveSessionUnavailable,
     clipboard: liveSessionUnavailable,
     systemButton: liveSessionUnavailable,
     fold: LIMRUN_FOLD_UNAVAILABLE,

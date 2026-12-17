@@ -1,6 +1,7 @@
 import type { ScreenshotScreenMask } from './screenshot.ts';
 import type { AppStateRuntimeResult } from './app-state-runtime.ts';
-import type { KeyboardReturnKey } from './keyboard.ts';
+import type { KeyboardPress, KeyboardReturnKey } from './keyboard.ts';
+import type { VoiceOverResult } from './voiceover.ts';
 import type { ElementTextTarget } from './element-text-target.ts';
 import type { BackMode } from './back-mode.ts';
 import type { IosSystemSurfaceProvenance } from './ios-system-surface.ts';
@@ -254,7 +255,7 @@ export type KeyboardStatusResult =
 /**
  * Owner-shaped dismiss evidence, discriminated by which owner produced it: Android's IME probe
  * fields, or iOS's `mechanism` disclosure (#1598), or HarmonyOS's bare acknowledgment (its HDC
- * key press reports nothing beyond success). The daemon derives the wire `platform` label from
+ * key press reports nothing beyond success), or Vega's Back result. The daemon derives the wire `platform` label from
  * `kind` rather than re-deriving it from the device, so an owner can only ever produce its own
  * result shape — an android-probe result under an `ios` label is unrepresentable.
  */
@@ -279,7 +280,10 @@ export type KeyboardDismissResult =
       visible?: boolean;
       mechanism?: string;
     }>
-  | Readonly<{ kind: 'acknowledged' }>;
+  | Readonly<{ kind: 'acknowledged' }>
+  // Vega's Back either closes a keyboard that was open or finds none open, and a keyboard that stays
+  // open after Back throws rather than reporting a failed dismissal, so one boolean is the whole fact.
+  | Readonly<{ kind: 'vega-back'; dismissed: boolean }>;
 
 /**
  * Only the Apple runner echoes visibility around the return-key press; Android and HarmonyOS
@@ -376,6 +380,7 @@ export type Interactor = InteractorAppActions & {
       appBundleId?: string;
       launchConsole?: string;
       launchArgs?: string[];
+      metroRoutePort?: number;
       terminateRunningApp?: boolean;
       url?: string;
     },
@@ -551,10 +556,12 @@ export type Interactor = InteractorAppActions & {
   /** Optional: owners with no live keyboard status read leave it undefined. Each owner answers with
    *  its own {@link KeyboardStatusResult} kind. */
   keyboardStatus?(): Promise<KeyboardStatusResult>;
+  voiceOver?(): Promise<VoiceOverResult>;
   /** Optional: platforms with no keyboard-dismiss concept leave it undefined. */
   keyboardDismiss?(): Promise<KeyboardDismissResult>;
   /** Optional: platforms with no keyboard-return concept leave it undefined. */
   keyboardEnter?(): Promise<KeyboardEnterResult>;
+  keyboardPress?(press: KeyboardPress): Promise<void>;
   /**
    * Optional (parity with `readSetting`): the owner's pasteboard read. An owner with no clipboard
    * surface leaves both halves undefined; its fact refuses the half before binding, and the
@@ -592,7 +599,7 @@ export type Interactor = InteractorAppActions & {
    */
   readAlert?(options?: AlertInteractorOptions): Promise<Record<string, unknown>>;
   awaitAlert?(options?: AlertInteractorOptions): Promise<Record<string, unknown>>;
-  acceptAlert?(options?: AlertInteractorOptions): Promise<Record<string, unknown>>;
+  acceptAlert?(options?: AcceptAlertInteractorOptions): Promise<Record<string, unknown>>;
   dismissAlert?(options?: AlertInteractorOptions): Promise<Record<string, unknown>>;
 };
 
@@ -607,4 +614,11 @@ export type AlertInteractorOptions = {
   signal?: AbortSignal;
   appBundleId?: string;
   surface?: SessionSurface;
+  /** `accept` and `dismiss` only: the exact label of the button to activate instead of a ranked one. */
+  label?: string;
+};
+
+export type AcceptAlertInteractorOptions = AlertInteractorOptions & {
+  /** The backend taps nothing unless the alert is the marked launch confirmation. */
+  launchConfirmationOnly?: boolean;
 };

@@ -274,10 +274,19 @@ agent-device version, and a configured `iosXctestrunFile` must be too, so no pee
 It is a lifecycle read, so the activation preflight is skipped and the state reported is the one
 the app is in, not the one a repair would leave.
 
-On an iOS Simulator, the `fill` clear of a readable, non-empty, focused field presses Delete on the
-simulator keyboard HID service; an empty field gets no clear key. When the first read after that
-Delete still shows the value before it, the read repeats every `TextEntryTiming.pollInterval` until the
-value changes, for at most `TextEntryTiming.hidClearObservationWindow` (0.25 s) after that first read
+On an iOS Simulator, `fill` chooses how to clear a readable, non-empty field on the first pass.
+If the field reports keyboard focus, the runner prepares the simulator keyboard HID service for Delete.
+If preparation fails before any key is sent, the runner uses XCTest for every pass.
+Both routes require the field to retain focus. If the field disappears or loses focus before the first
+replacement character, the runner returns `TEXT_INPUT_CLEAR_NOT_OBSERVED` and sends no more keys.
+A failed HID dispatch also stops
+the clear without retrying through XCTest. If typing already started, a loss of focus before the next
+post or a stopped append repair returns `TEXT_INPUT_COMMIT_NOT_OBSERVED`.
+Physical devices and simulator fields that did not report
+focus on the first pass use XCTest without this focus requirement. An empty field gets no clear key.
+
+When the first read after a HID Delete still shows the previous value, the read repeats every
+`TextEntryTiming.pollInterval` until the value changes, for at most `TextEntryTiming.hidClearObservationWindow` (0.25 s) after that first read
 returns. The app handles the key 40–70 ms after its dispatch returns on an iPhone 17 simulator (iOS 27.0).
 
 The current command names and per-command traits are defined in:
@@ -345,7 +354,41 @@ prompt, which the runner leaves unanswered. Either can follow a dispatch, so the
 `lock-screen-secure`. A runtime without XCUIDevice's lock button answers
 `HARDWARE_CONTROL_UNAVAILABLE` before pressing anything.
 
+An `alert` request with `action` `accept` or `dismiss` can carry `text`, the exact label of the
+button to activate. Without it, the runner ranks English labels only; the one other choice is the
+close element of a popover marked "dismiss popup", for `dismiss`. With `text`, the runner looks only
+at SpringBoard's own blocking system alert, never at an app's alert, and refuses a modal mirrored
+from a remote host as `ALERT_UNRESOLVED`. It matches the alert's enabled buttons before it checks
+hittability. When no button ranks or carries the label, the runner returns
+`ALERT_BUTTON_NOT_FOUND`. When several buttons rank equally or carry the label, it returns
+`ALERT_BUTTON_AMBIGUOUS`. Both refusals activate nothing and carry `alertTitle` and `alertButtons`,
+the labels of the alert's enabled buttons. The host publishes them as `details.alertTitle` and
+`details.alertButtons` with `details.reason` `alert_button_not_found` or `alert_button_ambiguous`
+and `details.dispatched: "no"`. A lifecycle status of such a refusal carries them as
+`lifecycleErrorAlertTitle` and `lifecycleErrorAlertButtons`.
+
+At the handoff to the tap event, after the destination is prepared, the runner reads the alert
+again. When its title, content or buttons changed, when the chosen button is gone, disabled,
+relabeled, not hittable or moved, or when a `text` label no longer names exactly that one enabled
+button, it returns `ALERT_BUTTON_NOT_FOUND` and sends no event. After a tap with `text`, only a gone
+alert is a success; changed content returns `ALERT_CONFIRMATION_UNAVAILABLE`. The host retries a
+labeled `accept` or `dismiss` only while no alert is found, never after `ALERT_UNRESOLVED`.
+
+An `alert` `get` on SpringBoard's `Open in “<App>”?` launch confirmation returns
+`launchConfirmationPrompt: true`. `open` answers it with `accept` and `launchConfirmationOnly: true`.
+The runner then presses the confirmation's open button by its label in the simulator's language.
+It reads the alert again just before the tap. When the alert is not the marked confirmation, for
+example a permission prompt that replaced it, it returns `ALERT_NOT_LAUNCH_CONFIRMATION` and taps
+nothing.
+
 `data` is command-specific. Common fields include snapshot nodes, text lookup results, gesture timing, visibility metadata, and screenshot or recording output details.
+
+The runner can set `snapshotQuality.reasonCode` to `ax-rejected`, `sparse-tree`, `budget`,
+`no-nodes`, `capture-failed`, `presentation-failed`, `deferred`, or `requested-backend`.
+The host router adds `bridge-fallback` when it routes a simulator capture to the runner
+because the AX bridge cannot serve it, a system surface is presented, or its host is still present.
+The router adds this code only to a `healthy` verdict without a reason code.
+It leaves the quality state unchanged.
 
 Capture-plan snapshots carry `snapshotViewport`, the acquisition's declared viewport evidence.
 Its shape is `{kind: "reported" | "derived", rect: {x, y, width, height}}` or

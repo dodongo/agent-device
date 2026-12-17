@@ -3,6 +3,7 @@ import { vi } from 'vitest';
 import type { DeviceInfo } from '@agent-device/kernel/device';
 import type { SessionSurface } from '@agent-device/contracts/session';
 import type { DeviceBootObservation } from '@agent-device/contracts/device-boot';
+import type { PrepareRunnerCacheWithoutDeviceResult } from '@agent-device/contracts/command';
 import type { DaemonPlatformServices } from '../../core/platform-services.ts';
 import { unavailableDeviceRuntimeGateway } from './unavailable-device-runtime-gateway.ts';
 import {
@@ -39,8 +40,10 @@ export function daemonPlatformServicesFixture(
     }),
     ensureLocalDeviceReady: ensureLocalDeviceReadyFixture,
     resolveRequestedOpenSurface: resolveRequestedOpenSurfaceFixture,
+    requireLocalMetro: requireLocalMetroFixture,
     validateOpenRelaunchTarget: validateOpenRelaunchTargetFixture,
     resolveSessionAppBundleIdForTarget: resolveSessionAppBundleIdForTargetFixture,
+    prepareAppleRunnerCacheWithoutDevice: prepareAppleRunnerCacheWithoutDeviceFixture,
     ...overrides,
   });
 }
@@ -80,6 +83,10 @@ const resolveRequestedOpenSurfaceFixture = vi.fn(
   }): SessionSurface => params.existingSurface ?? 'app',
 );
 
+export const requireLocalMetroFixture = vi.fn(
+  async (_port: number, _root: string): Promise<void> => {},
+);
+
 /** The canned relaunch answer: every requested relaunch target is acceptable. */
 const validateOpenRelaunchTargetFixture = vi.fn(
   async (_params: {
@@ -100,6 +107,31 @@ export const resolveSessionAppBundleIdForTargetFixture = vi.fn(
     _openTarget: string | undefined,
     currentAppBundleId: string | undefined,
   ): Promise<string | undefined> => currentAppBundleId,
+);
+
+/**
+ * The canned device-less cache-build answer: the build reused an already-certified cache, which is
+ * the answer that keeps a suite's assertion on the daemon's projection rather than on a build. What a
+ * build, a certification, and a cache key actually are (the runner engine's own decision and lock) is
+ * owned by the composition lane, which builds this member over `@agent-device/apple-runner`.
+ */
+export const prepareAppleRunnerCacheWithoutDeviceFixture = vi.fn(
+  async (): Promise<PrepareRunnerCacheWithoutDeviceResult> =>
+    Object.freeze({
+      buildIdentity: Object.freeze({
+        platform: 'ios',
+        deviceId: 'runner-cache-ios-simulator',
+        deviceName: 'Apple runner iOS simulator cache build',
+        kind: 'simulator',
+      }),
+      cache: 'exact',
+      artifact: 'valid',
+      buildMs: 0,
+      cacheKey: 'cache-fixture',
+      xctestrunPath: '/fixture/AgentDeviceRunner.xctestrun',
+      destinationFamily: 'generic/platform=iOS Simulator',
+      runnerArchBuildSettings: [],
+    }),
 );
 
 /**

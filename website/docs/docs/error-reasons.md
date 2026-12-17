@@ -23,11 +23,14 @@ When lease release cannot be confirmed, `error.details.releaseStatus` is `unknow
 
 | Reason | Meaning |
 | --- | --- |
+| `alert_button_not_found` | No alert button matched `alert accept\|dismiss`: no English label ranked, no enabled button carried the `--label` text, or the alert changed before the tap. Nothing was tapped. |
+| `alert_button_ambiguous` | Several enabled alert buttons ranked equally, or carried the `--label` text. Nothing was tapped. |
 | `alert-not-found` | No alert was visible to `alert accept` or `alert dismiss`, from the tree-based driver or the macOS helper, so nothing was pressed. Retry once the alert shows, or inspect `snapshot -i`. |
 | `alert-wait-timeout` | `alert wait` saw no actionable alert within its window. |
 | `alert_button_undecided` | The sheet's buttons name no single choice for the asked-for action. |
 | `alert_capture_undecided` | The capture is alert-shaped but resolves to no single alert. |
 | `alert-window-expired` | A press went out but the confirm window never settled whether the alert is gone. |
+| `alert-label-unsupported` | `alert accept\|dismiss --label` reached a backend that cannot choose a button by label; only the iOS XCTest runner can. Nothing was pressed. |
 | `alert-wait-window-too-long` | `alert wait` was given a longer window than it can honour; the command refuses it before running and never shortens it. `details.maxWaitWindowMs` names the limit. |
 
 ### `audit`
@@ -79,6 +82,8 @@ When lease release cannot be confirmed, `error.details.releaseStatus` is `unknow
 | Reason | Meaning |
 | --- | --- |
 | `android_clipboard_shell_command_unavailable` | This Android build ships no shell command for the clipboard service. |
+| `android_clipboard_read_no_text` | The Android clipboard contains items but none has explicit text. |
+| `android_clipboard_read_too_large` | The clipboard text exceeds the test IME's single-response limit of 48,000 UTF-8 bytes. |
 
 ### `close`
 
@@ -121,9 +126,17 @@ When lease release cannot be confirmed, `error.details.releaseStatus` is `unknow
 | `budget_cap_unsupported` | The cloud API has no route that can enforce a spend cap. |
 | `budget_exceeded` | The requested spend cap cannot cover the cost to start the session. |
 | `insufficient_balance` | The account balance cannot cover the cost to start the session. |
+| `account_throttled` | The cloud service limits the account for a while, so it cannot start a session until the limit lifts. |
+| `concurrency_limit` | The account already runs its maximum number of cloud sessions. |
+| `account_cap_exceeded` | The account reached its spending cap. |
+| `key_budget_exceeded` | The API key reached its spending limit. |
+| `sponsored_budget_exceeded` | The sponsored budget the session would draw on is used up. |
+| `unknown_blocker` | The cloud reported an account blocker this client does not know; details.blockers names it. |
 | `rate_limited` | The cloud service rate limited session starts for longer than the connect budget allows. |
 | `cloud_transport_unsupported` | The cloud session uses an attachment transport this CLI cannot drive. |
 | `cloud_session_invalid` | The cloud API returned an invalid session response. |
+| `vendor_unavailable` | The cloud service could not issue the vendor credential. A refused create booked nothing; on a renewal the session keeps running. |
+| `client_upgrade_required` | The cloud service refuses this agent-device version for the request; upgrade agent-device and retry. |
 | `cloud_session_not_found` | The hosted broker could not find the session for the current credential. |
 | `setup_required` | The cloud account has not finished setup, so it cannot start a session yet. |
 | `connect_timeout` | The hosted session was not allocated, leased, or ready before the budget ran out; `details.stage` names the step. |
@@ -140,6 +153,12 @@ When lease release cannot be confirmed, `error.details.releaseStatus` is `unknow
 | `cloud_api_unexpected_answer` | The cloud API origin answered with a redirect, a web page, a successful response that is not JSON, or a release reply that does not confirm the session ended. The CLI does not retry the request. A 5xx answer is not one of these. Check that AGENT_DEVICE_CLOUD_BASE_URL names the cloud API origin. |
 | `connection_busy` | A connection operation is in progress for the session. |
 | `cloud_session_not_found` | The hosted broker could not find the session for the current credential. |
+
+### `doctor`
+
+| Reason | Meaning |
+| --- | --- |
+| `doctor_inventory_deadline_exceeded` | A platform's device inventory had not answered by the doctor request's result deadline. Doctor stopped that read and reported the other platforms. |
 
 ### `events`
 
@@ -163,6 +182,7 @@ When lease release cannot be confirmed, `error.details.releaseStatus` is `unknow
 | `fill_text_stdin_unparameterized_recording` | `fill --text-stdin` needs `--record-as` or `--no-record` while a recording is armed, so the stdin text stays out of the script. |
 | `android_test_ime_rebind_unconfirmed` | The test IME rebind could not be confirmed, so the focused field may have no input session. |
 | `android_fill_target_moved` | No visible node with the resolved identity covers the fill point. |
+| `vega_fill_target_moved` | The field at the fill point is not the one the selector resolved. |
 | `fill_target_missing` | Only the text arrived: one value that is no target, or a blank target before the text. |
 | `fill_text_stdin_tty` | stdin is a terminal, so the command would wait for input no one is piping. |
 | `fill_text_stdin_too_large` | The piped input passed the byte limit of 64 KiB. |
@@ -214,6 +234,12 @@ When lease release cannot be confirmed, `error.details.releaseStatus` is `unknow
 | `home-hid-dispatch-failed` | The fold helper could not send the Home button to the iOS simulator. |
 | `home-hid-dispatch-timed-out` | The fold helper did not finish sending the Home button in time, so the press may have applied. |
 
+### `install`
+
+| Reason | Meaning |
+| --- | --- |
+| `cloud_session_ended` | The cloud session ended or its deadline passed; disconnect to clear it. |
+
 ### `install-from-source`
 
 | Reason | Meaning |
@@ -225,6 +251,9 @@ When lease release cannot be confirmed, `error.details.releaseStatus` is `unknow
 
 | Reason | Meaning |
 | --- | --- |
+| `keyboard_press_unverified` | XCTest could not confirm whether a hardware key reached the app. |
+| `keyboard_press_app_unavailable` | The runner could not confirm the app was in front with no blocking system prompt. |
+| `keyboard_press_app_session_required` | The session does not identify an app to receive the key. |
 | `keyboard_dismiss_unavailable` | The keyboard stayed up: the Apple runner leaves a visible keyboard alone and presses nothing, or the Android IME stayed visible after Escape key events, which may have reached the app. `details.dispatched` says which. |
 
 ### `lock-screen`
@@ -241,7 +270,14 @@ When lease release cannot be confirmed, `error.details.releaseStatus` is `unknow
 | Reason | Meaning |
 | --- | --- |
 | `app_log_redact_pattern_invalid` | A redaction pattern in `AGENT_DEVICE_APP_LOG_REDACT_PATTERNS` does not compile; `details.patternIndex` names the field and the pattern text is not echoed. |
+| `APP_LOG_CURSOR_EXPIRED` | The cursor names a position that `logs clear` or rotation removed. `details.earliestCursor` is the oldest position still readable. |
 | `simulator-log-stream-launch-timeout` | The simulator log stream did not start in time. |
+
+### `metro`
+
+| Reason | Meaning |
+| --- | --- |
+| `metro_project_unverified` | A service answered without proving it serves the requested project. |
 
 ### `network`
 
@@ -259,6 +295,7 @@ When lease release cannot be confirmed, `error.details.releaseStatus` is `unknow
 | `claim-lost-during-open` | The device lost the claim this open was made with; close the session and open the device again. |
 | `runtime-hints-operation-missing` | Runtime hints were requested, but the device runtime admitted no operation to apply or clear them. |
 | `android_port_reverse_rebind_refused` | The endpoint already has a device mapping, which a `--no-rebind` reverse never replaces. |
+| `android_apksim_link_not_opened` | APKSim did not open the link in the app. The app may declare no activity for that link. |
 | `invalid-android-activity-component` | The `--activity` value is not an Android component name. |
 | `android-launch-not-foreground` | The app the helper launched never reached the foreground before the launch budget ran out. |
 | `android-app-close-timeout` | A stop fence ended before the app left the foreground or its killed processes exited. |
@@ -270,6 +307,8 @@ When lease release cannot be confirmed, `error.details.releaseStatus` is `unknow
 | `invalid-harmony-ability-name` | --activity is not an ability name the module.json5 format can carry. |
 | `launch-arg-not-a-plain-word` | A HarmonyOS --launch-args entry is not a nonempty plain word of letters, digits, and _@%+=:,./-. |
 | `open-not-foreground` | The launch was refused (a locked screen) or the poll answered without the app. |
+| `metro_unreachable` | A local port was requested but no dev server answered. |
+| `metro_project_unverified` | A service answered without proving it serves the requested project. |
 | `android_test_ime_recovery_fence_failed` | The recovery records that keep the IME switch safe could not be persisted, so the switch stays unsafe. |
 
 ### `orientation`
@@ -317,6 +356,7 @@ When lease release cannot be confirmed, `error.details.releaseStatus` is `unknow
 | --- | --- |
 | `prepare_deadline_expired` | `prepare ios-runner` ran out of its deadline before the named `details.phase` began. |
 | `prepare_rebuilt_runner_unhealthy` | The cached runner failed its health check, and the rebuilt runner failed it too; `details.rebuiltFailureMessage` says how. |
+| `prepare_build_only_conflicts_with_device` | `prepare --build-only` was asked for alongside a device it would not build for: a session is active, a device was named, the platform is other than iOS, or the target is other than mobile. Recovery: drop `--build-only` to prepare that device, or drop the device input to build the iOS simulator cache. |
 
 ### `press`
 
@@ -526,6 +566,12 @@ When lease release cannot be confirmed, `error.details.releaseStatus` is `unknow
 | `android_ime_helper_dispatch_rejected` | The test IME helper answered that it rejected the dispatch, so nothing was typed. |
 | `android_test_ime_rebind_unconfirmed` | The test IME rebind could not be confirmed, so the focused field may have no input session. |
 
+### `voiceover`
+
+| Reason | Meaning |
+| --- | --- |
+| `voiceover_app_not_foreground` | The runner could not verify that the session app was full screen without a system prompt. |
+
 ### `wait`
 
 | Reason | Meaning |
@@ -555,6 +601,27 @@ These reasons can come from more than one command.
 | --- | --- |
 | `vega-adapter-host-unbound` | A Vega CLI call reached the scope default without a host-bound provider. |
 
+### Vega snapshot
+
+| Reason | Meaning |
+| --- | --- |
+| `vega-app-without-window` | The app stayed an entry with no window, so the capture would show its screen as empty. |
+
+### Vega text entry
+
+| Reason | Meaning |
+| --- | --- |
+| `vega-text-entry-failed` | The text-entry command exited nonzero. Its own output is not reported: it can name the typed text. |
+
+### Vega vda route
+
+| Reason | Meaning |
+| --- | --- |
+| `vega-vda-not-found` | The host has no `vda` on the Vega CLI's path. |
+| `vega-vda-device-not-listed` | `vda devices` listed no device. |
+| `vega-vda-no-matching-hostname` | No single listed `vda` device reports the hostname the Vega CLI reports for this device. |
+| `vega-vda-hostname-unreadable` | The Vega CLI reported no hostname for the device, so nothing could be matched to it. |
+
 ### Android adb port reverse
 
 | Reason | Meaning |
@@ -566,6 +633,14 @@ These reasons can come from more than one command.
 | Reason | Meaning |
 | --- | --- |
 | `managed-device-transport-mismatch` | The call aimed a managed adb transport at another device, target, or server. |
+
+### Android apksim
+
+| Reason | Meaning |
+| --- | --- |
+| `android_apksim_control_unavailable` | The named APKSim instance has no available app control socket. |
+| `android_apksim_command_rejected` | APKSim answered a control command with an error. The text is withheld, as it can hold app text. |
+| `android_apksim_app_crashed` | The app crashed on APKSim. `details.crashReportPath` names the report, which can hold typed text. |
 
 ### Android helper install
 
@@ -643,10 +718,15 @@ These reasons can come from more than one command.
 | `text_input_probe_unavailable` | The runner could not tell whether a coordinate `fill` point holds a text input; nothing was tapped. |
 | `synthesized_gesture_not_dispatched` | The runner refused the gesture before its events reached XCTest, so nothing was sent. |
 | `synthesized_gesture_outcome_unknown` | The gesture failed after its events reached XCTest, so it may have run. |
+| `alert_button_not_found` | No alert button matched `alert accept\|dismiss`: no English label ranked, no enabled button carried the `--label` text, or the alert changed before the tap. Nothing was tapped. |
+| `alert_button_ambiguous` | Several enabled alert buttons ranked equally, or carried the `--label` text. Nothing was tapped. |
 | `back_swipe_no_change` | The back swipe ran and left the app's screen unchanged. |
 | `back_swipe_unverified` | The back swipe ran, but the screen was already changing or could not be sampled afterwards. |
 | `back_swipe_not_dispatched` | The back swipe was refused before it reached the device. |
+| `voiceover_app_not_foreground` | The runner could not verify that the session app was full screen without a system prompt. |
 | `keyboard_return_unavailable` | A Return on the focused input could not be confirmed; a tap on the field may have landed. |
+| `keyboard_press_unverified` | XCTest could not confirm whether a hardware key reached the app. |
+| `keyboard_press_app_unavailable` | The runner could not confirm the app was in front with no blocking system prompt. |
 | `hardware_control_unavailable` | The target has no such hardware control, such as an Action Button, so nothing was pressed. |
 | `in_app_back_control_unavailable` | On macOS, the app's accessibility tree exposes no in-app back control. |
 | `native_audit_blocked_by_alert` | Apple's audit failed while a system alert covered the app; answer the alert, then retry. |
@@ -744,9 +824,17 @@ These reasons can come from more than one command.
 | `budget_cap_unsupported` | The cloud API has no route that can enforce a spend cap. |
 | `budget_exceeded` | The requested spend cap cannot cover the cost to start the session. |
 | `insufficient_balance` | The account balance cannot cover the cost to start the session. |
+| `account_throttled` | The cloud service limits the account for a while, so it cannot start a session until the limit lifts. |
+| `concurrency_limit` | The account already runs its maximum number of cloud sessions. |
+| `account_cap_exceeded` | The account reached its spending cap. |
+| `key_budget_exceeded` | The API key reached its spending limit. |
+| `sponsored_budget_exceeded` | The sponsored budget the session would draw on is used up. |
+| `unknown_blocker` | The cloud reported an account blocker this client does not know; details.blockers names it. |
 | `rate_limited` | The cloud service rate limited session starts for longer than the connect budget allows. |
 | `cloud_transport_unsupported` | The cloud session uses an attachment transport this CLI cannot drive. |
 | `cloud_session_invalid` | The cloud API returned an invalid session response. |
+| `vendor_unavailable` | The cloud service could not issue the vendor credential. A refused create booked nothing; on a renewal the session keeps running. |
+| `client_upgrade_required` | The cloud service refuses this agent-device version for the request; upgrade agent-device and retry. |
 | `cloud_session_not_found` | The hosted broker could not find the session for the current credential. |
 | `setup_required` | The cloud account has not finished setup, so it cannot start a session yet. |
 
@@ -766,6 +854,8 @@ These reasons can come from more than one command.
 
 | Reason | Meaning |
 | --- | --- |
+| `daemon-clean-not-detached` | The record does not prove the process is a daemon of its own, so its process tree may be someone else's work. |
+| `daemon-identity-unproven` | The registered daemon has the connection's pid, but no readable start time proves it is the same lifetime or a successor, so nothing was signaled. |
 | `daemon-not-running` | An attaching client found no daemon to connect to. |
 | `daemon-incompatible` | The running daemon does not match the client; `details.daemon` and `details.client` hold both identities. |
 | `daemon-drain-timeout` | A daemon accepted the request to leave but was still running 60 s later and could not be retired. |
@@ -775,6 +865,7 @@ These reasons can come from more than one command.
 | `daemon-record-unreadable` | The `daemon.json` of the state directory cannot identify a usable daemon, so nothing was started, replaced, or signaled. |
 | `remote_daemon_unavailable` | The health probe that gates a remote send found no daemon to hand the request to, so `details.dispatched` is `no` and a resend is safe. |
 | `daemon-binding-mismatch` | A client pinned to one daemon instance reached a state directory registering another one, or none it can read as an address; `details.bound` and `details.registered` hold both. |
+| `daemon-launch-host-unapplied` | `ensureDaemon` was given a launch host but found a daemon it did not start, which keeps the environment it started with; `details.daemon` names the daemon left alone. |
 | `DAEMON_POLICY_MISMATCH` | The running daemon enforces a different daemon policy than `AGENT_DEVICE_DAEMON_POLICY` names. |
 | `startup-exited` | The daemon process ended before it registered a reachable endpoint, for a cause other than a denied loopback listen. |
 | `startup-listen-denied` | The daemon process ended because the host refused its loopback listen, as a sandbox around the launching command does. |
@@ -802,7 +893,6 @@ These reasons can come from more than one command.
 | `repair_evidence_invalid` | The repair tombstone file exists but does not parse into a valid marker. |
 | `daemon_registration_refused` | Another daemon holds this state directory, or its registration could not be proven free, so this daemon did not start; `details.status` says which. |
 | `daemon_listen_denied` | The host refused the daemon's loopback listen with EPERM or EACCES, as a sandbox around the launching command does; `details.code` holds the errno code. |
-| `daemon-clean-not-detached` | The record does not prove the process is a daemon of its own, so its process tree may be someone else's work. |
 
 ### Daemon policy
 
@@ -865,6 +955,7 @@ These reasons can come from more than one command.
 
 | Reason | Meaning |
 | --- | --- |
+| `android_apksim_adb_endpoint` | ADB lists an APKSim instance that must be selected through its native serial. |
 | `invalid_device_pin` | A device-pin selector names a platform, device, udid, or serial the request cannot carry. |
 
 ### Device selection
@@ -1072,6 +1163,10 @@ These reasons can come from more than one command.
 | `unsupported-device-scope` | The session holds only part of the device, such as one app of a Mac, and the operation needs the whole device. Use a session that holds the whole device. |
 | `unsupported-provider-mode` | The device's provider mode (local, transport-composed or a hosted provider) has no implementation of the operation, or its provider runtime module is missing. |
 | `owner-capability-missing` | The runtime owner lacks a capability the request needs, such as a provider API, an interactor member, an active provider session or a log transport. |
+| `android_clipboard_read_probe_failed` | The Android clipboard read probe could not verify the active input method. |
+| `android_clipboard_read_route_unavailable` | The test IME is inactive, lacks clipboard read support or returned no valid answer. |
+| `android_clipboard_read_denied` | The active test IME could not establish what the clipboard holds: the service was missing, the selected IME was unknown, the device was locked, the READ_CLIPBOARD app-op was denied, or the framework access threw — found before the read or by the revalidation after a negative pair. A read fails closed on this instead of reporting an empty clipboard it could not verify. |
+| `android_clipboard_read_transport_failed` | The clipboard-read broadcast itself failed at the adb transport before the helper could answer: a nonzero exit, a rejected send, or a channel error. Not the clipboard's contents and not a route verdict — the device was reached but did not answer. |
 | `network-capture-post-session` | A hosted provider owns the network path for its session, so a live `network dump` has no source to read. |
 | `provider-session-unavailable` | The provider's session for the device ended, so the runtime has nothing left to serve. |
 | `runtime-contract-invalid` | A platform runtime broke its own contract: an owner advertised an operation it cannot perform, runtime registrations conflict, are missing or do not match the selected device, or a capture runtime returned a durable record for another session or device. Report the device and command. |
@@ -1191,6 +1286,7 @@ These reasons can come from more than one command.
 | Reason | Meaning |
 | --- | --- |
 | `DEVICE_EXECUTION_LOCK_BUSY` | Another request is using the device while this request holds another device of the same host; run the step as its own request. |
+| `request_lock_timeout` | The request waited until shortly before its deadline for an earlier request on the same session or device, which was still running. Nothing was sent to the device. `details.keyKind` is `session` or `device` and `details.waitedMs` is the time spent waiting. The earlier request keeps running; retry after it finishes. |
 
 ### Revyl provider
 
@@ -1201,6 +1297,8 @@ These reasons can come from more than one command.
 | `revyl_upload_unreachable` | Revyl storage never answered the upload, or the build stream failed or did not hold exactly its stat'ed size. |
 | `invalid_provider_app` | Revyl installs the app from a URL, so `--provider-app` cannot name a local file. |
 | `unsupported_platform` | Revyl rents an iOS simulator or an Android emulator, and the request names neither. |
+| `provider-attachment-invalid` | The booked session's attachment has a shape this plugin cannot drive. |
+| `provider-attachment-origin-refused` | The attachment names a Revyl URL whose origin is not https://backend.revyl.ai. |
 | `unsupported_app_artifact` | Revyl installs an iOS simulator build or an Android .apk, and the build is neither. |
 | `provider-app-not-launched` | The session runs no app, so a close or setting that names one has nothing to act on. |
 | `provider-viewport-unavailable` | The session reports no viewport, so a scroll distance or screenshot density has nothing to scale by. |
@@ -1215,7 +1313,6 @@ These reasons can come from more than one command.
 | `provider-request-failed` | Revyl refused a request it never routed, with a status that settles the failure. |
 | `request_timeout` | Revyl gave no response before the request's own deadline passed. |
 | `invalid_provider_url` | `REVYL_API_URL` is not an origin Revyl's API can be addressed at. |
-| `provider-request-too-large` | The request body is larger than the attached session's route accepts. |
 | `provider-session-identity-mismatch` | Revyl started a session under an identity agent-device did not issue for the lease. |
 | `provider-start-refused` | Revyl refused to start the device and named why in its start answer. |
 | `provider-start-failed` | Revyl's worker connection ended in a state that never serves the device. |

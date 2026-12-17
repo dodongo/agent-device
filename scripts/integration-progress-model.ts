@@ -167,6 +167,7 @@ function summarizeProviderScenarioFlagCoverage(files: readonly string[]) {
     ['retainPaths', 'retained install-source materialization'],
     ['retentionMs', 'install-source materialization TTL'],
     ['count', 'repeated press/click/swipe/gesture tap input'],
+    ['modifiers', 'keyboard shortcut modifiers delivered to the Apple runner'],
     ['pointerCount', 'one- vs two-pointer pan gesture topology'],
     ['fps', 'recording frame-rate request'],
     ['quality', 'recording quality scaling'],
@@ -286,6 +287,12 @@ function summarizeProviderScenarioFlagExclusions() {
       keys: LEASE_DEVICE_SPEC_KEYS,
     },
     {
+      // The label reaches only the iOS runner's button choice, which needs a live system alert.
+      name: 'alert button label',
+      owner: 'runner alert XCTests, daemon alert handler, and script round-trip tests',
+      keys: ['label'],
+    },
+    {
       // `takeover hold` rides the admitted lease RPC, so no provider scenario reaches it.
       name: 'takeover lease hold',
       owner: 'takeover command tests',
@@ -328,6 +335,7 @@ function summarizeProviderScenarioFlagExclusions() {
       keys: [
         'metroHost',
         'metroPort',
+        'metroReverse',
         'metroProjectRoot',
         'metroKind',
         'metroPublicBaseUrl',
@@ -344,6 +352,11 @@ function summarizeProviderScenarioFlagExclusions() {
         'bundleUrl',
         'launchUrl',
       ],
+    },
+    {
+      name: 'host-only iOS simulator runner cache preparation',
+      owner: 'runner artifact, prepare handler, and fresh request lock-planning tests',
+      keys: ['prepareBuildOnly'],
     },
     {
       name: 'Apple launch and perf artifact options',

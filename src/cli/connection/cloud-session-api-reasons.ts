@@ -17,12 +17,28 @@ export const CLOUD_SESSION_API_REASONS = {
   budgetExceeded: { reason: 'budget_exceeded', commands: ['connect'] },
   // The account balance cannot cover the cost to start the session.
   insufficientBalance: { reason: 'insufficient_balance', commands: ['connect'] },
+  // The cloud service limits the account for a while, so it cannot start a session until the limit lifts.
+  accountThrottled: { reason: 'account_throttled', commands: ['connect'] },
+  // The account already runs its maximum number of cloud sessions.
+  concurrencyLimit: { reason: 'concurrency_limit', commands: ['connect'] },
+  // The account reached its spending cap.
+  accountCapExceeded: { reason: 'account_cap_exceeded', commands: ['connect'] },
+  // The API key reached its spending limit.
+  keyBudgetExceeded: { reason: 'key_budget_exceeded', commands: ['connect'] },
+  // The sponsored budget the session would draw on is used up.
+  sponsoredBudgetExceeded: { reason: 'sponsored_budget_exceeded', commands: ['connect'] },
+  // The cloud reported an account blocker this client does not know; details.blockers names it.
+  unknownBlocker: { reason: 'unknown_blocker', commands: ['connect'] },
   // The cloud service rate limited session starts for longer than the connect budget allows.
   rateLimited: { reason: 'rate_limited', commands: ['connect'] },
   // The cloud session uses an attachment transport this CLI cannot drive.
   transportUnsupported: { reason: 'cloud_transport_unsupported', commands: ['connect'] },
   // The cloud API returned an invalid session response.
   invalidSession: { reason: 'cloud_session_invalid', commands: ['connect'] },
+  // The cloud service could not issue the vendor credential. A refused create booked nothing; on a renewal the session keeps running.
+  vendorUnavailable: { reason: 'vendor_unavailable', commands: ['connect'] },
+  // The cloud service refuses this agent-device version for the request; upgrade agent-device and retry.
+  clientUpgradeRequired: { reason: 'client_upgrade_required', commands: ['connect'] },
   // The hosted broker could not find the session for the current credential.
   sessionNotFound: { reason: 'cloud_session_not_found', commands: ['disconnect', 'connect'] },
 } as const satisfies ReasonTable<'cloud sessions'>;

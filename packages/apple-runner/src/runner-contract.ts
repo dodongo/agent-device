@@ -175,14 +175,25 @@ export const RUNNER_ERROR_REASONS = {
   synthesizedGestureNotDispatched: { reason: 'synthesized_gesture_not_dispatched' },
   // The gesture failed after its events reached XCTest, so it may have run.
   synthesizedGestureOutcomeUnknown: { reason: 'synthesized_gesture_outcome_unknown' },
+  // No alert button matched `alert accept|dismiss`: no English label ranked, no enabled button
+  // carried the `--label` text, or the alert changed before the tap. Nothing was tapped.
+  alertButtonNotFound: { reason: 'alert_button_not_found', commands: ['alert'] },
+  // Several enabled alert buttons ranked equally, or carried the `--label` text. Nothing was tapped.
+  alertButtonAmbiguous: { reason: 'alert_button_ambiguous', commands: ['alert'] },
   // The back swipe ran and left the app's screen unchanged.
   backSwipeNoChange: { reason: 'back_swipe_no_change', commands: ['back'] },
   // The back swipe ran, but the screen was already changing or could not be sampled afterwards.
   backSwipeUnverified: { reason: 'back_swipe_unverified', commands: ['back'] },
   // The back swipe was refused before it reached the device.
   backSwipeNotDispatched: { reason: 'back_swipe_not_dispatched', commands: ['back'] },
+  // The runner could not verify that the session app was full screen without a system prompt.
+  voiceOverAppNotForeground: { reason: 'voiceover_app_not_foreground', commands: ['voiceover'] },
   // A Return on the focused input could not be confirmed; a tap on the field may have landed.
   keyboardReturnUnavailable: { reason: 'keyboard_return_unavailable' },
+  // XCTest could not confirm whether a hardware key reached the app.
+  keyboardPressUnverified: { reason: 'keyboard_press_unverified', commands: ['keyboard'] },
+  // The runner could not confirm the app was in front with no blocking system prompt.
+  keyboardPressAppUnavailable: { reason: 'keyboard_press_app_unavailable', commands: ['keyboard'] },
   // The target has no such hardware control, such as an Action Button, so nothing was pressed.
   hardwareControlUnavailable: { reason: 'hardware_control_unavailable' },
   // On macOS, the app's accessibility tree exposes no in-app back control.
@@ -231,9 +242,22 @@ export const RUNNER_ERROR_CODES = {
   SCROLL_KEYBOARD_OCCLUDES_SURFACE: { dispatched: 'no', diagnosticOnly: {} },
   ALERT_NOT_FOUND: { dispatched: 'no', diagnosticOnly: {} },
   // The XCUITest runner refused an `accept` or `dismiss` because no button on the alert fits the
-  // action: `dismiss` found no label on its decline list, and tapping anything else could answer an
-  // affirmative (#3627). The refusal is made in the button choice, before any activation.
-  ALERT_BUTTON_NOT_FOUND: { dispatched: 'no' },
+  // action: no English label ranks for it, or no enabled button carries the `--label` text. Tapping
+  // anything else could answer an affirmative (#3627). The refusal is made in the button choice,
+  // before any activation.
+  ALERT_BUTTON_NOT_FOUND: {
+    dispatched: 'no',
+    reason: RUNNER_ERROR_REASONS.alertButtonNotFound.reason,
+  },
+  // The button choice found several buttons of equal rank, or several carrying the `--label` text,
+  // and refused before any activation.
+  ALERT_BUTTON_AMBIGUOUS: {
+    dispatched: 'no',
+    reason: RUNNER_ERROR_REASONS.alertButtonAmbiguous.reason,
+  },
+  // An `accept` limited to the launch confirmation found another alert just before activation and
+  // tapped nothing.
+  ALERT_NOT_LAUNCH_CONFIRMATION: { dispatched: 'no' },
   // Required alert acquisition failed or exhausted its deadline. It establishes no absence and
   // activates nothing.
   ALERT_UNRESOLVED: { dispatched: 'no' },
@@ -280,6 +304,11 @@ export const RUNNER_ERROR_CODES = {
     reason: RUNNER_ERROR_REASONS.backSwipeNotDispatched.reason,
     diagnosticOnly: {},
   },
+  VOICEOVER_APP_NOT_FOREGROUND: {
+    dispatched: 'no',
+    reason: RUNNER_ERROR_REASONS.voiceOverAppNotForeground.reason,
+    diagnosticOnly: {},
+  },
   // The Apple runner left the visible keyboard alone: it exposes no dismiss key, and a background tap
   // is never attempted, so the refusal proves nothing was pressed.
   KEYBOARD_DISMISS_UNAVAILABLE: {
@@ -294,6 +323,16 @@ export const RUNNER_ERROR_CODES = {
     dispatched: 'unknown',
     reason: RUNNER_ERROR_REASONS.keyboardReturnUnavailable.reason,
     diagnosticOnly: { wireCode: 'UNSUPPORTED_OPERATION' },
+  },
+  KEYBOARD_PRESS_UNVERIFIED: {
+    dispatched: 'unknown',
+    reason: RUNNER_ERROR_REASONS.keyboardPressUnverified.reason,
+    diagnosticOnly: {},
+  },
+  KEYBOARD_PRESS_APP_UNAVAILABLE: {
+    dispatched: 'no',
+    reason: RUNNER_ERROR_REASONS.keyboardPressAppUnavailable.reason,
+    diagnosticOnly: {},
   },
   // A press of a hardware or Siri Remote control this target cannot perform. Today that is the Action
   // Button on an iPhone or iPad model without one: the daemon admits `action-button` for every iPhone
@@ -470,6 +509,8 @@ export type RunnerResponsePayload = {
     message?: unknown;
     hint?: unknown;
     dismissControls?: unknown;
+    alertTitle?: unknown;
+    alertButtons?: unknown;
   };
   data?: unknown;
 };
@@ -514,6 +555,30 @@ function readBackDismissControls(
     if (selector === undefined) return [];
     return [{ selector, label, ...(id === undefined ? {} : { identifier: id }) }];
   });
+}
+
+/**
+ * The alert a refused `accept` or `dismiss` saw: its title and its enabled buttons' labels, which
+ * `--label` takes verbatim. Other codes publish nothing.
+ */
+export function readAlertChoiceRefusal(
+  runnerErrorCode: string | undefined,
+  error: RunnerResponsePayload['error'],
+): Readonly<{ alertTitle?: string; alertButtons?: string[] }> {
+  if (
+    runnerErrorCode !== ('ALERT_BUTTON_NOT_FOUND' satisfies RunnerTableErrorCode) &&
+    runnerErrorCode !== ('ALERT_BUTTON_AMBIGUOUS' satisfies RunnerTableErrorCode)
+  ) {
+    return {};
+  }
+  const title = error?.alertTitle;
+  const buttons = error?.alertButtons;
+  return {
+    ...(typeof title === 'string' ? { alertTitle: title } : {}),
+    ...(Array.isArray(buttons)
+      ? { alertButtons: buttons.filter((label): label is string => typeof label === 'string') }
+      : {}),
+  };
 }
 
 /** The refusal hint once dismiss controls are known; the runner's own hint otherwise. */
@@ -577,6 +642,7 @@ export function buildRunnerResponseError(
     runner: diagnostics ? diagnostics.scrubPayload(payload) : payload,
     ...classification.details,
     ...(dismissControls.length > 0 ? { dismissControls } : {}),
+    ...readAlertChoiceRefusal(runnerErrorCode, payload.error),
     xcodebuild: {
       exitCode: 1,
       stdout: '',

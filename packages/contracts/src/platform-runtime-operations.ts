@@ -28,6 +28,7 @@ import type { FoldRuntimeOperations } from './fold-runtime.ts';
 import type { TelephonyRuntimeOperations } from './telephony-runtime.ts';
 import type { TvRemoteRuntimeOperations } from './tv-remote-runtime.ts';
 import type { KeyboardRuntimeOperations } from './keyboard-runtime.ts';
+import type { VoiceOverRuntimeOperations } from './voiceover-runtime.ts';
 import type { ClipboardRuntimeOperations } from './clipboard-runtime.ts';
 import type {
   LockScreenStatusRuntimeOperations,
@@ -87,6 +88,7 @@ export type PlatformRuntimeOperations = AccessibilityAuditRuntimeOperations &
   TelephonyRuntimeOperations &
   TvRemoteRuntimeOperations &
   KeyboardRuntimeOperations &
+  VoiceOverRuntimeOperations &
   ClipboardRuntimeOperations &
   SystemButtonRuntimeOperations &
   LockScreenStatusRuntimeOperations &
@@ -138,9 +140,11 @@ export const orientationRuntimePlanUses = Object.freeze([
 export const foldRuntimeUse = defineUse({ required: ['setFoldPose'] });
 export const telephonyRuntimeUse = defineUse({ required: ['sendTelephonyEvent'] });
 export const tvRemoteRuntimeUse = defineUse({ required: ['tvRemote'] });
+export const voiceOverRuntimeUse = defineUse({ required: ['voiceOver'] });
 export const keyboardStatusUse = defineUse({ required: ['keyboardStatus'] });
 export const keyboardDismissUse = defineUse({ required: ['keyboardDismiss'] });
 export const keyboardEnterUse = defineUse({ required: ['keyboardEnter'] });
+export const keyboardPressUse = defineUse({ required: ['keyboardPress'] });
 export const appSwitcherRuntimeUse = defineUse({ required: ['appSwitcher'] });
 export const actionButtonRuntimeUse = defineUse({ required: ['actionButton'] });
 export const shakeRuntimeUse = defineUse({ required: ['shake'] });
@@ -936,18 +940,14 @@ export const alertRuntimePlanUses = Object.freeze([
 ] as const);
 
 /**
- * `keyboard`'s action-selected uses (ADR 0019 §9: one bind per handler). `status` reads the
- * keyboard, `dismiss` and `enter` press it; the three legs differ in what they do to the device, so
- * the daemon's `keyboard-runtime.ts` admits and binds exactly one of the three exported uses per
- * request, keyed by the parsed action — never all three. Which legs one owner serves is the owner's
- * own facts to say, and no owner serves the same set: Android and the Apple runner serve all three
- * (the Apple runner on iOS and iPadOS only), HarmonyOS serves `dismiss` and `enter`, and WebDriver
- * serves all three on Android but only `dismiss` on iOS, whose probe has no `status` result shape.
+ * The parsed keyboard action selects one use per request (ADR 0019 §9).
+ * The runtime owner declares support for status, dismiss, enter, and press separately.
  */
 export const keyboardRuntimePlanUses = Object.freeze([
   keyboardStatusUse,
   keyboardDismissUse,
   keyboardEnterUse,
+  keyboardPressUse,
 ] as const);
 
 export type PlatformRuntimeHost = AppLogRuntimeHost &

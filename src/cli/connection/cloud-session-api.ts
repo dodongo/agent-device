@@ -1,3 +1,4 @@
+import { awaitWithSignal } from '@agent-device/kernel/await-with-signal';
 import { AppError } from '@agent-device/kernel/errors';
 import type { CliFlags } from '@agent-device/contracts/command';
 import { sleep } from '@agent-device/host-kit/retry';
@@ -11,6 +12,7 @@ import {
   type CloudConnectProgress,
 } from './cloud-connect-progress.ts';
 import {
+  endAttachmentByDeadline,
   exposesAttachmentCredential,
   isCredentialEndpoint,
   isUsablePluginAttachment,
@@ -42,11 +44,13 @@ import {
   budgetCapUnsupported,
   CREATE_REJECTED_MESSAGE,
   genericCreateRejection,
+  parseCreateRejection,
+} from './cloud-create-rejection.ts';
+import {
   MAX_USD_WHOLE_DIGITS,
   MICROS_PER_USD,
-  parseCreateRejection,
   USD_FRACTION_DIGITS,
-} from './cloud-create-rejection.ts';
+} from './cloud-account-blockers.ts';
 
 type CloudAccess = {
   cloudBaseUrl: string;
@@ -154,6 +158,8 @@ type CloudCreateAttempt = {
   sessionName?: string;
   observeId: (id: string) => void;
   observeInitialRejection?: () => void;
+  /** A lost or interrupted POST can still allocate, even if a replay is refused. */
+  observeUncertainPost?: () => void;
 };
 
 export async function createCloudSession(
@@ -305,7 +311,9 @@ async function postCloudSession(
     const cap = Math.max(1, Math.min(CREATE_REQUEST_TIMEOUT_MS, budget.remainingMs()));
     const timer = setTimeout(() => requestCap.abort(), cap);
     progress.resume();
-    const value = await requestCreateResponse(
+    // Only this POST can be ruled out by its headers. A lost earlier POST stays uncertain.
+    let observeUncertainPost = attempt.observeUncertainPost;
+    const response = requestCreateResponse(
       url,
       {
         method: 'POST',
@@ -317,7 +325,16 @@ async function postCloudSession(
       request.needs,
       credentials,
       observeInitialRejection,
-    ).finally(() => clearTimeout(timer));
+      () => {
+        observeUncertainPost = undefined;
+      },
+    );
+    // A late create response must never reach observeId after cancellation released the lock.
+    const value = await awaitWithSignal(response, budget.signal, () => {
+      observeUncertainPost?.();
+      return budget.stopError('allocation');
+    }).finally(() => clearTimeout(timer));
+    if (value === RETRY_CREATION) observeUncertainPost?.();
     observeInitialRejection = undefined;
     const created = observeCreateResponse(value, access, attempt);
     if (created) return created;
@@ -417,9 +434,12 @@ async function requestCreateResponse(
   needs: string[] | undefined,
   credentials: readonly string[],
   observeInitialRejection: (() => void) | undefined,
+  observeRefusal: () => void,
 ): Promise<CreateAnswer> {
   try {
     const response = requireCloudApiAnswer(await fetch(url, init), url.origin);
+    const { status } = response;
+    if (status === 404 || status === 405 || isDefinitiveCreateStatus(status)) observeRefusal();
     return await readCreateResponse(response, needs, url);
   } catch (error) {
     if (!(error instanceof AppError)) return RETRY_CREATION;
@@ -437,24 +457,7 @@ async function readCreateResponse(
   url: URL,
 ): Promise<CreateAnswer> {
   const { status } = response;
-  if (status === 502 && url.pathname === PRELOADED_SESSIONS_PATH) {
-    const body = asCloudRecord(await readBoundedCloudJson(response, MAX_SESSION_RESPONSE_BYTES));
-    if (body?.error === CLOUD_SESSION_API_REASONS.appPreloadFailed.reason) {
-      throw new AppError(
-        'COMMAND_FAILED',
-        'The cloud provider could not preload the app from --app-url.',
-        {
-          status,
-          reason: CLOUD_SESSION_API_REASONS.appPreloadFailed.reason,
-        },
-      );
-    }
-    return RETRY_CREATION;
-  }
-  if (status >= 500) {
-    await response.body?.cancel();
-    return RETRY_CREATION;
-  }
+  if (status >= 500) return await readCreateServerFailure(response, url);
   if (status === 404 || status === 405) {
     // A plain create route has no typed meaning for these, so its explanation is shown as for any
     // other unclassified refusal.
@@ -484,6 +487,47 @@ async function readCreateResponse(
   return { kind: 'created', id: body.id, body };
 }
 
+/**
+ * A server failure replays the create, except a refusal the service names: a failed app preload,
+ * or a vendor that could not issue its credential.
+ */
+async function readCreateServerFailure(response: Response, url: URL): Promise<CreateAnswer> {
+  const { status } = response;
+  if (status === 502 && url.pathname === PRELOADED_SESSIONS_PATH) {
+    const body = asCloudRecord(await readBoundedCloudJson(response, MAX_SESSION_RESPONSE_BYTES));
+    if (body?.error === CLOUD_SESSION_API_REASONS.appPreloadFailed.reason) {
+      throw new AppError(
+        'COMMAND_FAILED',
+        'The cloud provider could not preload the app from --app-url.',
+        {
+          status,
+          reason: CLOUD_SESSION_API_REASONS.appPreloadFailed.reason,
+        },
+      );
+    }
+    return RETRY_CREATION;
+  }
+  if (status === 503) {
+    const body = asCloudRecord(await readBoundedCloudJson(response, MAX_SESSION_RESPONSE_BYTES));
+    if (body?.error === CLOUD_SESSION_API_REASONS.vendorUnavailable.reason) {
+      // The service ended the session unclaimed, so a replay under the same key books nothing.
+      throw new AppError(
+        'COMMAND_FAILED',
+        'The cloud service could not start the vendor session.',
+        {
+          status,
+          reason: CLOUD_SESSION_API_REASONS.vendorUnavailable.reason,
+          retriable: true,
+          hint: 'Nothing was booked. Run agent-device connect again, or choose another offering with --vendor.',
+        },
+      );
+    }
+    return RETRY_CREATION;
+  }
+  await response.body?.cancel();
+  return RETRY_CREATION;
+}
+
 async function readCreateRefusal(
   response: Response,
   status: 400 | 402 | 409 | 422 | 429,
@@ -505,18 +549,20 @@ function isCreateRejectionStatus(status: number): status is 400 | 402 | 409 | 42
   return [400, 402, 409, 422, 429].includes(status);
 }
 
+function isDefinitiveCreateStatus(status: unknown): boolean {
+  return status === 400 || status === 402 || status === 422 || status === 429;
+}
+
 export function isDefinitiveCloudCreateRejection(error: unknown): boolean {
   if (!(error instanceof AppError)) return false;
   const { status, reason } = error.details ?? {};
   return (
-    status === 400 ||
-    status === 402 ||
-    status === 422 ||
-    status === 429 ||
+    isDefinitiveCreateStatus(status) ||
     reason === CLOUD_SETUP_REASONS.setupRequired.reason ||
     reason === CLOUD_SESSION_API_REASONS.budgetUnsupported.reason ||
     reason === CLOUD_SESSION_API_REASONS.appSourceUnsupported.reason ||
     reason === CLOUD_SESSION_API_REASONS.appPreloadFailed.reason ||
+    reason === CLOUD_SESSION_API_REASONS.vendorUnavailable.reason ||
     (status === 409 && reason === 'session_not_running')
   );
 }
@@ -667,7 +713,10 @@ function parseCloudSession(
       },
     );
   }
-  const attachment = parseCloudAttachment(record.attach, transport);
+  const attachment = endAttachmentByDeadline(
+    parseCloudAttachment(record.attach, transport),
+    deadlineAt,
+  );
   if (
     !attachment ||
     (platform !== 'ios' && platform !== 'android') ||
@@ -676,13 +725,7 @@ function parseCloudSession(
     (request.vendor && vendor !== request.vendor) ||
     !deadlineAt ||
     (viewerUrl !== undefined && !isCredentialEndpoint(viewerUrl)) ||
-    (attachment.kind === 'plugin' &&
-      !isUsablePluginAttachment(attachment, {
-        id,
-        platform,
-        baseUrl: access.cloudBaseUrl,
-        deadlineAt,
-      }))
+    (attachment.kind === 'plugin' && !isUsablePluginAttachment(attachment, deadlineAt))
   ) {
     throw invalidSession();
   }

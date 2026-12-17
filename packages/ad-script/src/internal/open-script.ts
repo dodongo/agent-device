@@ -61,6 +61,7 @@ export function appendOpenActionScriptArgs(
   if (action.flags.snapshot === false) {
     parts.push('--no-snapshot');
   }
+  if (action.flags.metroReverse === false) parts.push('--no-metro-reverse');
   appendRuntimeHintFlags(parts, action.runtime);
 }
 
@@ -78,7 +79,7 @@ const OPEN_SCRIPT_REFUSAL_REASONS = {
 const LAUNCH_ARGS_FLAG = '--launch-args';
 const LAUNCH_ARGS_PREFIX = `${LAUNCH_ARGS_FLAG}=`;
 const REPLAY_OPEN_FLAG_PATTERN =
-  /^--(?:activity|surface|relaunch|(?:no-)?test-ime|no-snapshot|foreground|platform|metro-host|metro-port|bundle-url|launch-url|launch-args)(?:=|$)/;
+  /^--(?:activity|surface|relaunch|(?:no-)?test-ime|no-metro-reverse|no-snapshot|foreground|platform|metro-host|metro-port|bundle-url|launch-url|launch-args)(?:=|$)/;
 
 export function parseReplayOpenFlags(args: string[]): {
   positionals: string[];
@@ -118,6 +119,9 @@ export function parseReplayOpenFlags(args: string[]): {
       case '--surface':
         flags.surface = parseReplaySurface(args[index + 1]);
         index += 1;
+        break;
+      case '--no-metro-reverse':
+        flags.metroReverse = false;
         break;
       case '--relaunch':
         flags.relaunch = true;

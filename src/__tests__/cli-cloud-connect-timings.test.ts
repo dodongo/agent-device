@@ -13,6 +13,7 @@ import {
   locationOf,
   proxyFrontDevice,
   withLeaseAllocation,
+  withoutAccountReadiness,
 } from './cli-cloud-session.fixtures.ts';
 
 const PLUGIN = '@fixture-vendor/hosted-device';
@@ -85,7 +86,7 @@ function stubTimedCloudApi(session: Record<string, unknown>, reattach?: Record<s
     if (init.method === 'GET') return Response.json({ id: session.id, state: 'running' });
     return new Response(null, { status: 204 });
   });
-  vi.stubGlobal('fetch', fetchMock);
+  vi.stubGlobal('fetch', withoutAccountReadiness(fetchMock));
   return fetchMock;
 }
 
@@ -186,7 +187,6 @@ function pluginSession(token: string) {
       plugin: PLUGIN,
       token,
       expiresAt: hostedDevice.deadlineAt,
-      proxyPath: `/v1/sessions/${hostedDevice.id}/fixture`,
       data: { form: 'mobile' },
     },
   };

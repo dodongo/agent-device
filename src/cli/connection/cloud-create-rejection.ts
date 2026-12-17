@@ -1,25 +1,22 @@
 // The failure a refused session create reports: a typed refusal for each reason this client knows,
 // and otherwise the generic refusal with the server's own sanitized explanation. Amounts in a
-// refusal are micro-USD strings, shown as dollars.
+// refusal are micro-USD strings, shown as dollars (see cloud-account-blockers.ts).
 
 import { AppError, CLOUD_ATTACHMENT_REASONS } from '@agent-device/kernel/errors';
 import { isCanonicalPackageName } from '@agent-device/contracts/hosted-attachment';
-import { parseCloudEndpoint } from '../cloud-origin.ts';
 import { readCloudServerText, recordCloudServerProse } from '../cloud-response.ts';
 import { CLOUD_SESSION_API_REASONS } from './cloud-session-api-reasons.ts';
 import { hostedPluginRequiredError } from './cloud-plugin-attachment.ts';
+import { clientUpgradeRequired, isClientUpgradeRequired } from './cloud-client-upgrade.ts';
+import {
+  ACCOUNT_LIMIT_HINT,
+  CONCURRENCY_LIMIT_MESSAGE,
+  LIMIT_REFUSAL_MESSAGES,
+  formatUsdMicros,
+  readBalanceRefusal,
+  readMicroUsd,
+} from './cloud-account-blockers.ts';
 
-export const MAX_USD_WHOLE_DIGITS = 13;
-export const USD_FRACTION_DIGITS = 6;
-export const MICROS_PER_USD = 10n ** BigInt(USD_FRACTION_DIGITS);
-// Cloud responses may carry any amount as wide as the widest --max-usd cap.
-const MICRO_USD_PATTERN = new RegExp(`^\\d{1,${MAX_USD_WHOLE_DIGITS + USD_FRACTION_DIGITS}}$`);
-const TOP_UP_URL_PATTERN = /^[!-~]{1,2048}$/;
-const LIMIT_HINT = 'Raise the limit in the dashboard or wait for the next month.';
-const LIMIT_REFUSAL_MESSAGES = {
-  key_budget_exceeded: 'This API key reached its spending limit, so no session was started.',
-  account_cap_exceeded: 'The account reached its spending cap, so no session was started.',
-} as const;
 export const CREATE_REJECTED_MESSAGE = 'Cloud session API could not create a session.';
 
 /** A refused explicit offering that needs a plugin this client did not offer. */
@@ -43,6 +40,9 @@ export function parseCreateRejection(
   if (status === 422 && reason === CLOUD_ATTACHMENT_REASONS.pluginRequired.reason) {
     return pluginRequiredRejection(body?.requiredPackage, status);
   }
+  // The create request withholds credential echoes for every refusal it reads.
+  if (status === 422 && isClientUpgradeRequired(body))
+    return clientUpgradeRequired(status, body, []);
   if (status === 422) return eligibilityRejection(body, needs);
   if (status === 402)
     return accountLimitRejection(reason, status) ?? insufficientBalance(body, origin);
@@ -55,7 +55,7 @@ export function parseCreateRejection(
   if (status === 429 && reason === 'concurrency_limit') {
     return new AppError(
       'COMMAND_FAILED',
-      'The account already runs its maximum number of cloud sessions. Disconnect one, then try again.',
+      `${CONCURRENCY_LIMIT_MESSAGE} Disconnect one, then try again.`,
       { status, reason },
     );
   }
@@ -110,12 +110,29 @@ function requestRejection(body: Record<string, unknown> | undefined): AppError {
   }
   if (reason !== 'invalid_request') return genericCreateRejection(status, undefined, body);
   const field = body?.field;
-  if (field !== 'device' && field !== 'os') return genericCreateRejection(status, reason, body);
-  return new AppError('INVALID_ARGS', `The cloud session API rejected --${field}.`, {
+  // Server prose about a field this client cannot name stays out of the output.
+  if (!isRequestField(field)) return genericCreateRejection(status, reason);
+  const { flag, hint } = REQUEST_FIELDS[field];
+  return new AppError('INVALID_ARGS', `The cloud session API rejected ${flag}.`, {
     status,
     reason,
     field,
+    hint,
   });
+}
+
+/** The create request fields an `invalid_request` refusal can name, with the flag that sets each. */
+const REQUEST_FIELDS = {
+  device: { flag: '--device', hint: 'Run connect cloud list to see the offered devices.' },
+  os: { flag: '--os', hint: 'Run connect cloud list to see the offered OS versions.' },
+  maxMinutes: {
+    flag: '--max-minutes',
+    hint: 'Pass --max-minutes 5 or more. A bounded cloud session lasts at least 5 minutes.',
+  },
+} as const;
+
+function isRequestField(field: unknown): field is keyof typeof REQUEST_FIELDS {
+  return typeof field === 'string' && Object.hasOwn(REQUEST_FIELDS, field);
 }
 
 function eligibilityRejection(
@@ -165,10 +182,10 @@ function eligibilityRejection(
 
 function accountLimitRejection(reason: unknown, status: 402 | 422): AppError | undefined {
   if (reason !== 'key_budget_exceeded' && reason !== 'account_cap_exceeded') return;
-  return new AppError('INVALID_ARGS', LIMIT_REFUSAL_MESSAGES[reason], {
+  return new AppError('ACCOUNT_ACTION_REQUIRED', LIMIT_REFUSAL_MESSAGES[reason], {
     status,
     reason,
-    hint: LIMIT_HINT,
+    hint: ACCOUNT_LIMIT_HINT,
   });
 }
 
@@ -203,59 +220,15 @@ function budgetExceeded(body: Record<string, unknown> | undefined): AppError {
 }
 
 function insufficientBalance(body: Record<string, unknown> | undefined, origin: string): AppError {
-  const requiredUsdMicros = readMicroUsd(body?.requiredUsdMicros);
-  const availableUsdMicros = readMicroUsd(body?.availableUsdMicros, { signed: true });
-  const shortfallUsdMicros = readMicroUsd(body?.shortfallUsdMicros);
-  const topUpUrl = readTopUpUrl(body?.topUpUrl, origin);
-  const amounts =
-    requiredUsdMicros && availableUsdMicros
-      ? ` It needs at least ${formatUsdMicros(requiredUsdMicros)} and the balance is ${formatUsdMicros(availableUsdMicros)}${shortfallUsdMicros ? ` (short by ${formatUsdMicros(shortfallUsdMicros)})` : ''}.`
-      : '';
-  const topUp = shortfallUsdMicros
-    ? `Top up the balance (needs ${formatUsdMicros(shortfallUsdMicros)} more).`
-    : 'Top up the balance.';
+  const balance = readBalanceRefusal(body, origin);
   return new AppError(
-    'INVALID_ARGS',
-    `The cloud balance is too low to start a session.${amounts}`,
+    'ACCOUNT_ACTION_REQUIRED',
+    `The cloud balance is too low to start a session.${balance.amounts}`,
     {
       status: 402,
       reason: CLOUD_SESSION_API_REASONS.insufficientBalance.reason,
-      hint: topUpUrl ? `${topUp}\nTop up at ${topUpUrl}` : topUp,
-      ...(requiredUsdMicros ? { requiredUsdMicros } : {}),
-      ...(availableUsdMicros ? { availableUsdMicros } : {}),
-      ...(shortfallUsdMicros ? { shortfallUsdMicros } : {}),
-      ...(topUpUrl ? { topUpUrl } : {}),
+      hint: balance.hint,
+      ...balance.details,
     },
   );
-}
-
-function readMicroUsd(value: unknown, { signed = false } = {}): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const magnitude = signed ? value.replace(/^-/, '') : value;
-  return MICRO_USD_PATTERN.test(magnitude) ? value : undefined;
-}
-
-// A billing link is shown to a person, so keep only a plain https (or loopback http) URL.
-function readTopUpUrl(value: unknown, origin: string): string | undefined {
-  if (typeof value !== 'string' || !TOP_UP_URL_PATTERN.test(value)) return undefined;
-  const url = parseCloudEndpoint(value, 'https:', 'http:');
-  if (
-    url?.origin === origin &&
-    url.pathname === '/app/billing' &&
-    !url.search &&
-    (!url.hash || url.hash === '#top-up')
-  )
-    return url.href;
-  return undefined;
-}
-
-function formatUsdMicros(micros: string): string {
-  const negative = micros.startsWith('-');
-  const digits = BigInt(negative ? micros.slice(1) : micros);
-  const whole = digits / MICROS_PER_USD;
-  const fraction = (digits % MICROS_PER_USD)
-    .toString()
-    .padStart(USD_FRACTION_DIGITS, '0')
-    .replace(/0+$/, '');
-  return `${negative ? '-' : ''}$${whole}.${fraction.padEnd(2, '0')}`;
 }

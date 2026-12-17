@@ -19,6 +19,7 @@ enum CommandType: String, Codable, CaseIterable {
   case touchReceiver
   case snapshot
   case accessibilityAudit
+  case voiceover
   case screenshot
   case backInApp
   case home
@@ -31,6 +32,7 @@ enum CommandType: String, Codable, CaseIterable {
   case unlockScreen
   case keyboardDismiss
   case keyboardReturn
+  case keyboardPress
   case keyboardStatus
   case alert
   case sequence
@@ -249,6 +251,7 @@ struct Command: Codable {
   let commandId: String?
   let statusCommandId: String?
   let appBundleId: String?
+  let keyboardPress: RunnerKeyboardPress?
   let text: String?
   let selectorKey: String?
   let selectorValue: String?
@@ -260,6 +263,8 @@ struct Command: Codable {
   let delayMs: Int?
   let textEntryMode: String?
   let action: String?
+  /// `alert accept` only: tap nothing unless the resolved alert is the marked launch confirmation.
+  let launchConfirmationOnly: Bool?
   let includesKeyboard: Bool?
   let displayViewport: Bool?
   let x: Double?
@@ -274,6 +279,8 @@ struct Command: Codable {
   let amount: Double?
   let pixels: Double?
   let scrollReleaseBehavior: ScrollReleaseBehavior?
+  let scrollContainerRect: SnapshotRect?
+  let scrollStartOccluders: [SnapshotRect]?
   let orientation: String?
   let gesturePlan: RunnerGesturePlan?
   let outPath: String?
@@ -301,6 +308,9 @@ extension Command {
   /// rather than re-read by each consumer.
   var traits: CommandTraits {
     switch command {
+    case .voiceover:
+      return .runnerCaptureRead(retainsJournalResponseJson: true)
+
     // The gesture families, each classified with what it is built from. keyboardReturn is the
     // sibling of keyboardDismiss (missing from the historical switch — drift the table now
     // prevents). .scroll is the fused frame-resolve + drag scroll and .desktopScroll the macOS
@@ -309,6 +319,12 @@ extension Command {
          .backInApp, .rotate, .appSwitcher,
          .keyboardDismiss, .keyboardReturn, .sequence, .gesture:
       return .interaction
+
+    case .keyboardPress:
+      return CommandTraits(
+        isInteraction: true, launchPolicy: .existingApp, convertsRecordedFailure: true,
+        retainsJournalResponseJson: true, isReadOnly: false
+      )
 
     case .findText, .readText, .touchReceiver, .gestureViewport, .keyboardStatus,
          .accessibilityAudit:
@@ -516,6 +532,8 @@ struct TargetActivationFactPayload: Codable {
 
 struct DataPayload: Codable {
   var auditIssues: [NativeAuditIssuePayload]?
+  var enabled: Bool?
+  var speech: String?
   var message: String?
   var imageBase64: String?
   var text: String?
@@ -559,6 +577,9 @@ struct DataPayload: Codable {
   var lifecycleErrorCode: String?
   var lifecycleErrorMessage: String?
   var lifecycleErrorHint: String?
+  /// The alert a recorded `accept` or `dismiss` choice refusal saw, as its live reply carried it.
+  var lifecycleErrorAlertTitle: String?
+  var lifecycleErrorAlertButtons: [String]?
   var visible: Bool?
   var wasVisible: Bool?
   var dismissed: Bool?
@@ -760,11 +781,17 @@ struct ErrorPayload: Codable {
   /// Only on an iOS `BACK_SWIPE_NO_CHANGE`: the dismiss controls in the top band the caller may press
   /// instead. Absent when there are none.
   var dismissControls: [DismissControlPayload]? = nil
+  /// Only on an alert `accept` or `dismiss` choice refusal: the alert's title and its enabled
+  /// buttons' labels, so the caller can name one with `--label`.
+  var alertTitle: String? = nil
+  var alertButtons: [String]? = nil
   private enum CodingKeys: String, CodingKey {
     case code
     case message
     case hint
     case dismissControls
+    case alertTitle
+    case alertButtons
   }
 
   static func targetAppUnavailable(bundleId: String?) -> ErrorPayload {

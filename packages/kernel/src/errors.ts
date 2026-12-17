@@ -20,6 +20,7 @@ export const KNOWN_APP_ERROR_CODES = [
   'COMMAND_FAILED',
   'SESSION_NOT_FOUND',
   'UNAUTHORIZED',
+  'ACCOUNT_ACTION_REQUIRED',
   'AMBIGUOUS_MATCH',
   'REPLAY_DIVERGENCE',
   'REPAIR_SESSION_EXPIRED',
@@ -119,7 +120,11 @@ export type AppErrorDetails = Record<string, unknown> & {
   logPathUnavailable?: string;
   diagnosticsRecord?: DiagnosticsRecordRef;
   retriable?: boolean;
-  supportedOn?: string;
+  /**
+   * A string is the legacy summary that `normalizeError` lifts to the top level. A list names the
+   * device groups that run a refused operation and stays in `details`.
+   */
+  supportedOn?: string | readonly string[];
   processExitError?: boolean;
   stdout?: string;
   stderr?: string;
@@ -245,7 +250,7 @@ export function throwDaemonError(error: DaemonError): never {
       logPathUnavailable: error.logPathUnavailable,
       diagnosticsRecord: error.diagnosticsRecord,
       retriable: error.retriable,
-      supportedOn: error.supportedOn,
+      ...(error.supportedOn === undefined ? {} : { supportedOn: error.supportedOn }),
     },
     error.cause,
   );
@@ -799,7 +804,7 @@ function stripDiagnosticMeta(
   delete output.logPathUnavailable;
   delete output.diagnosticsRecord;
   delete output.retriable;
-  delete output.supportedOn;
+  if (typeof output.supportedOn === 'string') delete output.supportedOn;
   return Object.keys(output).length > 0 ? output : undefined;
 }
 
@@ -873,6 +878,8 @@ function codeRecoveryHint(code: string): string | undefined {
       return 'This command is part of the planned API but is not implemented yet.';
     case 'UNAUTHORIZED':
       return 'Refresh daemon metadata and retry the command.';
+    case 'ACCOUNT_ACTION_REQUIRED':
+      return 'Finish the step the cloud account needs, then run the command again.';
     case 'UNKNOWN':
       return 'Unexpected internal error. Read the diagnostics log, and report it if the error persists.';
     default:
@@ -949,7 +956,7 @@ export const CLOUD_ATTACHMENT_REASONS = {
   // The scoped session credential expired or its issuer rejected it; connect again to renew it.
   tokenRejected: { reason: 'cloud_attachment_token_rejected', commands: ['connect'] },
   // The cloud session ended or its deadline passed; disconnect to clear it.
-  sessionEnded: { reason: 'cloud_session_ended', commands: ['connect', 'disconnect'] },
+  sessionEnded: { reason: 'cloud_session_ended', commands: ['connect', 'disconnect', 'install'] },
 } as const satisfies ReasonTable<'cloud sessions'>;
 
 /**

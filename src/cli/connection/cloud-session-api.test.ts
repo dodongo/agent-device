@@ -1,4 +1,5 @@
 import { afterEach, expect, test, vi } from 'vitest';
+import type { AppError } from '@agent-device/kernel/errors';
 import { mkdtempForTestSync } from '@agent-device/test-kit';
 import { resolveHostedCloudAccess } from './cloud-access.ts';
 import { HOSTED_CONNECT_BUDGET_MS, startConnectBudget } from './hosted-readiness.ts';
@@ -358,7 +359,7 @@ test.each([
   expect(observeId).not.toHaveBeenCalled();
 });
 
-test('reports typed device and os rejections', async () => {
+test('reports typed device, os, and maxMinutes rejections', async () => {
   const respond = (status: number, body: unknown) =>
     vi.stubGlobal(
       'fetch',
@@ -371,6 +372,31 @@ test('reports typed device and os rejections', async () => {
     code: 'INVALID_ARGS',
     details: { status: 400, reason: 'invalid_request', field: 'os' },
   });
+  respond(400, { error: 'invalid_request', field: 'maxMinutes', detail: 'too short' });
+  const rejected = await create().catch((error: unknown) => error);
+  expect(rejected).toMatchObject({
+    code: 'INVALID_ARGS',
+    message: 'The cloud session API rejected --max-minutes.',
+    details: {
+      status: 400,
+      reason: 'invalid_request',
+      field: 'maxMinutes',
+      hint: expect.stringContaining('--max-minutes 5'),
+    },
+  });
+  expect(JSON.stringify(rejected)).not.toContain('too short');
+  for (const field of [undefined, 7, 'region']) {
+    respond(400, {
+      error: 'invalid_request',
+      ...(field === undefined ? {} : { field }),
+      detail: 'Region eu-north is closed.',
+      hint: 'Pick another region.',
+    });
+    const unnamed = (await create().catch((error: unknown) => error)) as AppError;
+    expect(unnamed.code).toBe('COMMAND_FAILED');
+    expect(unnamed.message).toBe('Cloud session API could not create a session.');
+    expect(unnamed.details).toEqual({ status: 400, reason: 'invalid_request' });
+  }
   respond(422, { error: 'device_unavailable', device: 'ipad', os: 'iOS 27' });
   await expect(create()).rejects.toMatchObject({
     code: 'COMMAND_FAILED',
@@ -600,11 +626,11 @@ test('maps 402 insufficient_balance to bounded details and a billing link', asyn
     topUpUrl: 'https://cloud.example/app/billing#top-up',
     extra: 'dropped',
   });
-  expect(error.code).toBe('INVALID_ARGS');
+  expect(error.code).toBe('ACCOUNT_ACTION_REQUIRED');
   expect(error.details).toEqual({
     status: 402,
     reason: 'insufficient_balance',
-    hint: 'Top up the balance (needs $0.15 more).\nTop up at https://cloud.example/app/billing#top-up',
+    hint: 'Top up the balance.\nTop up at https://cloud.example/app/billing#top-up',
     requiredUsdMicros: '200000',
     availableUsdMicros: '50000',
     shortfallUsdMicros: '150000',
@@ -623,7 +649,7 @@ test('omits the billing link and shows a negative balance when top-ups are off',
     shortfallUsdMicros: '230000',
   });
   expect(error.details).not.toHaveProperty('topUpUrl');
-  expect(error.details.hint).toBe('Top up the balance (needs $0.23 more).');
+  expect(error.details.hint).toBe('Top up the balance.');
   expect(error.message).toContain('balance is -$0.03');
   expect(error.message).not.toContain('http');
 });
@@ -650,7 +676,7 @@ test.each([
     topUpUrl,
   });
   expect(error.details).not.toHaveProperty('topUpUrl');
-  expect(error.details.hint).toBe('Top up the balance (needs $0.15 more).');
+  expect(error.details.hint).toBe('Top up the balance.');
   for (const fragment of ['javascript', 'rm -rf', '\u001b', 'user:pass', 'top up', 'http']) {
     expect(error.message).not.toContain(fragment);
   }
@@ -752,9 +778,9 @@ test('drops amounts one digit over the widest --max-usd cap', async () => {
 test.each([
   [402, 'key_budget_exceeded'],
   [422, 'account_cap_exceeded'],
-])('maps %i %s to INVALID_ARGS with the limit hint', async (status, reason) => {
+])('maps %i %s to ACCOUNT_ACTION_REQUIRED with the limit hint', async (status, reason) => {
   const error = await refusal(status as 402 | 422, { error: reason });
-  expect(error.code).toBe('INVALID_ARGS');
+  expect(error.code).toBe('ACCOUNT_ACTION_REQUIRED');
   expect(error.details).toEqual({
     status,
     reason,
@@ -910,6 +936,26 @@ test.each(['broker', 'daemon'] as const)(
   },
 );
 
+test('ends a scoped credential that outlives the booking at the booking deadline', async () => {
+  const pastDeadline = new Date(Date.parse(pluginDeadline) + 5 * 60_000).toISOString();
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () =>
+      Response.json({
+        ...pluginResponse,
+        attach: { ...pluginResponse.attach, expiresAt: pastDeadline },
+      }),
+    ),
+  );
+  const created = await createCloudSession(
+    access,
+    { ...request, vendor: 'fixture-offering', accepts: pluginAccepts },
+    attempt,
+    testBudget(),
+  );
+  expect(created.attachment).toMatchObject({ kind: 'plugin', expiresAt: pluginDeadline });
+});
+
 const dataOf = (data: Record<string, unknown>) => ({
   data: { ...pluginResponse.attach.data, ...data },
 });
@@ -922,10 +968,8 @@ test.each([
   dataOf({ adbWebSocketUrl: `wss://instance.example/?query=${encodedAccount}` }),
   dataOf({ adbWebSocketUrl: 'wss://instance.example/?t=test-scoped-token' }),
   { expiresAt: new Date(Date.now() - 1000).toISOString() },
-  { expiresAt: new Date(Date.parse(pluginDeadline) + 1000).toISOString() },
   { expiresAt: undefined },
   { data: 'text' },
-  { proxyPath: '/v1/sessions/other-session/adb' },
 ])('refuses an invalid scoped plugin attachment %o', async (overrides) => {
   const observeId = vi.fn();
   vi.stubGlobal(

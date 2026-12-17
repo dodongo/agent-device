@@ -39,6 +39,7 @@ import {
 type PidScopedDescriptorPaths = Readonly<{
   outputPath: string;
   pidPath: string;
+  lifetimeId?: string;
 }>;
 
 export type PidScopedAppLogRuntimeContext = Readonly<{
@@ -95,7 +96,9 @@ export type PidScopedAppLogRuntimeOptions<
   process(context: PidScopedAppLogStartContext): Promise<PidScopedAppLogProcessPlan>;
   descriptor(input: {
     artifacts: AppLogSessionArtifacts;
+    lifetimeId: string;
     transport: AppLogProcessTransport;
+    device: DeviceInfo;
   }): Descriptor;
   envelope(input: PidScopedAppLogEnvelopeInput<Descriptor>): DurableResourceEnvelope<'app-log'>;
 }>;
@@ -253,7 +256,7 @@ async function startPidScopedAppLogs<
     throw new AppError('UNSUPPORTED_OPERATION', options.startUnavailableHint);
   }
   assertAppLogSessionArtifacts(host, input);
-  const artifacts = host.artifacts.resolveSession(input.sessionId);
+  const artifacts = host.artifacts.resolveSession(input.sessionId, input.lifetimeId);
   const context = { host, device, signal, input, artifacts, transport } as const;
   options.validateStart?.(context);
   signal.throwIfAborted();
@@ -271,6 +274,11 @@ async function startPidScopedAppLogs<
     command: plan.command,
     cleanupFailureMessage: options.cleanupFailureMessage,
   });
-  const descriptor = options.descriptor({ artifacts, transport });
+  const descriptor = options.descriptor({
+    artifacts,
+    lifetimeId: input.lifetimeId,
+    transport,
+    device,
+  });
   return createAppLogStartResult(handle, options.envelope({ input, device, owner, descriptor }));
 }

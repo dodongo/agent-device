@@ -1,3 +1,4 @@
+import { isDeepLinkTarget } from '@agent-device/contracts/command';
 import type { AndroidEmulatorLaunchIdentity } from '@agent-device/contracts/device-readiness-runtime';
 import type { HostEnvironment } from '@agent-device/kernel/source-value';
 import {
@@ -15,7 +16,10 @@ import {
 } from '@agent-device/device-selection/device-selection-resolver';
 import type { BoundDeviceRuntime } from '@agent-device/contracts/platform-runtime';
 import type { SessionSurface } from '@agent-device/contracts/session';
-import type { OpenApplicationTiming } from '@agent-device/contracts/application-lifecycle-runtime';
+import type {
+  OpenApplicationTiming,
+  StartMetroForward,
+} from '@agent-device/contracts/application-lifecycle-runtime';
 import type { DeviceBootPerformance } from '@agent-device/contracts/device-boot';
 import { resolveSessionBootOwnership } from './session-boot-ownership.ts';
 import type { DeviceInfo } from '@agent-device/kernel/device';
@@ -52,6 +56,7 @@ import {
 } from '../../session-runtime.ts';
 import { STARTUP_SAMPLE_METHOD, type StartupPerfSample } from './session-startup-metrics.ts';
 import { buildOpenResult } from './session-open-surface.ts';
+import { planMetroForward } from './session-metro-forward.ts';
 import { publishOpenSession, requireOpenSessionAdmission } from './session-open-state.ts';
 import {
   markDeferredInteractionOutcome,
@@ -211,7 +216,7 @@ export async function renewOpenSessionClaim(
   );
 }
 
-export async function completeOpenCommand(params: {
+type CompleteOpenInput = {
   req: SessionOpenRequest;
   sessionName: string;
   sessionStore: SessionStore;
@@ -222,6 +227,8 @@ export async function completeOpenCommand(params: {
   appName?: string;
   surface: SessionSurface;
   appBundleId?: string;
+  startMetroForward?: StartMetroForward;
+  storedOptOut?: boolean;
   runtimeHints: SessionRuntimeHints | undefined;
   replacedRuntimeHints?: ReplacedRuntimeHints;
   lifecycle: OpenApplicationRuntime;
@@ -234,7 +241,40 @@ export async function completeOpenCommand(params: {
   androidLaunchIdentity?: AndroidEmulatorLaunchIdentity;
   /** #4791: what the platform's own boot step reported about the preparation call this open made. */
   bootPerformance?: DeviceBootPerformance;
-}): Promise<SessionOpenResult> {
+};
+
+export async function completeOpenCommand(params: CompleteOpenInput): Promise<SessionOpenResult> {
+  const { req, sessionStore, existingRef, device, lifecycle } = params;
+  const session = requireOpenSessionAdmission(req, sessionStore, existingRef);
+  let failure: unknown;
+  const forward = await planMetroForward({
+    store: sessionStore,
+    positionals: params.openPositionals,
+    storedOptOut: params.storedOptOut,
+    replace: req.runtime !== undefined && !req.internal?.inheritedOpenRuntime,
+    session,
+    device,
+    provider: lifecycle.owner.kind === 'provider-runtime',
+    flags: req.flags,
+    runtime: params.runtimeHints,
+    start: params.startMetroForward,
+  });
+  let result: SessionOpenResult | undefined;
+  try {
+    result = await dispatchAndPublishOpen(params, forward);
+    return result;
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    await forward.releaseUncommitted(failure, result?.response);
+  }
+}
+
+async function dispatchAndPublishOpen(
+  params: CompleteOpenInput,
+  forward: Awaited<ReturnType<typeof planMetroForward>>,
+): Promise<SessionOpenResult> {
   const {
     req,
     sessionName,
@@ -255,11 +295,11 @@ export async function completeOpenCommand(params: {
     tookOverDeviceClaim,
     selection,
   } = params;
-  requireOpenSessionAdmission(req, sessionStore, existingRef);
-  const existingSession = existingRef ? sessionStore.requireCurrent(existingRef) : undefined;
+  const existingSession = requireOpenSessionAdmission(req, sessionStore, existingRef);
   const freshnessBaseline = existingSession?.snapshot;
   const shouldRelaunch = req.flags?.relaunch === true;
   let sessionAppBundleId = appBundleId;
+  const appFromUrlLookup = isAppFromUrlLookup(req.positionals?.[0], existingSession);
   const openCommandStartedAtMs = Date.now();
   const preparedSelection = markSelectionBootOccurred(
     selection,
@@ -281,6 +321,7 @@ export async function completeOpenCommand(params: {
     surface,
     sessionAppBundleId,
     appName,
+    appFromUrlLookup,
     existingRef,
     bootOwnership,
     androidLaunchIdentity: params.androidLaunchIdentity,
@@ -304,6 +345,7 @@ export async function completeOpenCommand(params: {
       outPath: req.flags?.out,
       runtimeLaunchUrl: runtimeHints?.launchUrl,
       appBundleId: sessionAppBundleId,
+      boundAppBundleId: namedSessionApp(existingSession),
       surface,
       hasExistingSession: existingSession !== undefined,
       relaunch: shouldRelaunch,
@@ -311,11 +353,14 @@ export async function completeOpenCommand(params: {
       enableTestIme: shouldActivateAndroidTestIme(device, req),
       stateDir: sessionStore.resolveDaemonStateDir(),
       runtimeHints: openApplicationRuntimeHints(runtimeHints, applyRuntimeHints),
-      execution: applicationLifecycleExecutionFromRequest(
-        req,
-        logPath,
-        openDispatchSession?.trace?.outPath,
-      ),
+      execution: {
+        metroRoutePort: forward.routePort,
+        ...applicationLifecycleExecutionFromRequest(
+          req,
+          logPath,
+          openDispatchSession?.trace?.outPath,
+        ),
+      },
     })
     .catch((error: unknown) => {
       const effectsConfirmedOrUndispatched =
@@ -367,7 +412,9 @@ export async function completeOpenCommand(params: {
     durationMs: timing.totalDurationMs,
     data: timing,
   });
+  const metroForward = await forward.finish();
   const nextRef = publishOpenSession({
+    metroForward,
     req,
     sessionStore,
     sessionName,
@@ -376,10 +423,12 @@ export async function completeOpenCommand(params: {
     surface,
     appBundleId: sessionAppBundleId,
     appName,
+    appFromUrlLookup,
     deviceClaim,
     bootOwnership,
     androidLaunchIdentity: params.androidLaunchIdentity,
   });
+  forward.commit();
   const openResult = buildOpenResult({
     sessionName: openDispatchSession?.name ?? resolvePublicSessionName(req),
     sessionStateDir,
@@ -413,7 +462,14 @@ export async function completeOpenCommand(params: {
     postOpenObservation: timing.postOpenObservation,
     result: openResult,
   });
-  return { type: 'opened', ref: nextRef, response: { ok: true, data: openResult } };
+  return {
+    type: 'opened',
+    ref: nextRef,
+    response: {
+      ok: true,
+      data: { ...openResult, ...forward.report },
+    },
+  };
 }
 
 function shouldHidePreviousClaimOwner(
@@ -428,7 +484,7 @@ function shouldHidePreviousClaimOwner(
 }
 
 function recordPublishedOpen(params: {
-  req: DaemonRequest;
+  req: SessionOpenRequest;
   sessionStore: SessionStore;
   sessionName: string;
   ref: SessionRef;
@@ -443,8 +499,14 @@ function recordPublishedOpen(params: {
   sessionStore.clearCloseEffectsUnconfirmed(ref);
   const session = sessionStore.requireCurrent(ref);
   markPostOpenStabilization(session, params.postOpenObservation, req.flags);
-  if (req.runtime !== undefined) {
-    setSessionRuntimeHintsForOpen(sessionStore, sessionName, runtimeHints, appBundleId);
+  if (req.runtime !== undefined && !req.internal?.inheritedOpenRuntime) {
+    setSessionRuntimeHintsForOpen(
+      sessionStore,
+      sessionName,
+      runtimeHints,
+      appBundleId,
+      req.flags?.metroReverse,
+    );
   } else if (runtimeHints) {
     bindStoredRuntimeHintsToApp(sessionStore, sessionName, appBundleId);
   }
@@ -461,9 +523,34 @@ function recordPublishedOpen(params: {
     command: 'open',
     positionals: params.positionals,
     flags: req.flags ?? {},
-    runtime: req.runtime !== undefined ? runtimeHints : undefined,
+    runtime: req.internal?.verifiedLocalMetro
+      ? { ...runtimeHints, metroHost: undefined }
+      : req.runtime !== undefined
+        ? runtimeHints
+        : undefined,
     result,
   });
+}
+
+/**
+ * Whether the session app stays un-named after this open, judged by what the caller passed, not by
+ * the target the open resolved. An open that passes no target, such as a bare `--relaunch`, never
+ * names the session app: an attached or URL-resolved app stays un-named. A deep link names no app: the session app is then the URL's scheme
+ * owner, unless an earlier open of this session named one. An app a snapshot attached was never
+ * named either.
+ */
+function isAppFromUrlLookup(
+  requestedTarget: string | undefined,
+  existingSession: SessionState | undefined,
+): boolean {
+  if (requestedTarget === undefined) return existingSession?.appProvenance !== undefined;
+  if (!isDeepLinkTarget(requestedTarget)) return false;
+  return !existingSession?.appBundleId || existingSession.appProvenance !== undefined;
+}
+
+/** The session app an earlier open named, never one a URL or a snapshot attach bound. */
+function namedSessionApp(existingSession: SessionState | undefined): string | undefined {
+  return existingSession?.appProvenance === undefined ? existingSession?.appBundleId : undefined;
 }
 
 async function prepareOpenDispatchSession(params: {
@@ -474,6 +561,7 @@ async function prepareOpenDispatchSession(params: {
   surface: SessionSurface;
   sessionAppBundleId: string | undefined;
   appName: string | undefined;
+  appFromUrlLookup: boolean;
   existingRef: SessionRef | undefined;
   bootOwnership: CloseBootOwnership;
   androidLaunchIdentity?: AndroidEmulatorLaunchIdentity;
@@ -501,6 +589,7 @@ async function prepareOpenDispatchSession(params: {
     surface: params.surface,
     appBundleId: params.sessionAppBundleId,
     appName: params.appName,
+    appFromUrlLookup: params.appFromUrlLookup,
     bootOwnership: params.bootOwnership,
     androidLaunchIdentity: params.androidLaunchIdentity,
   });
@@ -659,6 +748,7 @@ export async function openNewSessionWithDeviceClaim(params: {
       appBundleId: details.details.appBundleId,
       appName: details.details.appName,
       runtimeHints: details.details.runtime,
+      startMetroForward: details.details.startMetroForward,
       replacedRuntimeHints: details.details.replacedRuntimeHints,
       lifecycle,
       applyRuntimeHints,

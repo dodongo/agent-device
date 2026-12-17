@@ -50,6 +50,7 @@ export type ApplicationLifecycleExecution = Readonly<{
   launchConsole?: string;
   launchArgs?: readonly string[];
   clearAppState?: boolean;
+  metroRoutePort?: number;
   iosXctestrunFile?: string;
   iosXctestDerivedDataPath?: string;
   iosXctestEnvDir?: string;
@@ -75,6 +76,9 @@ export type OpenTargetResolution = Readonly<{
   appName?: string;
 }>;
 
+/** Start a route on the bound device and return its session-owned cleanup. */
+export type StartMetroForward = (port: number) => Promise<() => Promise<void>>;
+
 /** Native work that must occur before the visible open dispatch. */
 export type OpenApplicationPreparationInput = Readonly<{
   target?: string;
@@ -83,6 +87,7 @@ export type OpenApplicationPreparationInput = Readonly<{
   surface: SessionSurface;
   prewarmRunnerOnColdBoot: boolean;
   execution: ApplicationLifecycleExecution;
+  onMetroForward?: (start: StartMetroForward) => void;
   /**
    * #4791: an owner whose preparation contains the step that could boot the device reports what that
    * step did with its own call: `performed: true` is positive proof this open booted the device, and
@@ -121,6 +126,11 @@ export type OpenApplicationInput = Readonly<{
   outPath?: string;
   runtimeLaunchUrl?: string;
   appBundleId?: string;
+  /**
+   * The app the session was bound to before this open, never resolved from this open's target. A
+   * bare deep link may be confirmed for this app only; an app resolved from the URL proves no intent.
+   */
+  boundAppBundleId?: string;
   surface: SessionSurface;
   hasExistingSession: boolean;
   relaunch: boolean;
@@ -218,7 +228,7 @@ export type PostOpenObservationFailure =
  * An alert seen in place of the launch, and what the open reported about it. `accepted`: iOS held
  * a launch URL behind `Open in "<App>"?` naming the session app, and the open accepted it.
  * `unanswered`: the open saw an alert it did not answer, and the required reason names which leg
- * outran it; the prompt stays on screen for `alert accept`.
+ * outran it; the prompt stays on screen for `alert accept --label` with its open button.
  */
 export type LaunchConfirmation = 'accepted' | 'unanswered';
 

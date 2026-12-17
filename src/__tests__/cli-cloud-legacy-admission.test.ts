@@ -17,6 +17,7 @@ import {
 } from '../cli/connection/cloud-connection-record.ts';
 import { runCliCapture } from './cli-capture.ts';
 import { seedConnectionState } from './remote-connection.fixtures.ts';
+import { withoutAccountReadiness } from './cli-cloud-session.fixtures.ts';
 import * as connectionMetro from '../cli/commands/connection-metro-runtime.ts';
 
 test('a selected direct route rechecks ownership before handing off a request', async () => {
@@ -88,7 +89,7 @@ test('connection commands refuse lock contention before and during allocation', 
       ? Response.json({ id, state: 'running' })
       : new Response(null, { status: 204 }),
   );
-  vi.stubGlobal('fetch', fetchMock);
+  vi.stubGlobal('fetch', withoutAccountReadiness(fetchMock));
   const acquire = hostFiles.acquireProcessLock;
   const acquireSpy = vi
     .spyOn(hostFiles, 'acquireProcessLock')
@@ -148,7 +149,7 @@ test('disconnect waits for the lock on a committed cloud session', async () => {
       ? Response.json({ id, state: 'running' })
       : new Response(null, { status: 204 }),
   );
-  vi.stubGlobal('fetch', fetchMock);
+  vi.stubGlobal('fetch', withoutAccountReadiness(fetchMock));
   let observedContention!: () => void;
   const contention = new Promise<void>((resolve) => {
     observedContention = resolve;
@@ -217,7 +218,7 @@ test('legacy hosted profiles do not refresh credentials or dispatch device comma
     },
   });
   const fetchMock = vi.fn();
-  vi.stubGlobal('fetch', fetchMock);
+  vi.stubGlobal('fetch', withoutAccountReadiness(fetchMock));
   try {
     const env = {
       AGENT_DEVICE_STATE_DIR: stateDir,
@@ -292,9 +293,10 @@ test('legacy hosted profiles do not refresh credentials or dispatch device comma
   }
 });
 
-test('a pending hosted session takes teardown precedence over a legacy profile', async () => {
+async function disconnectPendingBesideLegacy(hostedLeaseId?: string) {
   const { stateDir, session, cloudBaseUrl } = seedLegacyConnection('fixture-legacy-lease');
   const location = { stateDir, session };
+  const legacy = readRemoteConnectionState(location);
   const record = prepareCloudConnection(
     session,
     {
@@ -307,13 +309,13 @@ test('a pending hosted session takes teardown precedence over a legacy profile',
     null,
   );
   record.id = '00000000-0000-4000-8000-000000000001';
-  writeCloudConnection(location, record);
+  writeCloudConnection(location, { ...record, hostedLeaseId });
   const fetchMock = vi.fn(async (_url: URL, init: RequestInit) =>
     init.method === 'GET'
       ? Response.json({ id: record.id, state: 'running' })
       : new Response(null, { status: 204 }),
   );
-  vi.stubGlobal('fetch', fetchMock);
+  vi.stubGlobal('fetch', withoutAccountReadiness(fetchMock));
   try {
     const disconnected = await runCliCapture(['disconnect', '--json'], {
       env: {
@@ -324,16 +326,39 @@ test('a pending hosted session takes teardown precedence over a legacy profile',
         AGENT_DEVICE_CLOUD_API_KEY: 'fixture-cloud-key',
       },
     });
-    expect(disconnected.code, disconnected.stdout).toBeNull();
+    expect(readRemoteConnectionState(location)).toEqual(legacy);
     expect(disconnected.calls).toEqual([]);
     expect(fetchMock.mock.calls.map(([url, init]) => [url.pathname, init.method])).toEqual([
       ['/v1/sessions', 'GET'],
       [`/v1/sessions/${record.id}`, 'DELETE'],
     ]);
-    expect(readCloudConnection(location)).toBeNull();
+    expect(fetchMock.mock.calls[0]![0].searchParams.get('idempotencyKey')).toBe(record.generation);
+    return { disconnected, location };
   } finally {
     vi.unstubAllGlobals();
   }
+}
+
+test('a pending hosted session takes teardown precedence over a legacy profile', async () => {
+  const { disconnected, location } = await disconnectPendingBesideLegacy();
+  expect(disconnected.code, disconnected.stdout).toBeNull();
+  expect(readCloudConnection(location)).toBeNull();
+});
+
+test('a legacy lease cannot settle the proposed lease of a pending booking', async () => {
+  const hostedLeaseId = 'proposed-hosted-lease';
+  const { disconnected, location } = await disconnectPendingBesideLegacy(hostedLeaseId);
+  expect(disconnected.code).toBe(1);
+  expect(JSON.parse(disconnected.stdout).error.details).toMatchObject({
+    reason: 'cloud_connect_rollback_failed',
+    cleanup: 'unconfirmed',
+  });
+  expect(readCloudConnection(location)).toMatchObject({
+    hostedLeaseId,
+    brokerReleased: true,
+    rollback: true,
+    phase: 'closing',
+  });
 });
 
 test('a credential-bound legacy record without a lease clears locally', async () => {
@@ -384,7 +409,7 @@ test.each([
   expect(readCloudConnection(location)).toBeNull();
 
   const fetchMock = vi.fn();
-  vi.stubGlobal('fetch', fetchMock);
+  vi.stubGlobal('fetch', withoutAccountReadiness(fetchMock));
   try {
     const result = await runCliCapture(['disconnect', '--forget', '--session', session, '--json'], {
       env: { AGENT_DEVICE_STATE_DIR: stateDir },
@@ -438,7 +463,7 @@ test('disconnect proves a saved binding without a transaction record before DELE
   const fetchMock = vi.fn(
     async (_url: URL, _init: RequestInit) => new Response(null, { status: 204 }),
   );
-  vi.stubGlobal('fetch', fetchMock);
+  vi.stubGlobal('fetch', withoutAccountReadiness(fetchMock));
   try {
     const noCredential = await runCliCapture(['disconnect', '--json'], {
       env: { ...env, AGENT_DEVICE_CLOUD_API_KEY: undefined },
@@ -490,7 +515,7 @@ test('disconnect proves a saved binding without a transaction record before DELE
 test('bare connect with a configured daemon endpoint keeps its own scope', async () => {
   const workspace = mkdtempForTestSync('configured-daemon-connect-');
   const fetchMock = vi.fn();
-  vi.stubGlobal('fetch', fetchMock);
+  vi.stubGlobal('fetch', withoutAccountReadiness(fetchMock));
   try {
     const env = {
       AGENT_DEVICE_STATE_DIR: workspace,

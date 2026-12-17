@@ -46,8 +46,8 @@ function appleDevice(overrides: Partial<DeviceInfo> = {}): DeviceInfo {
 }
 
 const leaves = {
-  ios: appleDevice(),
-  ipados: appleDevice({ appleOs: 'ipados' }),
+  ios: appleDevice({ osVersion: '27.0' }),
+  ipados: appleDevice({ appleOs: 'ipados', osVersion: '27.2.1' }),
   tvos: appleDevice({ appleOs: 'tvos', target: 'tv' }),
   macos: appleDevice({ appleOs: 'macos', kind: 'device', target: 'desktop' }),
   visionos: appleDevice({ appleOs: 'visionos' }),
@@ -579,11 +579,10 @@ function expectNavigationAndKeyboardFacts(
   expectOperationAvailability(binding, 'unlockOrientation', false);
   expectOperationAvailability(binding, 'keyboardDismiss', mobileInputEligible);
   expectOperationAvailability(binding, 'keyboardEnter', mobileInputEligible);
-  expectOperationAvailability(
-    binding,
-    'keyboardStatus',
-    mobileInputEligible && device.appleOs !== 'visionos',
-  );
+  const statusEligible = mobileInputEligible && device.appleOs !== 'visionos';
+  expectOperationAvailability(binding, 'keyboardStatus', statusEligible);
+  const voiceOverAvailable = device.appleOs === 'ios' || device.appleOs === 'ipados';
+  expectOperationAvailability(binding, 'voiceOver', voiceOverAvailable);
   expectTvRemoteFact(binding, device);
 }
 
@@ -784,11 +783,12 @@ test('lists Apple apps through the package-owned resolver', async () => {
   listApps.mockClear();
   const runtime = createApplePlatformRuntime(platformRuntimeHostFixture());
   const device = appleDevice();
+  const scopeSignal = new AbortController().signal;
   const binding = await runtime.bind({
     device,
     intent: { kind: 'ordinary' },
     scope: {
-      signal: new AbortController().signal,
+      signal: scopeSignal,
       diagnostics: { emit: () => {} },
       progress: { report: () => {} },
     },
@@ -797,7 +797,8 @@ test('lists Apple apps through the package-owned resolver', async () => {
   await expect(binding.operations.listApps?.({ device, filter: 'all' })).resolves.toEqual([
     { id: 'com.example.app', name: 'Example' },
   ]);
-  expect(listApps).toHaveBeenCalledWith(device, 'all');
+  expect(listApps).toHaveBeenCalledWith(device, 'all', { signal: scopeSignal });
+  expect(listApps.mock.calls[0]?.[2]?.signal).toBe(scopeSignal);
 });
 
 type LegacyLifecycleCell = Readonly<{

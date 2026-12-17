@@ -103,6 +103,7 @@ export type AppOpenOptions = AgentDeviceRequestOverrides &
     saveScript?: boolean | string;
     /** #1258: overwrite an existing --save-script target instead of refusing. Alias: --overwrite. */
     force?: boolean;
+    metroReverse?: boolean;
     testIme?: boolean;
     noRecord?: boolean;
     runtime?: SessionRuntimeHints;
@@ -116,6 +117,7 @@ export type AppOpenResult = AppOpenResultBase &
   (LaunchConfirmationClientOutcome | LaunchConfirmationAbsent);
 
 type AppOpenResultBase = {
+  metroForwardedPort?: number;
   session: string;
   warnings?: string[];
   /**
@@ -217,6 +219,13 @@ export type AppUninstallOptions = DeviceCommandBaseOptions &
   Omit<LeaseDeviceSpec, 'deviceNeeds'> & {
     app: string;
   };
+
+/** A missing package or bundle ID yields `wasInstalled: false`. An unknown display name can fail. */
+export type AppUninstallResponse = {
+  platform: PublicPlatform;
+  app: string;
+  message?: string;
+} & ({ wasInstalled: true; appId: string } | { wasInstalled: false; appId?: never });
 
 export type AppTriggerEventOptions = DeviceCommandBaseOptions & {
   event: string;

@@ -135,14 +135,26 @@ agent-device logs path
 
 This flow gives you logs, recent network activity, and a quick metrics sample from the active app session, starting from an empty log.
 
-`open` prints `Session state: <path>`. That directory holds the run's request diagnostics, Apple runner output, and app logs; see [Find a session's logs and artifacts](/docs/sessions#find-a-sessions-logs-and-artifacts).
+`open` prints `Session state: <path>`. That directory holds the run's request diagnostics and Apple runner output; `logs path` names the app log. See [Find a session's logs and artifacts](/docs/sessions#find-a-sessions-logs-and-artifacts).
 
-When a command fails, stderr starts and ends with the same summary line, so the error stays visible when you keep only the first or the last line of output. Live progress and `--debug` output can print before the first copy, so `tail -1` or `--json` is the reliable way to read the error:
+When a command fails and stderr is not a terminal, such as when an agent or a script reads it, stderr starts and ends with the same summary line, so the error stays visible when you keep only the first or the last line of output. Live progress and `--debug` output can print before the first copy, so `tail -1` or `--json` is the reliable way to read the error:
 
 ```text
 Error (COMMAND_FAILED): tap @e12: runner did not answer within 10s. May have reached the device. Next: Run snapshot to check the screen before you retry. Read the diagnostics log for the failing step.
 Log: /Users/me/.agent-device/sessions/<session>/request-records/<record-id>.ndjson
 Error (COMMAND_FAILED): tap @e12: runner did not answer within 10s. May have reached the device. Next: Run snapshot to check the screen before you retry. Read the diagnostics log for the failing step.
+```
+
+In a terminal, the error prints once, as separate lines, with the log path last. Setup and top-up links are clickable and underlined when colors are on. `NO_COLOR` turns the styling off, even when `FORCE_COLOR` is set:
+
+```text
+
+Error: tap @e12: runner did not answer within 10s.
+Code: COMMAND_FAILED
+May have reached the device.
+Next: Run snapshot to check the screen before you retry.
+  Read the diagnostics log for the failing step.
+Log: /Users/me/.agent-device/sessions/<session>/request-records/<record-id>.ndjson
 ```
 
 When agent-device knows whether the action reached the device, the summary says so. `May have reached the device` means the action can already have run, so check the screen before you retry it. `Not dispatched` means a retry is safe. A summary with neither does not prove that the action did not run. `Next` is the step to take. The `Log` line names the failing request's diagnostics file.
@@ -205,21 +217,37 @@ agent-device logs mark "before submit"
 Run `logs path` to get the log file, then `grep` that path so only matching lines enter agent context:
 
 ```bash
-# Prints the app log path, for example ~/.agent-device/sessions/default/app.log
-agent-device logs path
+# Prints this session's app log path
+LOG="$(agent-device logs path)"
 
 # -n adds line numbers; -E allows | without escaping
-grep -n "Error\|Exception\|Fatal" ~/.agent-device/sessions/default/app.log
-grep -n -E "Error|Exception|Fatal|crash" ~/.agent-device/sessions/default/app.log
-grep -n -E "agent-device.*mark|before submit" ~/.agent-device/sessions/default/app.log
+grep -n "Error\|Exception\|Fatal" "$LOG"
+grep -n -E "Error|Exception|Fatal|crash" "$LOG"
+grep -n -E "agent-device.*mark|before submit" "$LOG"
 
 # Last 50 lines only
-tail -50 ~/.agent-device/sessions/default/app.log
+tail -50 "$LOG"
 ```
 
-- Replace the example path with the one `logs path` prints.
+- The file is on the daemon's machine. When the daemon is remote, use [`logs read`](#read-app-logs-through-the-daemon) instead.
 - Prefer targeted patterns (such as `Error`, `Exception`, or your own log tags) over reading the whole file.
 - `logs mark "before submit"` writes a line prefixed with `[agent-device][mark][...]`, so grep for `agent-device.*mark` to find your timing markers.
+
+#### Read app logs through the daemon
+
+`logs path` names a file on the daemon's machine. When the daemon runs on another machine, or a program consumes the log, page the lines with `logs read`:
+
+```bash
+agent-device logs clear --restart --json   # data.cursor marks where this capture starts
+agent-device logs read 100 <cursor> --json
+```
+
+- `logs start`, `logs clear`, and `logs mark` include `cursor` when the app-log file can be read. Reading from a returned cursor starts after that position. `logs mark` applies `AGENT_DEVICE_APP_LOG_REDACT_PATTERNS` before writing.
+- Each page returns up to `limit` entries (default 100, at most 500), capped at 256 KiB of serialized JSON entries and 512 KiB of raw file scanned per call, oldest first, with `endCursor` to resume from. `nextCursor` is present when more log data follows (including when a scan budget stops across blank or very long lines).
+- Each entry has `kind` and `raw`. A `log` entry also has `timestamp`, `nativeLevel`, `pid`, and `message`, `level` when the native level maps to one, `process` on Apple platforms, and `source` when the line names one; a `mark` entry is a `logs mark` line; a `raw` entry is a line in no parsed format, such as stream preamble or the later lines of a stack trace. A line longer than 8 KiB is cut and flagged `clipped`.
+- `source` is the subsystem and category on Apple platforms and the tag on Android. Filter on it rather than on `level`: the OS logs errors of its own under the app's process.
+- App logs are scoped to each session lifetime, so closing and reopening a session name starts with a fresh log. Cursors survive rotation within that lifetime; a cursor from before `logs clear`, from an earlier session lifetime, or older than the retained files fails with `details.reason: "APP_LOG_CURSOR_EXPIRED"` and `details.earliestCursor`.
+- `logs read` starts and stops nothing, and reads a stopped stream's log. A short line the stream is still writing appears once it is complete.
 
 ### Network inspection
 
@@ -229,8 +257,8 @@ agent-device network dump 25 --include headers
 agent-device network dump 25 --include all
 ```
 
-- `network dump` parses recent HTTP(s) entries from the session app log for app/device sessions and from managed `agent-browser` request history for web sessions.
-- For app/device sessions, results depend on what the app writes to the platform log.
+- `network dump` reads recent HTTP(S) entries from one of three sources. On a Limrun session connected with `--provider-network-logs`, it reads the live tunnel capture. On other app and device sessions, and on a Limrun session without a live capture, it parses the session app log. On web sessions, it reads the managed `agent-browser` request history.
+- When the source is the app log, results depend on what the app writes to the platform log.
 - On Android, results include logcat timestamps, and status and duration can be filled in from adjacent GIBSDK packet lines when the URL is logged separately. Log streaming reattaches to the app's new process after a restart.
 - On iOS simulators, logs stream from inside the simulator, and `network dump` reads recent simulator log history when the live window is sparse. History reads only the processes under the app's own install path, so another installed app adds nothing, even one with the same executable name or an overlapping bundle id. Two installs of a byte-identical binary are not told apart. If the install path cannot be read, history is skipped and a note says so. History keeps the newest lines within the scan limit. `AGENT_DEVICE_APP_LOG_REDACT_PATTERNS` applies to history too. With an invalid pattern, history is skipped and a note says so.
 - On iOS, an entry from simulator history takes its status and duration from the system's task summary when the log holds one. The system log has no request method or body, so those fields stay empty unless the app logs them.
@@ -295,6 +323,7 @@ Keep the saved Simpleperf profile at its stop output path until you generate the
 - After an Android URL or deep-link `open`, including Expo Go and dev-client shells, agent-device tries to detect the foreground package. If the session still has no package, package-bound metrics stay unavailable until you run `open <app>`.
 - The Simpleperf report artifact keeps up to 50 parsed rows.
 - Without `--json`, each perf area prints a compact summary.
+- When a device cannot run a perf form, the command fails with `UNSUPPORTED_OPERATION`. If its platform or provider lacks the form, the hint and `details.supportedOn` name the device groups that run it, for example `local Android` or `Limrun Android`.
 
 ## Where to go deeper
 

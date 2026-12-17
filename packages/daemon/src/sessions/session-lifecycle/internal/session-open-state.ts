@@ -16,16 +16,19 @@ export function requireOpenSessionAdmission(
   req: SessionOpenRequest,
   store: SessionStore,
   ref: SessionRef | undefined,
-): void {
+): SessionState | undefined {
   if (ref) {
     store.assertAdmissionOpen(ref.address);
-    assertSameOpenOwner(req, store.requireCurrent(ref));
-  } else {
-    requireSessionOpenSlot(req).assertPublishable();
+    const current = store.requireCurrent(ref);
+    assertSameOpenOwner(req, current);
+    return current;
   }
+  requireSessionOpenSlot(req).assertPublishable();
+  return undefined;
 }
 
 export function publishOpenSession(params: {
+  metroForward?: SessionState['metroForward'];
   req: SessionOpenRequest;
   sessionStore: SessionStore;
   sessionName: string;
@@ -34,6 +37,8 @@ export function publishOpenSession(params: {
   surface: SessionSurface;
   appBundleId?: string;
   appName?: string;
+  /** Whether `appBundleId` came only from a deep link's scheme owner. */
+  appFromUrlLookup?: boolean;
   deviceClaim?: DeviceClaimSessionOwnership;
   /** #4162: who owns stopping this device, and what close must say when nobody proved a boot. */
   bootOwnership: CloseBootOwnership;
@@ -51,14 +56,15 @@ export function publishOpenSession(params: {
     bootOwnership,
   } = params;
   requireOpenSessionAdmission(req, store, existingRef);
+  const metro = 'metroForward' in params ? { replace: params.metroForward } : 'retain';
   if (existingRef) {
-    store.updateOpenDevice(existingRef, device, bootOwnership, params.androidLaunchIdentity);
+    store.updateOpenDevice(existingRef, device, bootOwnership, params.androidLaunchIdentity, metro);
     const session = store.update(existingRef, {
       surface,
       appBundleId,
       appName,
       // A targeted open owns the app it opened, so close terminates it again.
-      appProvenance: undefined,
+      appProvenance: params.appFromUrlLookup ? 'url-lookup' : undefined,
     });
     if (deviceClaim) session.deviceClaim = deviceClaim;
     clearSessionSnapshot(session);
@@ -71,6 +77,7 @@ export function publishOpenSession(params: {
     surface,
     appBundleId,
     appName,
+    ...(params.appFromUrlLookup ? { appProvenance: 'url-lookup' as const } : {}),
     createdAt: Date.now(),
     actions: [],
     deviceClaim,
@@ -78,7 +85,7 @@ export function publishOpenSession(params: {
   const ref = requireSessionOpenSlot(req).publish(draft).current()!;
   // The store decides what each ownership answer records; a fresh draft carries the device already,
   // and 'none' writes nothing but its absence. No second copy of that rule belongs here.
-  store.updateOpenDevice(ref, device, bootOwnership, params.androidLaunchIdentity);
+  store.updateOpenDevice(ref, device, bootOwnership, params.androidLaunchIdentity, metro);
   return store.refresh(ref);
 }
 

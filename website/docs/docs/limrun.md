@@ -67,7 +67,7 @@ export AGENT_DEVICE_SESSION=preview-ios
 
 agent-device connect limrun --platform ios
 agent-device open com.example.app
-agent-device snapshot -i
+# Prints the first interactive snapshot; refs vary.
 agent-device disconnect
 ```
 
@@ -103,7 +103,7 @@ export AGENT_DEVICE_SESSION=checkout-android
 agent-device connect limrun --platform android
 agent-device install com.example.app ./app.apk
 agent-device open com.example.app --relaunch
-agent-device snapshot -i
+# Prints the first interactive snapshot; refs vary.
 agent-device click 'label="Continue"'
 agent-device close
 agent-device disconnect
@@ -118,7 +118,7 @@ export AGENT_DEVICE_SESSION=checkout-ios
 agent-device connect limrun --platform ios
 agent-device install com.example.app ./MyApp.app
 agent-device open com.example.app
-agent-device snapshot -i
+# Prints the first interactive snapshot; refs vary.
 agent-device screenshot ./screen.png
 agent-device record start ./session.mp4
 agent-device click 'label="Continue"'
@@ -159,7 +159,7 @@ export AGENT_DEVICE_SESSION=watch
 agent-device connect limrun --platform ios
 agent-device boot
 agent-device open com.apple.NanoSettings
-agent-device snapshot -i
+# Prints the first interactive snapshot; refs vary.
 agent-device scroll down
 agent-device screenshot ./watch.png
 agent-device close --shutdown
@@ -170,11 +170,24 @@ To drive an existing Watch, set `LIM_IOS_INSTANCE_URL` and `LIM_IOS_INSTANCE_TOK
 
 For an unpublished build, set `AGENT_DEVICE_LIMRUN_WATCHOS_RUNNER_APP` to the watchsimulator XCTest runner `.app` built from the same checkout with Xcode 27. Stable releases with Watch support download the matching Watch runner automatically. In the Node.js SDK, pass `iosModel: 'watch'` when creating your Limrun runtime.
 
-## Connect an iOS app to Metro
+## Connect an app to local Metro
 
-Automatic launch URL discovery for an installed Expo dev client requires an HTTPS Limrun instance URL, one installed owner for its `exp+` scheme, and Metro runtime information. For a plaintext attachment, pass the URL explicitly with `agent-device open <app> --launch-url <url>`. If a launch prompt appears, inspect it with `agent-device alert get` and answer it with `agent-device alert accept` or `agent-device alert dismiss`.
+Start Metro on port 8085 in the project directory. After connecting to Limrun, use the same session for each command.
 
-For a local Metro server, connect with `--provider-network-logs` and include `localhost:8081`, or your Metro port, in `--provider-network-hosts`. While the session is open, the app can reach that port on the machine running agent-device. See [Capture session network traffic](#capture-session-network-traffic) for the network changes this option makes. Otherwise, use a publicly reachable HTTPS Metro endpoint. `port reverse` is Android-only.
+```bash
+agent-device open com.example.app --metro-port 8085
+agent-device metro reload
+agent-device close
+agent-device disconnect
+```
+
+Before launch, agent-device checks that `localhost:8085/status` reports a running Metro and a project root matching this directory or its parent or child. Android uses ADB reverse. It reuses an identical existing mapping and leaves it in place on close. It refuses to overwrite a different mapping. iOS uses the instance’s destination tunnel with only `localhost:8085` and inspection disabled. Neither route needs a public URL or a HAR capture. Close or disconnect releases the route that agent-device created. With `--json`, a successful forward includes `data.metroForwardedPort`. To keep local verification and supply your own route, add `--no-metro-reverse`. To skip Metro verification and forwarding, pass `--metro-host` with the port. Android still creates a reverse for a localhost URL unless `--no-metro-reverse` covers its port.
+
+For an Expo development client, agent-device reads the installed app’s `exp+` scheme on the device. On Android, the selected package supplies the scheme. If the scheme is missing or ambiguous, pass the app’s development URL with `--launch-url`. An explicit `<scheme>://expo-development-client/?url=...` opens without writing Android preferences. Encode the Metro address in the URL, for example `http%3A%2F%2Flocalhost%3A8085`. Bare React Native builds must allow writing their dev-server settings.
+
+On iOS, automatic launch URL discovery for an installed Expo dev client requires an HTTPS Limrun instance URL, one installed owner for its `exp+` scheme, and Metro runtime information. For a plaintext attachment, pass the URL explicitly with `agent-device open <app> --launch-url <url>`. If a launch prompt appears, inspect it with `agent-device alert get` and answer it with `agent-device alert accept --label "<open button>"` or `agent-device alert dismiss --label "<cancel button>"`.
+
+Each instance has one destination tunnel. If [network capture](#capture-session-network-traffic) already uses it on iOS, include `localhost:8085` in `--provider-network-hosts` and open with `--metro-host localhost --metro-port 8085` to use that route.
 
 ## Read Android performance data
 
@@ -211,7 +224,9 @@ To drive Limrun only through MCP, see [Use a provider only through MCP](/docs/de
 
 ## Capture session network traffic
 
-Use `--provider-network-logs` when you debug an app's network requests on a remote Limrun device. The device's traffic is captured while the session runs. `agent-device artifacts` and `close` write it as a HAR 1.2 file and print its path.
+Use `--provider-network-logs` when you debug an app's network requests on a remote Limrun device. The device's traffic is captured while the session runs. `agent-device artifacts` and `close` write it as a HAR 1.2 file and print its path, and `network dump` reads it while the capture runs.
+
+While the capture runs, `network dump` lists the latest captured requests, newest first. It redacts the credentials that it recognizes by field name or format, so it can miss a secret that neither one shows. It hides the user info and the whole query of each request URL, whatever its scheme. In headers, bodies, and errors, it hides the query of a URL up to the next space. It cuts each field to 2048 characters. Outside valid JSON, it also hides what follows a secret field such as `password`: the rest of the line, or the rest of the text when the name or the value is quoted. The headers of one request or response share one 2048-character budget, and a header that does not fit is left out. It does not read the app log, so requests to hosts outside `--provider-network-hosts` are missing. Without the capture, `network dump` reads the session app log.
 
 Before you turn it on, know what the capture changes:
 

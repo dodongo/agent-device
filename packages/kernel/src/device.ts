@@ -59,6 +59,16 @@ export type DeviceKind = (typeof DEVICE_KINDS)[number];
 export const DEVICE_TARGETS = ['mobile', 'tv', 'desktop'] as const;
 export type DeviceTarget = (typeof DEVICE_TARGETS)[number];
 
+export function isApksimSerial(serial?: string): boolean {
+  return !!serial && /^apksim:(?![0-9]+$)/.test(serial.trim());
+}
+
+export function isAndroidAppSimulator(
+  device: Pick<DeviceInfo, 'platform' | 'kind' | 'id'>,
+): boolean {
+  return device.platform === 'android' && device.kind === 'simulator' && isApksimSerial(device.id);
+}
+
 const HOST_APP_DEVICE_ID_INFIX = ':app:';
 const WEB_SESSION_DEVICE_ID_INFIX = ':session:';
 const HOST_SCOPED_DEVICE_ID_INFIXES = [HOST_APP_DEVICE_ID_INFIX, WEB_SESSION_DEVICE_ID_INFIX];
@@ -900,12 +910,12 @@ function serialDeviceNotFoundMessage(selector: DeviceSelector): string {
     return `No Android device with serial ${selector.serial}`;
   }
   if (selector.platform === 'vega') {
-    return `No Vega VVD with serial ${selector.serial}`;
+    return `No Vega device with serial ${selector.serial}`;
   }
   if (selector.platform === 'harmonyos') {
     return `No HarmonyOS device with serial ${selector.serial}`;
   }
-  return `No Android, HarmonyOS device, or Vega VVD with serial ${selector.serial}`;
+  return `No Android, HarmonyOS, or Vega device with serial ${selector.serial}`;
 }
 
 function throwNoDevicesFound(selector: DeviceSelector, context: DeviceSelectionContext): never {

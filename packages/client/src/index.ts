@@ -1,5 +1,9 @@
 import type { ReplayBackendResolver } from '@agent-device/contracts/replay-backend';
-import type { CommandFlags, InternalRequestOptions } from '@agent-device/contracts/command';
+import type {
+  CommandFlags,
+  InternalClientConfig,
+  InternalRequestOptions,
+} from '@agent-device/contracts/command';
 import { readPostGestureOutcome } from '@agent-device/contracts/snapshot';
 import {
   readSerializedSnapshotCaptureAnnotations,
@@ -18,10 +22,20 @@ import type {
   CaptureScreenshotResult,
   CaptureSnapshotOptions,
   CaptureSnapshotResult,
+  CommandRequestResult,
   DaemonBinding,
   DaemonLifecycle,
   DeviceSelectionMetadata,
   FlingOptions,
+  LogsClearOptions,
+  LogsClearResult,
+  LogsMarkOptions,
+  LogsMarkResult,
+  LogsOptions,
+  LogsReadOptions,
+  LogsReadResult,
+  LogsStartOptions,
+  LogsStartResult,
   MaterializationReleaseOptions,
   PanOptions,
   PinchOptions,
@@ -89,13 +103,23 @@ import { normalizeScreenshotCaptureResult } from './screenshot-result.ts';
 
 export { pickScreenshotResultData } from './screenshot-result.ts';
 
+type ClientDependencies = {
+  transport?: AgentDeviceDaemonTransport;
+  host?: HostEnvironment;
+};
+
+// Narrow the SDK signature only. The CLI and embedded host use the same factory with internal options.
+/** Create an SDK client with optional host and transport overrides. */
+export const createSdkClient: (
+  config?: AgentDeviceClientConfig,
+  deps?: ClientDependencies,
+) => AgentDeviceClient = createAgentDeviceClient;
+
 export function createAgentDeviceClient(
-  config: AgentDeviceClientConfig = {},
-  deps: {
-    transport?: AgentDeviceDaemonTransport;
+  config: InternalClientConfig = {},
+  deps: ClientDependencies & {
     /** The embedded runtime registry, shared by source preparation and execution. */
     resolveReplayBackend?: ReplayBackendResolver;
-    host?: HostEnvironment;
     /** The operator-configured device selector enforced on every request. */
     devicePin?: DevicePin;
   } = {},
@@ -159,6 +183,7 @@ export function createAgentDeviceClient(
       runtime: merged.runtime,
       meta: {
         ...buildMeta(merged),
+        ...metroProjectMeta(command, merged, host),
         requestId,
         ...(deps.devicePin ? { devicePin: deps.devicePin } : {}),
       },
@@ -199,7 +224,15 @@ export function createAgentDeviceClient(
   ): Promise<T> => {
     // The configured unit decides, before the send, whether a batch step's pixel amounts may
     // carry a fraction.
-    const coordinateUnit = mergeClientOptions(config, options).coordinateUnit;
+    const effective = mergeClientOptions(config, options);
+    const { coordinateUnit } = effective;
+    if (
+      ['batch', 'replay', 'test'].includes(command) &&
+      effective.cwd !== undefined &&
+      daemonIsLocal(effective, host)
+    ) {
+      options = { ...options, cwd: effective.cwd };
+    }
     const request = await prepareDaemonCommandRequest(
       command,
       coordinateUnit === undefined ? options : { ...options, coordinateUnit },
@@ -217,6 +250,19 @@ export function createAgentDeviceClient(
 
   const resolveRequestSession = (options: InternalRequestOptions = {}) =>
     resolveSessionName(mergeClientOptions(config, options).session);
+
+  function executeLogs(options: LogsReadOptions): Promise<LogsReadResult>;
+  function executeLogs(options: LogsStartOptions): Promise<LogsStartResult>;
+  function executeLogs(options: LogsClearOptions): Promise<LogsClearResult>;
+  function executeLogs(options: LogsMarkOptions): Promise<LogsMarkResult>;
+  function executeLogs(options?: LogsOptions): Promise<CommandRequestResult>;
+  async function executeLogs(
+    options: LogsOptions = {},
+  ): Promise<
+    LogsReadResult | LogsStartResult | LogsClearResult | LogsMarkResult | CommandRequestResult
+  > {
+    return await executeCommand('logs', options);
+  }
 
   return {
     command: {
@@ -238,6 +284,8 @@ export function createAgentDeviceClient(
         await executeCommand<CommandResult<'keyboard'>>('keyboard', options),
       clipboard: async (options) =>
         await executeCommand<CommandResult<'clipboard'>>('clipboard', options),
+      voiceover: async (options = {}) =>
+        await executeCommand<CommandResult<'voiceover'>>('voiceover', options),
       tvRemote: async (options) =>
         await executeCommand<CommandResult<'tv-remote'>>('tv-remote', options),
       hardwareButton: async (options) =>
@@ -267,11 +315,20 @@ export function createAgentDeviceClient(
               (command): command is string => typeof command === 'string',
             )
           : [];
+        const clipboardActions = asOptionalRecord(data.clipboardActions);
         return {
           device: normalizeDevice(data.device),
           availableCommands,
           ...(asOptionalRecord(data.targetReadiness)?.press === 'bounded-geometry'
             ? { targetReadiness: { press: 'bounded-geometry' as const } }
+            : {}),
+          ...(clipboardActions !== undefined
+            ? {
+                clipboardActions: {
+                  read: clipboardActions.read === true,
+                  write: clipboardActions.write === true,
+                },
+              }
             : {}),
         };
       },
@@ -344,8 +401,7 @@ export function createAgentDeviceClient(
           await executeCommand('reinstall', options),
           resolveRequestSession(options),
         ),
-      uninstall: async (options) =>
-        await executeCommand<CommandResult<'uninstall'>>('uninstall', options),
+      uninstall: async (options) => await executeCommand('uninstall', options),
       installFromSource: async (options: AppInstallFromSourceOptions) =>
         normalizeInstallFromSourceResult(
           await executeCommand('install-from-source', options),
@@ -359,6 +415,27 @@ export function createAgentDeviceClient(
       },
       open: async (options: AppOpenOptions) => {
         const session = resolveRequestSession(options);
+        const effective = mergeClientOptions(config, options);
+        const runtime = effective.runtime;
+        if (
+          runtime?.metroPort !== undefined &&
+          !runtime.metroHost?.trim() &&
+          !runtime.bundleUrl?.trim() &&
+          daemonIsLocal(effective, host)
+        ) {
+          await devServer.requireLocalMetro(runtime.metroPort, effective.cwd ?? host.cwd);
+          options = {
+            ...options,
+            metroReverse: options.metroReverse !== false,
+            runtime:
+              options.metroReverse === false ? runtime : { ...runtime, metroHost: 'localhost' },
+          };
+        } else if (options.metroReverse === true) {
+          throw new AppError(
+            'INVALID_ARGS',
+            'metroReverse requires a local daemon and an explicit metroPort without metroHost or bundleUrl.',
+          );
+        }
         const data = await executeCommand<Record<string, unknown>>('open', options);
         const device = normalizeOpenDevice(data);
         const appBundleId = readOptionalString(data, 'appBundleId');
@@ -391,6 +468,9 @@ export function createAgentDeviceClient(
           startup: normalizeStartupSample(data.startup),
           runtime: normalizeRuntimeHints(data.runtime),
           device,
+          ...(typeof data.metroForwardedPort === 'number'
+            ? { metroForwardedPort: data.metroForwardedPort }
+            : {}),
           ...normalizeLaunchConfirmation(data),
           ...normalizeOpenSnapshotComposition(data),
           ...optionalCoordinates(data),
@@ -551,7 +631,7 @@ export function createAgentDeviceClient(
     },
     observability: {
       perf: async (options) => await executeCommand('perf', options),
-      logs: async (options = {}) => await executeCommand('logs', options),
+      logs: executeLogs,
       events: async (options = {}) => await executeCommand('events', options),
       network: async (options = {}) => await executeCommand('network', options),
       audio: async (options = {}) => await executeCommand('audio', options),
@@ -604,6 +684,15 @@ function centeredGestureInput(
     kind,
     ...(x === undefined && y === undefined ? {} : { origin: { x, y } }),
   };
+}
+
+function metroProjectMeta(command: string, options: InternalRequestOptions, host: HostEnvironment) {
+  const relevant =
+    ['batch', 'replay', 'test'].includes(command) ||
+    (command === 'open' && options.metroReverse !== undefined);
+  return relevant && daemonIsLocal(options, host)
+    ? { metroProjectRoot: options.cwd ?? host.cwd }
+    : {};
 }
 
 /**

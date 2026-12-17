@@ -42,6 +42,7 @@ import {
   gestureViewportRuntimeUse,
   keyboardRuntimePlanUses,
   perfRuntimePlanUses,
+  voiceOverRuntimeUse,
 } from '@agent-device/contracts/platform-runtime-operations';
 
 const DEPLOY_APP_COMMAND_DESCRIPTOR = {
@@ -260,7 +261,7 @@ export const SESSION_OPERATION_COMMAND_DESCRIPTORS = [
     catalog: { group: 'public' },
     frameworkTier: 'extended',
     // R46 retires this command's capability bucket and its `dispatch` leaf together: admission is
-    // whichever action-selected fact (`keyboardStatus`/`keyboardDismiss`/`keyboardEnter`) the
+    // whichever action-selected fact (`keyboardStatus`/`keyboardDismiss`/`keyboardEnter`/`keyboardPress`) the
     // parsed action names, and the only execution is that one bound operation (ADR 0019 §9).
     recordsSessionAction: true,
     recordingEffect: keyboardRecordingEffect,
@@ -273,6 +274,22 @@ export const SESSION_OPERATION_COMMAND_DESCRIPTORS = [
     batchable: true,
     compositeResource: 'none',
     platformExecution: { kind: 'device-runtime', uses: keyboardRuntimePlanUses },
+  },
+  {
+    name: 'voiceover',
+    deviceClaimPolicy: 'require-owner',
+    ...(ownerFilesEnabled
+      ? { ownerFiles: ['packages/command-surface/src/interaction/index.ts'] as const }
+      : {}),
+    catalog: { group: 'public' },
+    frameworkTier: 'extended',
+    recordsSessionAction: true,
+    recordingEffect: 'observes-app',
+    daemon: { route: 'session', refFrameEffect: 'preserve' },
+    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
+    batchable: true,
+    compositeResource: 'none',
+    platformExecution: { kind: 'device-runtime', use: voiceOverRuntimeUse },
   },
   {
     name: 'install',
@@ -446,6 +463,8 @@ export const SESSION_OPERATION_COMMAND_DESCRIPTORS = [
   {
     name: 'close',
     deviceClaimPolicy: 'release-session',
+    // Teardown runs on the committed plugin selection.
+    pluginSync: false,
     ...(ownerFilesEnabled
       ? { ownerFiles: ['packages/command-surface/src/management/app.ts'] as const }
       : {}),

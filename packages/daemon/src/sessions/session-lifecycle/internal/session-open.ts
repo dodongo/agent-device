@@ -10,7 +10,12 @@ import {
   openApplicationWithRuntimeHintClearUse,
   resolveOpenApplicationRuntimePlan,
 } from '@agent-device/contracts/application-lifecycle-runtime-plan';
-import { webSessionBackendKey, type DeviceInfo } from '@agent-device/kernel/device';
+import { expandSessionPath } from '@agent-device/host-kit/session-paths';
+import {
+  isAndroidAppSimulator,
+  webSessionBackendKey,
+  type DeviceInfo,
+} from '@agent-device/kernel/device';
 import type { SessionSurface } from '@agent-device/contracts/session';
 import type { DaemonRequest } from '../../../core/daemon-request.ts';
 import type { SessionState } from '../../../core/session-state.ts';
@@ -70,6 +75,7 @@ import {
   openSeesDeviceHeldByOtherUnderClaimLock,
   withFailedOpenLaunchCleanup,
 } from './session-open-launch-cleanup.ts';
+import { admitOpenMetro } from './session-metro-forward.ts';
 import { requireOpenSessionAdmission } from './session-open-state.ts';
 import { errorResponse } from '@agent-device/kernel/contracts';
 import type { CreateDaemonCommandSurface } from '@agent-device/contracts/daemon-command-surface';
@@ -237,6 +243,21 @@ export async function resolveExistingOpenRequest(params: {
   return { type: 'resolved', requestedOpenTarget, openTarget, surface };
 }
 
+function resolveApkOpenRequest(
+  req: SessionOpenRequest,
+  device: DeviceInfo,
+  host: HostEnvironment,
+): SessionOpenRequest {
+  const [target, ...rest] = req.positionals ?? [];
+  if (
+    !isAndroidAppSimulator(device) ||
+    !target?.toLowerCase().endsWith('.apk') ||
+    URL.canParse(target)
+  )
+    return req;
+  return { ...req, positionals: [expandSessionPath(target, requestCwd(req, host)), ...rest] };
+}
+
 // fallow-ignore-next-line complexity
 async function handleOpenCommand(params: SessionOpenCommandInput): Promise<SessionOpenResult> {
   const { sessionName, logPath, sessionStore } = params;
@@ -250,12 +271,14 @@ async function handleOpenCommand(params: SessionOpenCommandInput): Promise<Sessi
   }
 
   requireOpenSessionAdmission(req, sessionStore, existingRef);
+  req = await admitOpenMetro(req, params.platformServices, requestCwd(req, params.host));
   // One `--timeout` budget covers the whole startup: a cold AVD boot and the open preparation.
   const startupDeadline = startupDeadlineAtMs(req.flags?.timeoutMs);
   if (existingRef) {
     const session = sessionStore.requireCurrent(existingRef);
     // A reopen names its browser by the supplied name too: a blank one is no alias of the default.
     if (isWebSession(session)) webSessionBackendKey(requestWebSession(req));
+    req = resolveApkOpenRequest(req, session.device, params.host);
     const resolved = await resolveExistingOpenRequest({
       req,
       session,
@@ -337,6 +360,8 @@ async function handleOpenCommand(params: SessionOpenCommandInput): Promise<Sessi
       appBundleId: details.details.appBundleId,
       appName: details.details.appName,
       runtimeHints: details.details.runtime,
+      storedOptOut: runtimeHintPlan.previous?.metroReverse === false,
+      startMetroForward: details.details.startMetroForward,
       replacedRuntimeHints: details.details.replacedRuntimeHints,
       lifecycle: admission.runtime,
       applyRuntimeHints: admission.applyRuntimeHints,
@@ -348,8 +373,8 @@ async function handleOpenCommand(params: SessionOpenCommandInput): Promise<Sessi
   }
 
   const shouldRelaunch = req.flags?.relaunch === true;
-  const openTarget = req.positionals?.[0];
-  if (shouldRelaunch && !openTarget)
+  const requestedTarget = req.positionals?.[0];
+  if (shouldRelaunch && !requestedTarget)
     return {
       type: 'response',
       response: invalidOpenArgs('open --relaunch requires an app argument.'),
@@ -357,7 +382,7 @@ async function handleOpenCommand(params: SessionOpenCommandInput): Promise<Sessi
 
   const preResolvedValidation = await validatePreResolvedOpenRequest({
     shouldRelaunch,
-    openTarget,
+    openTarget: requestedTarget,
     platform: req.flags?.platform === 'android' ? 'android' : undefined,
     platformServices: params.platformServices,
   });
@@ -367,6 +392,8 @@ async function handleOpenCommand(params: SessionOpenCommandInput): Promise<Sessi
     req,
     resolveOpenTargetDeviceOptions(req, params.host.env),
   );
+  req = resolveApkOpenRequest(req, resolved.device, params.host);
+  const openTarget = req.positionals?.[0];
   await req.internal?.retainDeviceExecutionLock?.(resolved.device.id);
   const surfaceResult = resolveOpenSurfaceResponse(
     params.platformServices,

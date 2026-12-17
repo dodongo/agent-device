@@ -1,7 +1,9 @@
 import type { ExpiryProviderSettlement } from '../lease-session-end.ts';
 import type { ComposeDaemonRuntimeDeps } from './daemon-runtime-deps.ts';
-import { recoverAppLogResourcesAfterDaemonLock } from '@agent-device/capture-kit/app-log-resource-recovery';
-import { resolveSessionRequestLogPath } from '@agent-device/daemon-contracts/session-artifact-paths';
+import {
+  resolveAppLogSessionArtifacts,
+  resolveSessionRequestLogPath,
+} from '@agent-device/daemon-contracts/session-artifact-paths';
 import {
   createClaimRecoveryDisposalTracker,
   createOwnerScopedDeviceClaimReconciler,
@@ -263,13 +265,18 @@ async function startDaemonRuntimeOnHost(
     sessionsDir,
     assertShutdownAllowed,
     resolveSessionDir: (sessionId) => sessionStore.resolveSessionDir(sessionId),
-    resolveSessionArtifacts: (sessionId) => ({
-      outputPath: sessionStore.resolveAppLogPath(sessionId),
-      pidPath: sessionStore.resolveAppLogPidPath(sessionId),
-    }),
+    resolveSessionArtifacts: (sessionId, lifetimeId) =>
+      resolveAppLogSessionArtifacts(sessionsDir, sessionId, lifetimeId),
     openWebSessionNames: () => openWebSessionNames(sessionStore),
   });
-  const appLogAdmissionLedger = createAppLogAdmissionLedger();
+  // The host path of a record that refuses `logs start` goes to daemon.log only: the refusal and
+  // this request's fetchable diagnostics record stay generic for remote callers (#1801).
+  const appLogAdmissionLedger = createAppLogAdmissionLedger({
+    onUnreadableStartRecord: (resourcePath) =>
+      void emitDaemonDiagnostic(logPath, 'app_log_start_preflight_record_unreattachable', {
+        resourcePath,
+      }).catch(() => undefined),
+  });
   const audioProbeAdmissionLedger = createAudioProbeAdmissionLedger();
   const perfCaptureAdmissionLedger = createPerfCaptureAdmissionLedger();
   const screenRecordingAdmissionLedger = createScreenRecordingAdmissionLedger();
@@ -607,11 +614,14 @@ async function startDaemonRuntimeOnHost(
     }
   });
 
+  const httpInstanceId = crypto.randomUUID();
   const publishDaemonInfo = (socketPort: number | undefined, httpPort: number | undefined) => {
     attachment?.assertCurrent();
     registration.publish({
+      localSocket,
       socketPort,
       httpPort,
+      httpInstanceId: httpPort ? httpInstanceId : undefined,
       token,
       version,
       codeOrigin: codeIdentity.origin,
@@ -630,9 +640,7 @@ async function startDaemonRuntimeOnHost(
     if (httpPort) stdout.write(`AGENT_DEVICE_DAEMON_HTTP_PORT=${httpPort}\n`);
   };
 
-  rollback.onRollback(async () => {
-    await deps.ownerLifecycle.clearDaemonLockConfiguration();
-  });
+  rollback.onRollback(() => deps.ownerLifecycle.clearDaemonLockConfiguration());
   const registration = attachmentRegistration ?? (await acquireRegistration());
   rollback.onRollback(() => {
     expiredProviderLeaseReleaser.finishPersistence({ retainRegistration: false });
@@ -647,30 +655,13 @@ async function startDaemonRuntimeOnHost(
     hasDeviceClaimAuthority: (device) => processOwnsActiveDeviceClaim(device, env),
     onDiagnostic: (diagnostic) => startupDiagnostics.push(diagnostic),
   });
-  const legacyMarkerRecovery = await deps.ownerLifecycle.recoverLegacyAppLogMarkers(sessionsDir);
-  appLogAdmissionLedger.retainLegacyMarkers(legacyMarkerRecovery.retained);
-  for (const markerPath of legacyMarkerRecovery.recovered) {
-    startupDiagnostics.push({
-      phase: 'app_log_legacy_marker_recovered',
-      resourcePath: markerPath,
-      data: {},
-    });
-  }
-  for (const retained of legacyMarkerRecovery.retained) {
-    startupDiagnostics.push({
-      phase: 'app_log_legacy_marker_retained',
-      resourcePath: retained.markerPath,
-      data: {
-        reason: retained.reason,
-        ...(retained.message === undefined ? {} : { message: retained.message }),
-      },
-    });
-  }
-  await recoverAppLogResourcesAfterDaemonLock({
+  const { recoverAppLogSessionsAtStartup } = await import('./daemon-startup-app-log-recovery.ts');
+  await recoverAppLogSessionsAtStartup({
     sessionsDir,
+    ownerLifecycle: deps.ownerLifecycle,
     gateway: deviceRuntimeGateway,
-    scope: createRecoveryPlatformScope(),
-    onDiagnostic: (diagnostic) => startupDiagnostics.push(diagnostic),
+    appLogAdmissionLedger,
+    startupDiagnostics,
   });
   providerRentals.restore();
   const providerRecovery = withDaemonDiagnosticsScope({ logPath }, async () => {
@@ -700,10 +691,11 @@ async function startDaemonRuntimeOnHost(
   const { openDaemonServers, reconcileDeviceClaimsForDaemonStartup } =
     await import('./server-startup.ts');
   options.startupProgress?.report('recovery-finished');
-  const { servers, socketPort, httpPort } = await openDaemonServers(
+  const { servers, socketPort, httpPort, localSocket } = await openDaemonServers(
     daemonServerMode,
     {
       handleRequest,
+      instanceId: httpInstanceId,
       startupRecovered,
       hostAdminEnabled: !attachment,
       admitAuxiliary,
@@ -734,6 +726,7 @@ async function startDaemonRuntimeOnHost(
             ),
     },
     rollback,
+    baseDir,
   );
   options.startupProgress?.report('listening');
   publishDaemonInfo(socketPort, httpPort);

@@ -15,13 +15,17 @@ NS_ASSUME_NONNULL_BEGIN
 
 // Resolves everything the touch needs before its contact: the display that hosts the app
 // (`resolvedWindow`'s display, or the sole screen when it is nil, as for XCTest synthesis), the
-// IOKit HID entry points, and that display's touchscreen sender. Returns nil with `failure` set
-// when any of them is missing; nothing has been sent then.
+// IOKit HID entry points, and that display's touchscreen sender. `screen` answers the resolved
+// `XCUIScreen` only for a window-routed display, so the caller normalizes its points against the
+// same display it dispatches on rather than measuring another one; the sole-screen route answers
+// nil, and its caller keeps its cached sole-screen read. Returns nil with `failure` set when any
+// of them is missing; nothing has been sent then.
 + (nullable instancetype)prepareWithApplication:(id)application
                                  resolvedWindow:(id _Nullable)resolvedWindow
+                                         screen:(id _Nullable * _Nonnull)screen
                            noMatchingTouchscreen:(BOOL * _Nullable)noMatchingTouchscreen
                                         failure:(NSString * _Nullable __autoreleasing * _Nonnull)failure
-  NS_SWIFT_NAME(prepare(application:resolvedWindow:noMatchingTouchscreen:failure:));
+  NS_SWIFT_NAME(prepare(application:resolvedWindow:screen:noMatchingTouchscreen:failure:));
 
 + (void)waitForTapSeriesGap;
 + (void)recordXCTestTapEnd;

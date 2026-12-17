@@ -2,7 +2,10 @@ import { AppError, PLUGIN_INSTALLATION_REASONS } from '@agent-device/kernel/erro
 import type { Platform } from '@agent-device/kernel/device';
 import type { OptionalPlatform } from './platform-module.ts';
 
-import { providerPluginDeclarations } from './provider-plugin-catalog.ts';
+import {
+  getProviderPluginDeclaration,
+  providerPluginDeclarations,
+} from './provider-plugin-catalog.ts';
 
 export type PluginReleaseDeclaration = Readonly<{ package: string }>;
 
@@ -19,6 +22,23 @@ function isFirstPartyPluginPackage(name: string): boolean {
   return firstPartyPluginPackages().includes(name);
 }
 
+/** The pinned release of a vetted plugin published outside this repository, if `name` is one. */
+function vettedExternalRelease(name: string): string | undefined {
+  return providerPluginDeclarations().find((declaration) => declaration.package === name)?.release;
+}
+
+/**
+ * The exact release a bare install of `name` selects for this core: a vetted external plugin's
+ * pinned release, or the core's release for a first-party plugin of a published core. Undefined
+ * for any other package, and for a first-party plugin of a source build.
+ */
+export function vettedPluginVersion(name: string, coreVersion: string): string | undefined {
+  return (
+    vettedExternalRelease(name) ??
+    (isFirstPartyPluginPackage(name) ? firstPartyPluginVersion(coreVersion) : undefined)
+  );
+}
+
 /**
  * Source builds suggest an explicit tag for first-party plugins, which share the core's release
  * channel. Any other package keeps its bare name: it has no such tag, and the core cannot know which
@@ -28,6 +48,8 @@ export function pluginPackageSelector(
   declaration: PluginReleaseDeclaration,
   coreVersion: string,
 ): string {
+  const release = vettedExternalRelease(declaration.package);
+  if (release) return `${declaration.package}@${release}`;
   return DEVELOPMENT_VERSION.test(coreVersion) && isFirstPartyPluginPackage(declaration.package)
     ? `${declaration.package}@nightly-0.22`
     : declaration.package;
@@ -56,9 +78,7 @@ export function pluginInstallationHint(
   coreVersion: string,
 ): { installCommand: string; requiredVersion?: string; hint: string } {
   const installCommand = pluginInstallCommand(declaration, coreVersion);
-  const requiredVersion = isFirstPartyPluginPackage(declaration.package)
-    ? firstPartyPluginVersion(coreVersion)
-    : undefined;
+  const requiredVersion = vettedPluginVersion(declaration.package, coreVersion);
   return {
     installCommand,
     ...(requiredVersion ? { requiredVersion } : {}),
@@ -147,10 +167,44 @@ export function getReplayPluginInstallation(id: ReplayFormat) {
   return { id, ...REPLAY_PLUGIN_INSTALLATIONS[id] };
 }
 
+/**
+ * The DeviceRouter meta-package. It depends on every hosted vendor plugin that DeviceRouter routes
+ * to, and the plugin store installs each of those dependencies as its own plugin selection.
+ */
+export const DEVICE_ROUTER_PLUGIN_PACKAGE = '@agent-device/router';
+
+/** The providers of the hosted vendor plugins that the DeviceRouter package depends on. */
+const DEVICE_ROUTER_VENDOR_PROVIDERS = ['adc', 'limrun', 'revyl', 'runcloud'];
+
+/**
+ * Each vendor plugin of the DeviceRouter package at `routerVersion`, with the exact version it
+ * depends on: the router's own release for a plugin from this repository, and the pinned release
+ * for a vetted external plugin. Sorted by package name.
+ */
+export function deviceRouterVendorVersions(
+  routerVersion: string,
+): Readonly<Record<string, string>> {
+  return Object.fromEntries(
+    DEVICE_ROUTER_VENDOR_PROVIDERS.map((provider) => {
+      const declaration = getProviderPluginDeclaration(provider)!;
+      const pin = declaration.routerPins?.get(routerVersion) ?? declaration.release;
+      return [declaration.package, pin ?? routerVersion] as const;
+    }).sort(([left], [right]) => (left < right ? -1 : 1)),
+  );
+}
+
+/** The DeviceRouter vendor plugin packages, sorted. */
+export const DEVICE_ROUTER_VENDOR_PACKAGES: readonly string[] = Object.freeze(
+  Object.keys(deviceRouterVendorVersions('')),
+);
+
 /** Lists the same first-party packages named by command guidance and checked by releases. */
 export function firstPartyPluginPackages(): string[] {
   return [
-    ...providerPluginDeclarations().map(({ package: name }) => name),
+    ...providerPluginDeclarations()
+      .filter(({ release }) => release === undefined)
+      .map(({ package: name }) => name),
+    DEVICE_ROUTER_PLUGIN_PACKAGE,
     ...Object.values(OPTIONAL_PLATFORM_PLUGIN_CATALOG).map(({ package: name }) => name),
     MACOS_PLATFORM_PLUGIN_DECLARATION.package,
     ...Object.values(REPLAY_PLUGIN_INSTALLATIONS).map(({ package: name }) => name),

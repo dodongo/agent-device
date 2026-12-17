@@ -24,6 +24,7 @@ import {
 import { INTERACTOR_OPERATIONS } from '@agent-device/contracts/interactor-operation-catalog';
 import { bindAdmittedProviderInteractorOperations } from '@agent-device/contracts/interactor-operation-binding';
 import { settingsRuntimeOperationFacts } from '@agent-device/contracts/settings-runtime';
+import { perfRuntimeOperationFacts } from '@agent-device/contracts/perf-runtime';
 import { availableApplicationLifecycleOperations } from '@agent-device/contracts/application-lifecycle-runtime';
 import {
   bindDirectApplicationLifecycle,
@@ -39,12 +40,22 @@ import type { AdcSession } from './runtime.ts';
 const available = { available: true } as const;
 const unsupported = unavailableFact(PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason);
 const unavailable = createFullyUnavailablePlatformRuntimeFacts(unsupported);
+// A native capture stops and cleans up in later requests, and after a daemon restart, outside
+// the request that holds this lease's ADB connection.
+const nativeCaptureUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'Simpleperf and Perfetto captures are unavailable on ADC devices.',
+);
+const profileReportUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'Simpleperf profile reports are unavailable on ADC devices, which record no profiles.',
+);
 
 export async function createPlatformOwner(
   owner: RuntimeOwnerRef,
   runtime: ProviderDeviceRuntime,
   host: PlatformRuntimeHost,
-  android: Pick<ProviderAndroidHost, 'getForegroundApp' | 'bindDeployment'>,
+  android: Pick<ProviderAndroidHost, 'getForegroundApp' | 'bindDeployment' | 'bindPerformance'>,
   sessionFor: (device: DeviceInfo) => AdcSession,
 ): Promise<PlatformRuntimeOwner> {
   const [providerAndroidInteractionFacts, clipboardSupport] = await Promise.all([
@@ -70,17 +81,24 @@ export async function createPlatformOwner(
     if (!ownsDevice(device)) return base;
     const session = sessionFor(device);
     const support = session.clipboardSupport ?? 'probe-failed';
-    const clipboard = clipboardSupport.androidClipboardRuntimeFact(support);
+    const clipboardWrite = clipboardSupport.androidClipboardRuntimeFact(support);
     return {
       device: base.device,
       operations: {
         ...base.operations,
-        ...providerAndroidInteractionFacts(device, clipboard),
+        ...providerAndroidInteractionFacts(device, clipboardWrite),
         ...settingsRuntimeOperationFacts({
           target: available,
           unsupported,
           write: {},
           read: { 'text-size': available },
+        }),
+        ...perfRuntimeOperationFacts({
+          frames: available,
+          memorySample: available,
+          memorySnapshot: available,
+          nativeCapture: nativeCaptureUnavailable,
+          profileReport: profileReportUnavailable,
         }),
         captureSnapshot: available,
         captureSnapshotWithoutActiveApp: available,
@@ -108,10 +126,9 @@ export async function createPlatformOwner(
     owner,
     ownsDevice,
     async inspectFacts(device, requested) {
-      if (
-        ownsDevice(device) &&
-        (requested?.includes('readClipboard') || requested?.includes('writeClipboard'))
-      ) {
+      // Only the write leg consults the shell probe: the read has no route on this lease
+      // (#2685), so a read-only inspection must not pay for a probe its fact never reads.
+      if (ownsDevice(device) && requested?.includes('writeClipboard')) {
         const session = sessionFor(device);
         if (session.clipboardSupport === undefined) {
           session.clipboardProbe ??= probeClipboard(session);
@@ -147,6 +164,9 @@ export async function createPlatformOwner(
         signal,
         resolveInteractor: requireInteractor,
       });
+      // Binding reads no host state; the perf host is read when a perf operation runs.
+      const performance = async () =>
+        await android.bindPerformance(device, adb, host.perf.android, owner);
       const lifecycle = bindDirectApplicationLifecycle({
         binding,
         owner: 'ADC',
@@ -182,6 +202,10 @@ export async function createPlatformOwner(
             resolveInteractor: requireInteractor,
             facts: facts.operations,
           }),
+          perfFrames: async (input) => await (await performance()).perfFrames(input),
+          perfMemorySample: async (input) => await (await performance()).perfMemorySample(input),
+          perfMemorySnapshot: async (input) =>
+            await (await performance()).perfMemorySnapshot(input),
           ensureReady: async () => device,
           bootTarget: async () => device,
           shutdownTarget: async ({ releaseLease }) => {

@@ -22,8 +22,10 @@ export const HOSTED_READINESS_REASONS = {
 /** The stage a hosted connect failure names in `details.stage`. */
 export type HostedConnectStage =
   | 'catalog'
+  | 'readiness'
   | 'lock'
   | 'allocation'
+  | 'attach'
   | 'renewal'
   | 'lease'
   | 'probe'
@@ -44,6 +46,8 @@ type BudgetStop = { kind: 'deadline' } | { kind: 'cancel' };
 export type ConnectBudget = {
   readonly signal: AbortSignal;
   elapsedMs(): number;
+  /** Time since the connect started (`origin`), across a pause for the account; the reported ready time. */
+  connectElapsedMs(): number;
   remainingMs(): number;
   totalMs(): number;
   /** Shortens the total budget. A longer total has no effect. */
@@ -51,16 +55,20 @@ export type ConnectBudget = {
   /** Throws the typed stop when the budget is spent or the caller cancelled. */
   assertOpen(stage: HostedConnectStage): void;
   /** The typed stop for an aborted budget, or undefined while it is open. */
-  stopError(stage: HostedConnectStage, cause?: unknown): AppError | undefined;
+  stopError(stage: HostedConnectStage | undefined, cause?: unknown): AppError | undefined;
+  cancel(): void;
   dispose(): void;
 };
 
 export function startConnectBudget(options: {
   totalMs: number;
   cancel?: AbortSignal;
+  /** The monotonic start of the connect, when this budget resumes one after a pause. */
+  origin?: number;
 }): ConnectBudget {
   const now = () => performance.now();
   const startedAt = now();
+  const origin = options.origin ?? startedAt;
   const controller = new AbortController();
   let totalMs = options.totalMs;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -80,7 +88,8 @@ export function startConnectBudget(options: {
   else options.cancel?.addEventListener('abort', onCancel, { once: true });
   if (!controller.signal.aborted) schedule();
 
-  const stopError: ConnectBudget['stopError'] = (stage, cause) => {
+  let currentStage: HostedConnectStage = 'allocation';
+  const stopError: ConnectBudget['stopError'] = (stage = currentStage, cause) => {
     if (!controller.signal.aborted && startedAt + totalMs - now() > 0) return undefined;
     stop({ kind: 'deadline' });
     const reason = controller.signal.reason as BudgetStop | undefined;
@@ -109,6 +118,7 @@ export function startConnectBudget(options: {
   return {
     signal: controller.signal,
     elapsedMs: () => Math.round(now() - startedAt),
+    connectElapsedMs: () => Math.round(now() - origin),
     remainingMs: () => Math.max(0, Math.floor(startedAt + totalMs - now())),
     totalMs: () => totalMs,
     limitTo(next) {
@@ -117,6 +127,7 @@ export function startConnectBudget(options: {
       schedule();
     },
     assertOpen(stage) {
+      currentStage = stage;
       const error = stopError(stage);
       if (error) {
         stop({ kind: 'deadline' });
@@ -124,6 +135,7 @@ export function startConnectBudget(options: {
       }
     },
     stopError,
+    cancel: onCancel,
     dispose() {
       clearTimeout(timer);
       options.cancel?.removeEventListener('abort', onCancel);
@@ -199,7 +211,7 @@ export function mintReadyTarget(
     transport: binding.transport,
     target: observed.target,
     leaseId: observed.leaseId,
-    elapsedMs: budget.elapsedMs(),
+    elapsedMs: budget.connectElapsedMs(),
   });
 }
 

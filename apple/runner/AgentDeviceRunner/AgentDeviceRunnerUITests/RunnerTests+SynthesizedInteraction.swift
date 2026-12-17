@@ -107,7 +107,8 @@ extension RunnerTests {
     )
 #if targetEnvironment(simulator)
     let startedAt = Date()
-    guard let screenSize = simulatorTouchDisplayPortraitSize() else {
+    var routedScreen: AnyObject?
+    if resolvedWindow == nil, simulatorTouchDisplayPortraitSize(interfaceOrientation: orientation) == nil {
       throw Self.simulatorHIDTapRefusal(reason: "the display size could not be read")
     }
     var failure: NSString?
@@ -115,9 +116,16 @@ extension RunnerTests {
     if let touch = RunnerSimulatorTouch.prepare(
       application: app,
       resolvedWindow: resolvedWindow,
+      screen: &routedScreen,
       noMatchingTouchscreen: &noMatchingTouchscreen,
       failure: &failure
     ) {
+      guard let screenSize = simulatorTouchDisplayPortraitSize(
+        routedScreen: routedScreen,
+        interfaceOrientation: orientation
+      ) else {
+        throw Self.simulatorHIDTapRefusal(reason: "the display size could not be read")
+      }
       return try simulatorHIDTap(
         touch: touch, point: point, screenSize: screenSize, startedAt: startedAt,
         deadline: deadline, continuesSeries: continuesSeries
@@ -713,6 +721,17 @@ extension RunnerTests {
       message:
         "synthesized \(gesture) could not read the size of the device's only screen, and the app is not "
         + "proven to fill it, so its coordinates cannot be rotated",
+      hint: "Retry after the app is foregrounded; the runner log records why the screen size could not be read."
+    )
+  }
+
+  /// The refusal for a gesture whose display was already routed by a resolved window: the screen the
+  /// contact would dispatch on refused to measure itself, so the sole screen is not the missing box.
+  static func unmeasuredRoutedDisplayOutcome(gesture: String) -> RunnerInteractionOutcome {
+    .unsupported(
+      message:
+        "synthesized \(gesture) could not read the size of the screen hosting the app's window, so its "
+        + "coordinates cannot be rotated",
       hint: "Retry after the app is foregrounded; the runner log records why the screen size could not be read."
     )
   }

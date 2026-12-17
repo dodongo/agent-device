@@ -70,6 +70,7 @@ import type {
   LimrunTeardownRoute,
 } from './lease-ownership.ts';
 import type { LimrunCaptureLifecycle } from './capture-lifecycle.ts';
+import type { DestinationTunnelHAREntry } from '@limrun/api/destination-tunnel-har';
 import type { LimrunDisposalHost } from './lease-release.ts';
 
 /** Why the Limrun runtime refuses a lease request. */
@@ -264,6 +265,15 @@ class LimrunRuntimeImplementation implements ProviderDeviceRuntime {
     const parsed = parseLimrunDeviceId(device.id);
     const owner = parsed && this.leases.get(parsed.leaseId);
     return owner?.platform === parsed?.platform && owner?.state.phase === 'releasing';
+  }
+
+  /** The requests the device lease's live capture holds, read only while that lease is live and capturing. */
+  liveNetworkCaptureEntries(device: DeviceInfo): readonly DestinationTunnelHAREntry[] | undefined {
+    const parsed = parseLimrunDeviceId(device.id);
+    const owner = parsed && this.leases.get(parsed.leaseId);
+    if (owner?.platform !== parsed?.platform || !this.liveSession(owner)) return undefined;
+    const capture = owner?.capture;
+    return capture?.phase === 'capturing' ? capture.capture.entries() : undefined;
   }
 
   getIosRunner(device: DeviceInfo) {
@@ -850,7 +860,7 @@ class LimrunRuntimeImplementation implements ProviderDeviceRuntime {
     return this.liveSession(this.leases.get(leaseId));
   }
 
-  private getSessionForDevice(device: DeviceInfo): LimrunRuntimeSession | undefined {
+  getSessionForDevice(device: DeviceInfo): LimrunRuntimeSession | undefined {
     const parsed = parseLimrunDeviceId(device.id);
     if (!parsed) return undefined;
     const session = this.liveSessionForLease(parsed.leaseId);
@@ -901,7 +911,7 @@ class LimrunRuntimeImplementation implements ProviderDeviceRuntime {
     if (!session || session.platform === 'android') return session;
     throw unsupported(
       'port reverse',
-      'Direct Limrun iOS sessions cannot reach local host ports; use a bridge public URL.',
+      'For local Metro on Limrun iOS, use open <app> --metro-port <port>. Generic ADB reverse is Android-only.',
     );
   }
 }
@@ -922,7 +932,9 @@ async function loadLimrunPlatformRuntime(
     ownsDevice: (device) => runtime.ownsDevice(device),
     hasLiveSession: (device) => runtime.hasLiveSession(device),
     hasPendingRelease: (device) => runtime.hasPendingRelease(device),
+    liveNetworkCaptureEntries: (device) => runtime.liveNetworkCaptureEntries(device),
     getInteractor: (device, runner) => runtime.getInteractor(device, runner),
+    lifecycleSession: (device) => runtime.getSessionForDevice(device),
     getIosRunner: (device) => runtime.getIosRunner(device),
     getDeviceSession: (device) => runtime.getDeviceSession(device),
     resolveAppReference: (device, app) => runtime.resolveAppReference(device, app),
