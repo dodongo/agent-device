@@ -164,34 +164,43 @@ export function readReplayScriptMetadata(script: string): ReplayScriptMetadata {
     }
     if (!trimmed.startsWith('context ')) break;
     for (const field of trimmed.matchAll(CONTEXT_FIELD_RE)) {
-      if (field[1] !== 'stepTimeout') {
-        ingestContextField(metadata, field[1]!, field[2]!);
-        continue;
-      }
-      const value = field[2] ?? '';
-      if (!/^[1-9]\d*$/.test(value) || Number(value) > 2_147_483_647) {
-        throw new AppError(
-          'INVALID_ARGS',
-          `Invalid stepTimeout on line ${index + 1}: expected positive milliseconds.`,
-        );
-      }
-      assignReplayMetadataValue(metadata, 'stepTimeoutMs', Number(value));
+      ingestContextField(metadata, field[1]!, field[2]!, index + 1);
     }
   }
   return metadata;
 }
 
-function ingestContextField(metadata: ReplayScriptMetadata, key: string, value: string): void {
-  if (key === 'platform') {
-    const platform = REPLAY_METADATA_PLATFORMS.find((candidate) => candidate === value);
-    if (platform) assignReplayMetadataValue(metadata, 'platform', platform);
-  } else if (key === 'target' && isDeviceTarget(value)) {
-    assignReplayMetadataValue(metadata, 'target', value);
-  } else if (key === 'timeout' || key === 'retries') {
-    const count = Number(/^\d+/.exec(value)?.[0]);
-    if (!Number.isFinite(count)) return;
-    if (key === 'retries') assignReplayMetadataValue(metadata, 'retries', count);
-    else if (count >= 1) assignReplayMetadataValue(metadata, 'timeoutMs', count);
+function ingestContextField(
+  metadata: ReplayScriptMetadata,
+  key: string,
+  value: string,
+  lineNumber: number,
+): void {
+  switch (key) {
+    case 'stepTimeout':
+      if (!/^[1-9]\d*$/.test(value) || Number(value) > 2_147_483_647) {
+        throw new AppError(
+          'INVALID_ARGS',
+          `Invalid stepTimeout on line ${lineNumber}: expected positive milliseconds.`,
+        );
+      }
+      assignReplayMetadataValue(metadata, 'stepTimeoutMs', Number(value));
+      return;
+    case 'platform': {
+      const platform = REPLAY_METADATA_PLATFORMS.find((candidate) => candidate === value);
+      if (platform) assignReplayMetadataValue(metadata, 'platform', platform);
+      return;
+    }
+    case 'target':
+      if (isDeviceTarget(value)) assignReplayMetadataValue(metadata, 'target', value);
+      return;
+    case 'timeout':
+    case 'retries': {
+      const count = Number(/^\d+/.exec(value)?.[0]);
+      if (!Number.isFinite(count)) return;
+      if (key === 'retries') assignReplayMetadataValue(metadata, 'retries', count);
+      else if (count >= 1) assignReplayMetadataValue(metadata, 'timeoutMs', count);
+    }
   }
 }
 
