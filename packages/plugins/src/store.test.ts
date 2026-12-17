@@ -638,3 +638,77 @@ test('bundled native replay yields to store selections without mutating the user
     paths.mockRestore();
   }
 });
+
+test('bundled macOS platform loads beside bundled replay and yields to a store package claiming macOS', async () => {
+  const { home, env } = pluginHome();
+  const macOsClaims = { apiVersion: 3, platform: 'apple', appleOs: 'macos' };
+  const bundled = {
+    macos: { name: '@agent-device/macos', claims: macOsClaims },
+    replay: { name: '@agent-device/replay', claims: { apiVersion: 3, replayExecution: true } },
+  };
+  const directories = Object.fromEntries(
+    Object.entries(bundled).map(([directory, { name, claims }]) => {
+      const location = path.join(home, 'bundled', directory);
+      fs.mkdirSync(location, { recursive: true });
+      fs.writeFileSync(
+        path.join(location, 'package.json'),
+        JSON.stringify({
+          name,
+          version: '0.22.0+test',
+          'agent-device': claims,
+          exports: { './agent-device': { import: './plugin.mjs' } },
+        }),
+      );
+      fs.writeFileSync(path.join(location, 'plugin.mjs'), `export default () => "${directory}";`);
+      return [directory, location];
+    }),
+  );
+  const join = path.join;
+  const paths = vi
+    .spyOn(path, 'join')
+    .mockImplementation((...parts) =>
+      parts[0] === import.meta.dirname && parts.length === 2 && parts[1]! in directories
+        ? directories[parts[1]!]!
+        : join(...parts),
+    );
+  try {
+    const candidates = await storePluginCandidates(env);
+    assert.deepEqual(
+      candidates.map(({ package: name, declaredClaims }) => [name, declaredClaims]),
+      [
+        ['@agent-device/macos', [{ kind: 'platform', id: 'apple', appleOs: 'macos' }]],
+        ['@agent-device/replay', [{ kind: 'replay-execution', id: 'ad' }]],
+      ],
+    );
+    assert.deepEqual(await Promise.all(candidates.map((candidate) => candidate.load())), [
+      'macos',
+      'replay',
+    ]);
+    selectPlugin(home, '@example/macos', 'export default () => "selected";', {
+      claims: macOsClaims,
+    });
+    const selected = await storePluginCandidates(env);
+    assert.deepEqual(
+      selected.map(({ package: name }) => name),
+      ['@example/macos', '@agent-device/replay'],
+    );
+    assert.equal(await selected[0]?.load(), 'selected');
+    assert.deepEqual(readPluginConfig(env).plugins?.['@agent-device/macos'], undefined);
+    const missingHome = pluginHome();
+    selectPlugin(missingHome.home, '@example/macos', '', {
+      claims: macOsClaims,
+      exports: { './agent-device': { import: './missing.mjs' } },
+    });
+    const missing = await storePluginCandidates(missingHome.env);
+    assert.deepEqual(
+      missing.map(({ package: name, declaredClaims }) => [name, declaredClaims]),
+      [
+        ['@example/macos', [{ kind: 'platform', id: 'apple', appleOs: 'macos' }]],
+        ['@agent-device/replay', [{ kind: 'replay-execution', id: 'ad' }]],
+      ],
+    );
+    await assert.rejects(async () => missing[0]?.load());
+  } finally {
+    paths.mockRestore();
+  }
+});

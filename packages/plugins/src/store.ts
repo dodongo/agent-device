@@ -11,7 +11,7 @@ import { acquireProcessLock, publishFileSync, withProcessLock } from '@agent-dev
 import { resolveUserConfigPath } from '@agent-device/host-kit/path-resolution';
 import { readCurrentOwnerIdentity } from '@agent-device/host-kit/process';
 import type { PluginCandidate } from './registry.ts';
-import type { PluggedClaim } from './validate.ts';
+import { claimKeyOf, type PluggedClaim } from './validate.ts';
 
 /** The `error.details.reason` values the plugin store publishes for its own selection and artifact refusals. */
 const PLUGIN_STORE_REASONS = {
@@ -241,6 +241,14 @@ export async function storePluginCandidates(env: NodeJS.ProcessEnv): Promise<Plu
   return (await readPluginSnapshot(env)).candidates;
 }
 
+const BUNDLED_PLUGINS = [
+  { name: '@agent-device/macos', directory: 'macos', claimKey: 'platform:apple:macos' },
+  { name: '@agent-device/replay', directory: 'replay', claimKey: 'replay-execution:ad' },
+] as const;
+const BUNDLED_CLAIM_KEYS: ReadonlySet<string> = new Set(
+  BUNDLED_PLUGINS.map(({ claimKey }) => claimKey),
+);
+
 async function readPluginSnapshot(env: NodeJS.ProcessEnv): Promise<{
   candidates: PluginCandidate[];
   selections: Record<string, PluginSelection>;
@@ -277,25 +285,27 @@ async function readPluginSnapshot(env: NodeJS.ProcessEnv): Promise<{
       }
     }),
   );
-  const replay = '@agent-device/replay';
-  const directory = path.join(import.meta.dirname, 'replay');
-  const selected = candidates.some(
-    (candidate) =>
-      candidate.package === replay ||
-      candidate.declaredClaims?.some((claim) => claim.kind === 'replay-execution'),
+  const selectedPackages = new Set(candidates.map(({ package: name }) => name));
+  const selectedClaimKeys = new Set(
+    candidates.flatMap(({ declaredClaims }) => (declaredClaims ?? []).map(claimKeyOf)),
   );
-  if (!selected && fs.existsSync(directory)) {
+  for (const { name, directory, claimKey } of BUNDLED_PLUGINS) {
+    const bundledDirectory = path.join(import.meta.dirname, directory);
+    if (selectedPackages.has(name) || selectedClaimKeys.has(claimKey)) continue;
+    if (!fs.existsSync(bundledDirectory)) continue;
     try {
-      const bundled = await describeInstallation(replay, directory, { installation: 'bundled' });
+      const bundled = await describeInstallation(name, bundledDirectory, {
+        installation: 'bundled',
+      });
       candidates.push({
         source: 'store',
-        package: replay,
+        package: name,
         version: bundled.version,
         declaredClaims: bundled.declaredClaims,
         load: () => loadInstallation(bundled),
       });
     } catch (error) {
-      candidates.push({ source: 'store', package: replay, load: () => Promise.reject(error) });
+      candidates.push({ source: 'store', package: name, load: () => Promise.reject(error) });
     }
   }
   return { candidates, selections: Object.fromEntries(ordered) };
@@ -314,10 +324,10 @@ async function readSelectionMetadata(
     const manifest = readPackageJson(installationDirectory(home, name, selection.installation));
     if (typeof manifest.version === 'string') metadata.version = manifest.version;
     if (manifest.name === name) {
-      const replay = readAgentDeviceClaims(manifest).find(
-        (claim) => claim.kind === 'replay-execution',
+      const bundledClaims = readAgentDeviceClaims(manifest).filter((claim) =>
+        BUNDLED_CLAIM_KEYS.has(claimKeyOf(claim)),
       );
-      if (replay) metadata.declaredClaims = [replay];
+      if (bundledClaims.length > 0) metadata.declaredClaims = bundledClaims;
     }
   } catch {}
   return metadata;
